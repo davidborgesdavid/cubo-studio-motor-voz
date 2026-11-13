@@ -1,0 +1,73 @@
+# Deploy no Coolify (build pack "Docker Compose"): UM app com dois serviços.
+#   voicebox: o Voicebox v0.5.0 (UI + API, GPU). Domínio voz.cubosuite.com.br, basic auth do Traefik.
+#   motor:    o adaptador motor-voz (contrato dos motores), fala com o voicebox por http://voicebox:17493.
+# Rede: no Coolify, ligar 'Connect to Predefined Network' e 'Consistent Container Names';
+# a central acha o adaptador por motor-<uuid do app>:8000. Nenhuma porta publicada no host.
+# Pastas no host (dono: david, UID 1001), criar antes do primeiro deploy:
+#   /data/david/cubo-studio/voicebox  -> banco SQLite, perfis, amostras, gerações, cache do Voicebox
+#   /data/david/cubo-studio/modelos   -> pesos (Hugging Face), compartilhado com os outros motores
+services:
+  voicebox:
+    # Build direto da tag oficial (não há imagem publicada; ghcr.io/jamiepine/voicebox ainda é "coming soon").
+    # v0.5.0 = commit 2bcb98d1a8b6fe05e15fbc1559e3085669e4035d.
+    build:
+      context: https://github.com/jamiepine/voicebox.git#v0.5.0
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    user: "1001:1001"
+    environment:
+      - LOG_LEVEL=info
+      # a imagem roda como 'voicebox'; com UID 1001 o HOME original não é gravável
+      - HOME=/app/data/home
+      - HF_HOME=/modelos/huggingface
+      - VOICEBOX_MODELS_DIR=/modelos/huggingface/hub
+      - NUMBA_CACHE_DIR=/tmp/numba_cache
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+    volumes:
+      # /app/data = diretório de dados do Voicebox (WORKDIR /app + "data", ver backend/config.py)
+      - /data/david/cubo-studio/voicebox:/app/data
+      - /data/david/cubo-studio/modelos:/modelos
+    expose:
+      - "17493"
+    labels:
+      # Basic auth (receita do Coolify para Docker Compose). Gere com: htpasswd -nbB david 'senha'
+      # e cole em VOICEBOX_BASICAUTH (formato usuario:hash-bcrypt). Com "Escape special characters in
+      # labels" ligado (padrão), escreva cada $ do hash uma vez só.
+      - "traefik.http.middlewares.voz-auth.basicauth.users=${VOICEBOX_BASICAUTH}"
+      - "coolify.traefik.middlewares=voz-auth"
+    deploy:
+      resources:
+        limits:
+          cpus: "3"
+          memory: 10G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  motor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - voicebox
+    environment:
+      - STUDIO_ROOT=/studio
+      - VOICEBOX_URL=http://voicebox:17493
+      - VOICEBOX_TIMEOUT_S=${VOICEBOX_TIMEOUT_S:-1800}
+      - VOICEBOX_OCIOSO_S=${VOICEBOX_OCIOSO_S:-600}
+      - MOTOR_OCIOSO_S=${MOTOR_OCIOSO_S:-120}
+      - MOTOR_MAX_SIMULTANEOS=1
+    volumes:
+      - /data/david/cubo-studio:/studio
+    expose:
+      - "8000"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M

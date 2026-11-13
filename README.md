@@ -1,0 +1,142 @@
+# cubo-studio-motor-voz
+
+Motor de voz do cubo-studio. É um **adaptador**: segue o contrato dos motores (`/manifest`, `/health`, `/jobs`,
+pasta `trabalho/<job_id>/`) e repassa o trabalho para a API HTTP do **[Voicebox](https://github.com/jamiepine/voicebox)**,
+que roda como outro serviço no mesmo compose e é quem usa a GPU (Qwen3-TTS, Chatterbox Multilingual etc.).
+
+A UI do Voicebox fica em `https://voz.cubosuite.com.br` (basic auth no Traefik) para uso direto; as skills usam o
+motor-voz pela central.
+
+> **Regra:** clone só a **sua** voz ou a de quem te deu autorização expressa. `clonar-voz` recusa o job sem
+> `consentimento: true` e grava a declaração (com data) na descrição do perfil e no `voz.json`.
+
+## Capacidades
+
+| Capacidade | Faixa | Entradas | Parâmetros | Saídas |
+|---|---|---|---|---|
+| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao` | `fala.wav` ou `fala.mp3`, `fala.json` |
+| `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao`, `descricao`, `adicionar` (acrescenta a amostra a um perfil existente) | `voz.json` |
+| `listar-vozes` | leve, sem GPU | nenhuma | nenhum | `vozes.json` |
+
+Para pt-BR, os dois candidatos são `modelo: "qwen"` (Qwen3-TTS) e `modelo: "chatterbox"` (Chatterbox Multilingual).
+O usuário escolhe de ouvido: gere a mesma frase com os dois (ou fixe `modelo_padrao` no perfil e omita `modelo`).
+O Voicebox só tem o código `pt` (não distingue pt-BR de pt-PT); o sotaque vem da amostra clonada.
+
+### Erros
+
+| Código | Quando |
+|---|---|
+| `ENTRADA_INVALIDA` | parâmetro faltando/errado, sem consentimento, amostra fora de 2–30 s ou recusada pelo Voicebox (HTTP 400/413/422) |
+| `VOZ_NAO_ENCONTRADA` | `voz` não existe (veja `listar-vozes`) |
+| `VOZ_JA_EXISTE` | `clonar-voz` com nome já usado e sem `adicionar: true` |
+| `VOICEBOX_INDISPONIVEL` | o serviço `voicebox` não responde |
+| `FALHA_FERRAMENTA` | o Voicebox falhou (HTTP 5xx, geração `failed`, ex.: CUDA sem memória) ou o ffmpeg falhou no MP3 |
+| `NAO_ENCONTRADO` | o Voicebox respondeu 404 a outra coisa (ex.: áudio da geração sumiu) |
+| `TEMPO_ESGOTADO` | geração passou de `VOICEBOX_TIMEOUT_S` (a geração é cancelada no Voicebox) |
+
+### Carregar e descarregar
+
+O adaptador não carrega modelo. `carregar()` só confere `GET /health` do Voicebox. `descarregar()` (depois de
+`MOTOR_OCIOSO_S` sem job) consulta `GET /models/status` e chama `POST /models/{nome}/unload` para cada modelo
+carregado, devolvendo a VRAM à produção.
+
+O Voicebox **não descarrega sozinho** quando ocioso. Para cobrir o uso direto pela UI, o adaptador roda também um
+**vigia** (`VOICEBOX_OCIOSO_S`, padrão 600 s; 0 desliga): a cada 60 s olha `GET /tasks/active` e
+`GET /models/status`; se há modelo carregado e nenhuma geração/download por esse tempo, descarrega tudo.
+
+## Voicebox: fatos verificados
+
+Verificados lendo o código da tag `v0.5.0` (commit `2bcb98d1a8b6fe05e15fbc1559e3085669e4035d`) e a documentação
+do repositório, em 12/11/2026. Nada disso foi executado (sem Docker/GPU locais).
+
+| Fato | Fonte |
+|---|---|
+| Repositório oficial `jamiepine/voicebox`, licença MIT, "The open-source AI voice studio". Última release: **v0.5.0** (25/04/2026); `main` seguiu com commits até out/2026 sem nova release. | `gh repo view`, `gh release list` |
+| **Roda headless em Docker**, com a UI web servida pelo próprio backend (FastAPI na porta **17493**). Além do app desktop (Tauri) existe modo servidor. | `docs/content/docs/overview/docker.mdx`; `backend/app.py` (`_mount_frontend`) |
+| **Não há imagem publicada**: o Dockerfile da raiz (3 estágios: Bun/Vite → pip → `python:3.11-slim`) é construído localmente; `ghcr.io/jamiepine/voicebox` está como "Coming Soon". | `Dockerfile`; seção "Prebuilt Images" do docker.mdx |
+| GPU NVIDIA: a doc manda acrescentar `deploy.resources.reservations.devices` (driver nvidia) ao compose. O Dockerfile instala `torch` do PyPI (rodas Linux x86_64 já trazem CUDA). | docker.mdx "GPU Acceleration"; `backend/requirements.txt` |
+| **Sem autenticação** na UI/API: "The API has no built-in authentication… put a reverse proxy with auth in front of it." | docker.mdx "Exposing to Your Network" |
+| Dados em `/app/data` (diretório `data` relativo ao WORKDIR `/app`): banco SQLite, `profiles/`, `generations/`, `cache/`. Pesos no cache do Hugging Face (`VOICEBOX_MODELS_DIR` → `HF_HUB_CACHE`). | `backend/config.py`; `Dockerfile`; docker.mdx "Volumes" |
+| Variáveis: `LOG_LEVEL`, `VOICEBOX_MODELS_DIR`, `VOICEBOX_CORS_ORIGINS`. A UI web usa `window.location.origin` como servidor, então funciona atrás de um domínio. | docker.mdx; `app/src/stores/serverStore.ts` |
+| Motores e idiomas: Qwen3-TTS 1.7B/0.6B (10 idiomas, inclui `pt`); **Chatterbox TTS (Multilingual)** `ResembleAI/chatterbox` via `ChatterboxMultilingualTTS` (23 idiomas, inclui `pt`); Chatterbox Turbo (só `en`); LuxTTS (só `en`); TADA 1B (`en`) e 3B-ml (inclui `pt`); Kokoro 82M (vozes prontas, inclui `pt`); Qwen CustomVoice (vozes prontas). Whisper para transcrição. | `backend/backends/__init__.py` (`ModelConfig`), `backend/backends/chatterbox_backend.py` |
+| VRAM: Qwen3-TTS ~3,5 GB (1.7B) / ~1,2 GB (0.6B); LuxTTS ~1 GB; Kokoro ~150 MB. Chatterbox Multilingual: **sem número oficial** (download ~3,2 GB; estimado ~4 GB em uso). Troubleshooting pede "6GB+" de VRAM. | `docs/.../preset-voices.mdx`, `introduction.mdx`, `troubleshooting.mdx`, `size_mb` no `ModelConfig` |
+| **Não descarrega quando ocioso**: há só descarregamento manual (`POST /models/unload` para o Qwen padrão e `POST /models/{model_name}/unload` para qualquer um). | `backend/routes/models.py`; nenhuma rotina de ociosidade no backend |
+| Clonagem: `POST /profiles` (JSON `name`, `language`, `voice_type: "cloned"`, `default_engine`, `description`) e `POST /profiles/{id}/samples` (multipart `file` + `reference_text` obrigatório). Amostra entre **2 e 30 s**, não silenciosa. | `backend/routes/profiles.py`, `backend/utils/audio.py` (`validate_and_load_reference_audio`) |
+| Geração assíncrona: `POST /generate` (`profile_id`, `text` até 50 000, `language`, `engine`, `model_size`, `seed`, `instruct`) responde já com `status: "generating"`; estado em `GET /history/{id}` (`loading_model` → `generating` → `completed`/`failed`) ou SSE `GET /generate/{id}/status`; cancelar em `POST /generate/{id}/cancel`. Se o modelo não está baixado, a própria geração baixa. | `backend/routes/generations.py`, `history.py`, `services/generation.py` |
+| Saída: **WAV** (`generations/<id>.wav`, ou `<id>_processed.wav` com efeitos), servido em `GET /audio/{id}`. MP3 não existe: o adaptador converte com ffmpeg. | `backend/services/generation.py`, `backend/routes/audio.py` |
+| Outros endpoints usados: `GET /profiles`, `POST /transcribe` (responde **202** enquanto o Whisper baixa), `GET /tasks/active`, `GET /models/status`, `GET /health`. | `backend/routes/*.py` |
+| `engine` omitido em `/generate` vira `"qwen"`; `engine: null` faz o Voicebox usar o `default_engine` do perfil. | `GenerationRequest` e `_resolve_generation_engine` |
+
+### Riscos e o que só dá para confirmar rodando
+
+- **Build não reprodutível:** o Dockerfile do Voicebox usa `torch>=2.2.0` e instala o Qwen3-TTS de
+  `git+https://github.com/QwenLM/Qwen3-TTS.git` (HEAD). Um build futuro pode puxar um `torch` com CUDA mais nova do
+  que o driver do servidor aceita. Confira em `GET /health` do Voicebox: `gpu_type` deve ser `CUDA (NVIDIA GeForce RTX 3060)`.
+- VRAM real do Chatterbox Multilingual e do Qwen3-TTS em pt na RTX 3060 (o `vram_mb` do manifest é estimativa).
+- Rodar com `user: "1001:1001"` (a imagem cria o usuário `voicebox`): o compose aponta `HOME` para dentro de
+  `/app/data`; confirmar que nenhuma biblioteca tenta gravar em `/home/voicebox`.
+- Se o Coolify aceita `build.context` com URL git (o Docker Compose aceita). Plano B: no servidor,
+  `docker build -t voicebox:0.5.0 https://github.com/jamiepine/voicebox.git#v0.5.0` e trocar `build:` por
+  `image: voicebox:0.5.0` no serviço `voicebox`.
+- Qualidade do pt-BR de cada modelo (decisão de ouvido).
+
+## Implantação (Coolify)
+
+Um único app **Docker Compose** com dois serviços (`voicebox` + `motor`), em `docker-compose.yml` na raiz.
+Por que junto: o adaptador não serve para nada sem o Voicebox, os dois sobem e descem juntos, e o adaptador acha o
+Voicebox pelo nome do serviço (`http://voicebox:17493`) sem depender do UUID de outro app.
+
+1. No servidor, crie as pastas com dono `david` (UID 1001):
+   `/data/david/cubo-studio/voicebox` e `/data/david/cubo-studio/modelos` (esta já existe se o motor-transcricao subiu).
+2. Novo recurso → repositório `cubo-studio-motor-voz` (deploy key) → build pack **Docker Compose**.
+3. Ligue **Connect to Predefined Network** e **Consistent Container Names**. A central fala com o adaptador em
+   `motor-<uuid do app>:8000`.
+4. Domínio: só no serviço **voicebox**: `https://voz.cubosuite.com.br:17493` (o `:17493` diz ao Coolify a porta do
+   container). O serviço `motor` fica sem domínio.
+5. Variáveis do app:
+   - `VOICEBOX_BASICAUTH` (obrigatória): saída de `htpasswd -nbB david 'SENHA'`, formato `david:$2y$05$...`.
+     O Docker Compose interpola `$` em `.env`; se o login falhar, troque cada `$` do hash por `$$` no valor da
+     variável (ou cole o hash direto no label, como manda a doc do Coolify).
+   - Opcionais: `VOICEBOX_OCIOSO_S` (600), `VOICEBOX_TIMEOUT_S` (1800), `MOTOR_OCIOSO_S` (120).
+6. DNS: `voz.cubosuite.com.br` apontando para o servidor.
+7. Depois do deploy: abrir `https://voz.cubosuite.com.br` em janela anônima (deve pedir senha), ver
+   `GET /health` do Voicebox com `gpu_available: true`, e cadastrar o motor na central.
+
+Basic auth via labels segue a doc do Coolify (Knowledge Base → Proxy → Traefik → Basic Auth): um label define o
+middleware (`traefik.http.middlewares.voz-auth.basicauth.users=...`) e `coolify.traefik.middlewares=voz-auth`
+o anexa ao roteador que o Coolify gera (nomes no padrão `http-0-<uuid>…` / `https-0-<uuid>…`). Sem o basic auth o Voicebox fica aberto ao
+mundo, inclusive `POST /shutdown` e `POST /models/migrate`.
+
+## Variáveis de ambiente (adaptador)
+
+| Variável | Padrão | Função |
+|---|---|---|
+| `VOICEBOX_URL` | `http://voicebox:17493` | onde está a API do Voicebox |
+| `VOICEBOX_TIMEOUT_S` | `1800` | tempo máximo de uma geração (inclui baixar o modelo na 1ª vez) |
+| `VOICEBOX_OCIOSO_S` | `600` | vigia: descarrega os modelos do Voicebox após este ocioso (0 desliga) |
+| `STUDIO_ROOT` | `/studio` | raiz compartilhada com a central |
+| `MOTOR_OCIOSO_S` | `120` | segundos sem job até o executor chamar `descarregar()` |
+| `MOTOR_MAX_SIMULTANEOS` | `1` | jobs simultâneos |
+
+## Limitações
+
+- O primeiro `falar` com um modelo novo baixa os pesos (GBs) dentro do job; pode levar minutos.
+- O `vram_mb` do manifest é estimativa: a VRAM é do processo do Voicebox, não deste motor, e o Voicebox pode
+  manter mais de um modelo carregado (ex.: Whisper + Chatterbox) até o vigia ou o executor descarregar.
+- Uso pela UI não passa pela central: a central não sabe que a GPU está ocupada nesse momento.
+- Um idioma só por geração; o Voicebox divide textos longos em pedaços de 800 caracteres com crossfade.
+- Basic auth é uma senha compartilhada, sem contas nem MFA.
+
+## Desenvolvimento
+
+```bash
+uv sync
+uv run pytest -q
+```
+
+Os testes trocam o Voicebox por `tests/falso.py` (`ClienteFalso`) e testam o cliente HTTP real com
+`httpx.MockTransport`. A suíte `tests/contrato/` é a do template, sem alterações.
+
+### Usuário do container
+O adaptador roda com `APP_UID`/`APP_GID` (build args, padrão 1001 = usuário `david` no cubo-render); o serviço
+`voicebox` roda com `user: "1001:1001"` no compose. Assim tudo em `/data/david/cubo-studio` fica com dono `david`.

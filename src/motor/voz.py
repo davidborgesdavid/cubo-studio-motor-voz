@@ -1,0 +1,391 @@
+"""motor-voz: adaptador entre o contrato dos motores do cubo-studio e a API HTTP do Voicebox.
+
+O motor não carrega modelo nenhum: quem roda Qwen3-TTS / Chatterbox na GPU é o serviço `voicebox`.
+`carregar()` só confere se o Voicebox responde; `descarregar()` pede ao Voicebox para tirar da memória
+todos os modelos carregados (`POST /models/{nome}/unload`), devolvendo a VRAM à produção.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import shutil
+import subprocess
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .base import ErroDeJob, Job, JobCancelado, Motor, Progresso
+from .contrato import Capacidade
+from .voicebox import ClienteVoiceboxBase, ErroVoicebox, ModeloBaixando, VoiceboxIndisponivel
+
+log = logging.getLogger(__name__)
+
+# Listas da API do Voicebox v0.5.0 (backend/models.py: GenerationRequest e VoiceProfileCreate).
+IDIOMAS = ["pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh", "he", "ar", "da", "el", "fi", "hi", "ms",
+           "nl", "no", "pl", "sv", "sw", "tr"]
+MODELOS = ["qwen", "chatterbox", "qwen_custom_voice", "chatterbox_turbo", "luxtts", "tada", "kokoro"]
+TAMANHOS = ["1.7B", "0.6B", "1B", "3B"]
+EXTENSOES_AUDIO = {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".webm", ".opus"}
+MAX_CARACTERES = 50000  # limite de GenerationRequest.text
+
+# VRAM estimada no Voicebox (não é deste processo). Qwen3-TTS 1.7B ~3,5 GB (docs do Voicebox);
+# Chatterbox Multilingual sem número oficial, estimado em ~4 GB; margem para ativações.
+VRAM_FALAR_MB = 5000
+# clonar-voz roda o Whisper do Voicebox para transcrever a amostra quando `transcricao` não vem.
+VRAM_CLONAR_MB = 3000
+
+
+def _esquema(propriedades: dict[str, Any], obrigatorios: list[str] | None = None) -> dict[str, Any]:
+    esquema: dict[str, Any] = {"type": "object", "properties": propriedades, "additionalProperties": False}
+    if obrigatorios:
+        esquema["required"] = obrigatorios
+    return esquema
+
+
+PARAMETROS_FALAR = _esquema({
+    "voz": {"type": "string", "description": "nome ou id do perfil de voz no Voicebox"},
+    "texto": {"type": "string", "description": "texto a falar; sem ele, usa a entrada .txt"},
+    "modelo": {"type": "string", "enum": MODELOS, "description": "motor TTS; padrão: o do perfil, senão qwen"},
+    "tamanho_modelo": {"type": "string", "enum": TAMANHOS, "description": "só para qwen/tada (padrão 1.7B)"},
+    "idioma": {"type": "string", "enum": IDIOMAS, "default": "pt"},
+    "formato": {"type": "string", "enum": ["wav", "mp3"], "default": "wav"},
+    "semente": {"type": "integer", "minimum": 0},
+    "instrucao": {"type": "string", "maxLength": 500, "description": "instrução de estilo (motores que aceitam)"},
+}, ["voz"])
+
+PARAMETROS_CLONAR = _esquema({
+    "nome": {"type": "string", "minLength": 1, "maxLength": 100},
+    "consentimento": {"type": "boolean", "const": True,
+                      "description": "a voz é sua ou você tem autorização expressa do dono"},
+    "transcricao": {"type": "string", "maxLength": 1000,
+                    "description": "o que é dito na amostra; sem ela, o Whisper do Voicebox transcreve"},
+    "idioma": {"type": "string", "enum": IDIOMAS, "default": "pt"},
+    "modelo_padrao": {"type": "string", "enum": MODELOS, "description": "motor TTS padrão do perfil"},
+    "descricao": {"type": "string", "maxLength": 300},
+    "adicionar": {"type": "boolean", "default": False,
+                  "description": "se o perfil já existe, acrescenta a amostra em vez de recusar"},
+}, ["nome", "consentimento"])
+
+
+class MotorVoz(Motor):
+    nome = "motor-voz"
+    versao = "0.1.0"
+    capacidades = [
+        Capacidade(nome="falar", pesada=True, vram_mb=VRAM_FALAR_MB, parametros=PARAMETROS_FALAR),
+        Capacidade(nome="clonar-voz", pesada=True, vram_mb=VRAM_CLONAR_MB, parametros=PARAMETROS_CLONAR),
+        Capacidade(nome="listar-vozes", pesada=False, vram_mb=0, parametros=_esquema({})),
+    ]
+
+    def __init__(self, cliente: ClienteVoiceboxBase, timeout_s: float = 1800.0, intervalo_s: float = 1.0,
+                 dormir: Callable[[float], None] = time.sleep, relogio: Callable[[], float] = time.monotonic):
+        self.cliente = cliente
+        self.timeout_s = timeout_s
+        self.intervalo_s = intervalo_s
+        self._dormir = dormir
+        self._relogio = relogio
+
+    # ---- ciclo de vida -------------------------------------------------------------------------------------
+
+    def carregar(self) -> None:
+        self._chamar(self.cliente.saude)
+
+    def descarregar(self) -> None:
+        descarregar_modelos(self.cliente)
+
+    def processar(self, job: Job, progresso: Progresso) -> list[Path]:
+        job.saida.mkdir(parents=True, exist_ok=True)
+        if job.capacidade == "falar":
+            return self._falar(job, progresso)
+        if job.capacidade == "clonar-voz":
+            return self._clonar(job, progresso)
+        if job.capacidade == "listar-vozes":
+            return self._listar(job, progresso)
+        raise ErroDeJob("ENTRADA_INVALIDA", f"capacidade desconhecida: {job.capacidade}")
+
+    # ---- capacidades ---------------------------------------------------------------------------------------
+
+    def _listar(self, job: Job, progresso: Progresso) -> list[Path]:
+        perfis = self._chamar(self.cliente.listar_perfis)
+        vozes = [{
+            "id": p.get("id"),
+            "nome": p.get("name"),
+            "idioma": p.get("language"),
+            "tipo": p.get("voice_type", "cloned"),
+            "modelo_padrao": p.get("default_engine") or p.get("preset_engine"),
+            "amostras": p.get("sample_count", 0),
+            "descricao": p.get("description"),
+        } for p in perfis]
+        destino = job.saida / "vozes.json"
+        destino.write_text(json.dumps({"vozes": vozes}, ensure_ascii=False, indent=2), encoding="utf-8")
+        progresso(1.0, f"{len(vozes)} vozes")
+        return [destino]
+
+    def _falar(self, job: Job, progresso: Progresso) -> list[Path]:
+        p = job.parametros
+        voz = _texto_param(p, "voz", obrigatorio=True)
+        texto = self._texto_para_falar(job)
+        idioma = _enum_param(p, "idioma", IDIOMAS, "pt")
+        modelo = _enum_param(p, "modelo", MODELOS, None)
+        tamanho = _enum_param(p, "tamanho_modelo", TAMANHOS, None)
+        formato = _enum_param(p, "formato", ["wav", "mp3"], "wav")
+        semente = p.get("semente")
+        if semente is not None and (not isinstance(semente, int) or isinstance(semente, bool) or semente < 0):
+            raise ErroDeJob("ENTRADA_INVALIDA", "semente precisa ser inteiro >= 0")
+        instrucao = p.get("instrucao")
+        if instrucao is not None and (not isinstance(instrucao, str) or len(instrucao) > 500):
+            raise ErroDeJob("ENTRADA_INVALIDA", "instrucao precisa ser texto de até 500 caracteres")
+
+        perfil = self._achar_perfil(voz)
+        if perfil is None:
+            raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"voz '{voz}' não existe no Voicebox (veja listar-vozes)")
+
+        # engine nulo explícito: o Voicebox usa o motor padrão do perfil (omitido, ele assumiria "qwen").
+        pedido: dict[str, Any] = {"profile_id": perfil["id"], "text": texto, "language": idioma, "engine": modelo}
+        if tamanho:
+            pedido["model_size"] = tamanho
+        if semente is not None:
+            pedido["seed"] = semente
+        if instrucao:
+            pedido["instruct"] = instrucao
+
+        progresso(0.05, "enviando ao Voicebox")
+        geracao = self._chamar(self.cliente.gerar, pedido)
+        final = self._esperar_geracao(geracao["id"], progresso)
+
+        progresso(0.9, "baixando áudio")
+        wav = job.saida / "fala.wav"
+        self._chamar(self.cliente.baixar_audio, final["id"], wav)
+        audio = wav
+        if formato == "mp3":
+            audio = job.saida / "fala.mp3"
+            _converter_mp3(wav, audio)
+            wav.unlink(missing_ok=True)
+
+        meta = job.saida / "fala.json"
+        meta.write_text(json.dumps({
+            "voz": {"id": perfil["id"], "nome": perfil.get("name")},
+            "geracao_id": final["id"],
+            "modelo": final.get("engine"),
+            "tamanho_modelo": final.get("model_size"),
+            "idioma": idioma,
+            "duracao_s": final.get("duration"),
+            "semente": final.get("seed"),
+            "caracteres": len(texto),
+            "arquivo": audio.name,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        progresso(1.0, "concluído")
+        return [audio, meta]
+
+    def _clonar(self, job: Job, progresso: Progresso) -> list[Path]:
+        p = job.parametros
+        # Consentimento primeiro: sem ele nada é enviado ao Voicebox.
+        if p.get("consentimento") is not True:
+            raise ErroDeJob("ENTRADA_INVALIDA",
+                            "clonar-voz exige consentimento: true (clone só a sua voz ou com autorização do dono)")
+        nome = _texto_param(p, "nome", obrigatorio=True)
+        if len(nome) > 100:
+            raise ErroDeJob("ENTRADA_INVALIDA", "nome com mais de 100 caracteres")
+        idioma = _enum_param(p, "idioma", IDIOMAS, "pt")
+        modelo_padrao = _enum_param(p, "modelo_padrao", MODELOS, None)
+        transcricao = p.get("transcricao")
+        if transcricao is not None and (not isinstance(transcricao, str) or not transcricao.strip()
+                                        or len(transcricao) > 1000):
+            raise ErroDeJob("ENTRADA_INVALIDA", "transcricao precisa ser texto de 1 a 1000 caracteres")
+        descricao = p.get("descricao")
+        if descricao is not None and (not isinstance(descricao, str) or len(descricao) > 300):
+            raise ErroDeJob("ENTRADA_INVALIDA", "descricao precisa ser texto de até 300 caracteres")
+        adicionar = p.get("adicionar", False) is True
+
+        audios = [e for e in job.entradas if e.suffix.lower() in EXTENSOES_AUDIO]
+        if len(job.entradas) != 1 or len(audios) != 1:
+            raise ErroDeJob("ENTRADA_INVALIDA",
+                            f"informe exatamente uma amostra de áudio ({', '.join(sorted(EXTENSOES_AUDIO))})")
+        amostra = audios[0]
+        if not amostra.is_file():
+            raise ErroDeJob("ENTRADA_INVALIDA", f"amostra não existe: {amostra.name}")
+
+        existente = self._achar_perfil(nome)
+        if existente is not None and not adicionar:
+            raise ErroDeJob("VOZ_JA_EXISTE", f"já existe a voz '{nome}'; use adicionar: true para mais uma amostra")
+
+        if transcricao is None:
+            progresso(0.1, "transcrevendo a amostra")
+            transcricao = self._transcrever(amostra, idioma, progresso)
+            if not transcricao.strip():
+                raise ErroDeJob("ENTRADA_INVALIDA", "a amostra não tem fala reconhecível")
+            transcricao = transcricao.strip()[:1000]
+
+        agora = datetime.now(UTC).isoformat(timespec="seconds")
+        criado = False
+        if existente is None:
+            progresso(0.5, "criando perfil")
+            texto_desc = f"Consentimento declarado via cubo-studio em {agora}."
+            if descricao:
+                texto_desc = f"{descricao} | {texto_desc}"
+            dados: dict[str, Any] = {"name": nome, "language": idioma, "voice_type": "cloned",
+                                     "description": texto_desc[:500]}
+            if modelo_padrao:
+                dados["default_engine"] = modelo_padrao
+            perfil = self._chamar(self.cliente.criar_perfil, dados)
+            criado = True
+        else:
+            perfil = existente
+
+        progresso(0.7, "enviando amostra")
+        try:
+            amostra_resp = self._chamar(self.cliente.adicionar_amostra, perfil["id"], amostra, transcricao)
+        except ErroDeJob:
+            if criado:  # não deixa perfil vazio para trás
+                try:
+                    self.cliente.apagar_perfil(perfil["id"])
+                except Exception:  # noqa: BLE001 - melhor esforço
+                    log.exception("falha ao apagar o perfil %s após erro na amostra", perfil["id"])
+            raise
+
+        destino = job.saida / "voz.json"
+        destino.write_text(json.dumps({
+            "id": perfil["id"],
+            "nome": perfil.get("name", nome),
+            "idioma": perfil.get("language", idioma),
+            "modelo_padrao": perfil.get("default_engine"),
+            "perfil_criado": criado,
+            "amostra": {"id": amostra_resp.get("id"), "arquivo": amostra.name, "transcricao": transcricao},
+            "consentimento": {"declarado": True, "em": agora},
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        progresso(1.0, "voz pronta")
+        return [destino]
+
+    # ---- apoio ---------------------------------------------------------------------------------------------
+
+    def _texto_para_falar(self, job: Job) -> str:
+        texto = job.parametros.get("texto")
+        if texto is not None and not isinstance(texto, str):
+            raise ErroDeJob("ENTRADA_INVALIDA", "texto precisa ser string")
+        if not texto:
+            txts = [e for e in job.entradas if e.suffix.lower() == ".txt"]
+            if not txts:
+                raise ErroDeJob("ENTRADA_INVALIDA", "informe o parâmetro texto ou uma entrada .txt")
+            if not txts[0].is_file():
+                raise ErroDeJob("ENTRADA_INVALIDA", f"entrada não existe: {txts[0].name}")
+            try:
+                texto = txts[0].read_text(encoding="utf-8")
+            except UnicodeDecodeError as erro:
+                raise ErroDeJob("ENTRADA_INVALIDA", f"{txts[0].name} não está em UTF-8") from erro
+        texto = texto.strip()
+        if not texto:
+            raise ErroDeJob("ENTRADA_INVALIDA", "texto vazio")
+        if len(texto) > MAX_CARACTERES:
+            raise ErroDeJob("ENTRADA_INVALIDA", f"texto com {len(texto)} caracteres (máximo {MAX_CARACTERES})")
+        return texto
+
+    def _achar_perfil(self, voz: str) -> dict[str, Any] | None:
+        perfis = self._chamar(self.cliente.listar_perfis)
+        for perfil in perfis:
+            if perfil.get("id") == voz:
+                return perfil
+        alvo = voz.strip().casefold()
+        for perfil in perfis:
+            if str(perfil.get("name", "")).strip().casefold() == alvo:
+                return perfil
+        return None
+
+    def _transcrever(self, amostra: Path, idioma: str, progresso: Progresso) -> str:
+        limite = self._relogio() + self.timeout_s
+        while True:
+            try:
+                return self._chamar(self.cliente.transcrever, amostra, idioma)
+            except ModeloBaixando:
+                if self._relogio() >= limite:
+                    raise ErroDeJob("TEMPO_ESGOTADO", "o Whisper do Voicebox não terminou de baixar") from None
+                progresso(0.1, "Voicebox baixando o Whisper")
+                self._dormir(max(self.intervalo_s, 5.0))
+
+    def _esperar_geracao(self, geracao_id: str, progresso: Progresso) -> dict[str, Any]:
+        limite = self._relogio() + self.timeout_s
+        try:
+            while True:
+                atual = self._chamar(self.cliente.geracao, geracao_id)
+                estado = atual.get("status") or "completed"
+                if estado == "completed":
+                    return atual
+                if estado in ("failed", "cancelled"):
+                    raise ErroDeJob("FALHA_FERRAMENTA", f"Voicebox: geração {estado}: {atual.get('error') or ''}")
+                if self._relogio() >= limite:
+                    self._cancelar(geracao_id)
+                    raise ErroDeJob("TEMPO_ESGOTADO", f"geração passou de {self.timeout_s:.0f}s")
+                etapa = "Voicebox carregando/baixando o modelo" if estado == "loading_model" else "gerando fala"
+                progresso(0.1 if estado == "loading_model" else 0.5, etapa)
+                self._dormir(self.intervalo_s)
+        except JobCancelado:
+            self._cancelar(geracao_id)
+            raise
+
+    def _cancelar(self, geracao_id: str) -> None:
+        try:
+            self.cliente.cancelar(geracao_id)
+        except Exception:  # noqa: BLE001 - melhor esforço
+            log.exception("falha ao cancelar a geração %s no Voicebox", geracao_id)
+
+    @staticmethod
+    def _chamar(funcao: Callable[..., Any], *args: Any) -> Any:
+        """Chama o Voicebox e traduz os erros para códigos do cubo-studio."""
+        try:
+            return funcao(*args)
+        except VoiceboxIndisponivel as erro:
+            raise ErroDeJob("VOICEBOX_INDISPONIVEL", f"Voicebox fora do ar: {erro}") from erro
+        except ErroVoicebox as erro:
+            if erro.status in (400, 413, 422):
+                raise ErroDeJob("ENTRADA_INVALIDA", f"Voicebox recusou: {erro.detalhe}") from erro
+            if erro.status == 404:
+                raise ErroDeJob("NAO_ENCONTRADO", f"Voicebox: {erro.detalhe}") from erro
+            raise ErroDeJob("FALHA_FERRAMENTA", f"Voicebox HTTP {erro.status}: {erro.detalhe}") from erro
+
+
+def descarregar_modelos(cliente: ClienteVoiceboxBase) -> list[str]:
+    """Pede ao Voicebox para descarregar todo modelo carregado. Devolve os nomes descarregados."""
+    feitos = []
+    try:
+        modelos = cliente.modelos()
+    except Exception:  # noqa: BLE001
+        log.exception("falha ao consultar os modelos do Voicebox")
+        return feitos
+    for modelo in modelos:
+        if modelo.get("loaded"):
+            try:
+                cliente.descarregar_modelo(modelo["model_name"])
+                feitos.append(modelo["model_name"])
+            except Exception:  # noqa: BLE001
+                log.exception("falha ao descarregar %s no Voicebox", modelo.get("model_name"))
+    return feitos
+
+
+def _texto_param(p: dict[str, Any], nome: str, obrigatorio: bool = False) -> str:
+    valor = p.get(nome)
+    if valor is None or (isinstance(valor, str) and not valor.strip()):
+        if obrigatorio:
+            raise ErroDeJob("ENTRADA_INVALIDA", f"parâmetro obrigatório: {nome}")
+        return ""
+    if not isinstance(valor, str):
+        raise ErroDeJob("ENTRADA_INVALIDA", f"{nome} precisa ser texto")
+    return valor.strip()
+
+
+def _enum_param(p: dict[str, Any], nome: str, opcoes: list[str], padrao: str | None) -> str | None:
+    valor = p.get(nome, padrao)
+    if valor is None:
+        return None
+    if valor not in opcoes:
+        raise ErroDeJob("ENTRADA_INVALIDA", f"{nome} inválido: {valor!r} (opções: {', '.join(opcoes)})")
+    return valor
+
+
+def _converter_mp3(origem: Path, destino: Path) -> None:
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para gerar MP3")
+    proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(origem), "-codec:a", "libmp3lame",
+                           "-q:a", "2", str(destino)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg falhou: {proc.stderr.strip()[-500:]}")

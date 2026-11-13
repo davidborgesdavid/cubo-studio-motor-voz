@@ -1,0 +1,331 @@
+"""Testes do adaptador motor-voz com o Voicebox falso."""
+import json
+import shutil
+import wave
+
+import httpx
+import pytest
+
+from motor.base import ErroDeJob, Job, JobCancelado
+from motor.vigia_voicebox import VigiaVoicebox
+from motor.voicebox import ClienteVoicebox, ErroVoicebox, ModeloBaixando, VoiceboxIndisponivel
+from motor.voz import MotorVoz
+from tests.falso import escrever_wav
+
+
+def _job(tmp_path, capacidade, parametros, entradas=()):
+    pasta = tmp_path / "trabalho" / "j1"
+    (pasta / "saida").mkdir(parents=True, exist_ok=True)
+    return Job(id="j1", capacidade=capacidade, entradas=list(entradas), parametros=parametros, pasta=pasta)
+
+
+def _progresso(fracao, etapa=""):
+    pass
+
+
+def _codigo(motor, job):
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(job, _progresso)
+    return erro.value.codigo
+
+
+# ---- manifest ------------------------------------------------------------------------------------------------
+
+def test_capacidades_e_faixas(motor):
+    caps = {c.nome: c for c in motor.capacidades}
+    assert set(caps) == {"falar", "clonar-voz", "listar-vozes"}
+    assert caps["falar"].pesada and caps["falar"].vram_mb > 0
+    assert caps["clonar-voz"].pesada and caps["clonar-voz"].vram_mb > 0
+    assert not caps["listar-vozes"].pesada and caps["listar-vozes"].vram_mb == 0
+    assert caps["clonar-voz"].parametros["required"] == ["nome", "consentimento"]
+    assert caps["falar"].parametros["properties"]["idioma"]["default"] == "pt"
+
+
+# ---- listar-vozes --------------------------------------------------------------------------------------------
+
+def test_listar_vozes(motor, tmp_path):
+    job = _job(tmp_path, "listar-vozes", {})
+    saidas = motor.processar(job, _progresso)
+    assert saidas == [job.saida / "vozes.json"]
+    vozes = json.loads(saidas[0].read_text(encoding="utf-8"))["vozes"]
+    assert vozes == [{"id": "p-david", "nome": "David", "idioma": "pt", "tipo": "cloned",
+                      "modelo_padrao": "chatterbox", "amostras": 1, "descricao": None}]
+
+
+# ---- falar ---------------------------------------------------------------------------------------------------
+
+def test_falar_wav(motor, cliente_falso, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "david", "texto": "  Olá, mundo.  "})
+    saidas = motor.processar(job, _progresso)
+    assert [s.name for s in saidas] == ["fala.wav", "fala.json"]
+    with wave.open(str(saidas[0])) as w:
+        assert w.getnframes() > 0
+    pedido = cliente_falso.pedidos[0]
+    assert pedido == {"profile_id": "p-david", "text": "Olá, mundo.", "language": "pt", "engine": None}
+    meta = json.loads(saidas[1].read_text(encoding="utf-8"))
+    assert meta["modelo"] == "chatterbox" and meta["idioma"] == "pt" and meta["arquivo"] == "fala.wav"
+
+
+def test_falar_por_id_com_opcoes(motor, cliente_falso, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "p-david", "texto": "Oi", "modelo": "qwen", "tamanho_modelo": "0.6B",
+                                   "semente": 7, "instrucao": "animado", "idioma": "en"})
+    motor.processar(job, _progresso)
+    assert cliente_falso.pedidos[0] == {"profile_id": "p-david", "text": "Oi", "language": "en", "engine": "qwen",
+                                        "model_size": "0.6B", "seed": 7, "instruct": "animado"}
+
+
+def test_falar_texto_de_arquivo_txt(motor, cliente_falso, tmp_path):
+    txt = tmp_path / "roteiro.txt"
+    txt.write_text("Texto do roteiro.\n", encoding="utf-8")
+    job = _job(tmp_path, "falar", {"voz": "David"}, [txt])
+    motor.processar(job, _progresso)
+    assert cliente_falso.pedidos[0]["text"] == "Texto do roteiro."
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="sem ffmpeg")
+def test_falar_mp3(motor, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "David", "texto": "Oi", "formato": "mp3"})
+    saidas = motor.processar(job, _progresso)
+    assert [s.name for s in saidas] == ["fala.mp3", "fala.json"]
+    assert saidas[0].stat().st_size > 0
+    assert not (job.saida / "fala.wav").exists()
+
+
+@pytest.mark.parametrize("parametros", [
+    {"texto": "Oi"},                                    # sem voz
+    {"voz": "David"},                                   # sem texto nem .txt
+    {"voz": "David", "texto": "   "},                   # texto vazio
+    {"voz": "David", "texto": "Oi", "idioma": "xx"},
+    {"voz": "David", "texto": "Oi", "modelo": "gpt"},
+    {"voz": "David", "texto": "Oi", "formato": "ogg"},
+    {"voz": "David", "texto": "Oi", "semente": -1},
+    {"voz": "David", "texto": "x" * 50001},
+])
+def test_falar_parametros_invalidos(motor, cliente_falso, tmp_path, parametros):
+    assert _codigo(motor, _job(tmp_path, "falar", parametros)) == "ENTRADA_INVALIDA"
+    assert "gerar" not in cliente_falso.chamadas
+
+
+def test_falar_voz_inexistente(motor, tmp_path):
+    assert _codigo(motor, _job(tmp_path, "falar", {"voz": "Fulano", "texto": "Oi"})) == "VOZ_NAO_ENCONTRADA"
+
+
+def test_falar_geracao_falhou_vira_falha_ferramenta(motor, cliente_falso, tmp_path):
+    cliente_falso.estado_final = "failed"
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(_job(tmp_path, "falar", {"voz": "David", "texto": "Oi"}), _progresso)
+    assert erro.value.codigo == "FALHA_FERRAMENTA"
+    assert "CUDA out of memory" in erro.value.mensagem
+
+
+@pytest.mark.parametrize(("excecao", "codigo"), [
+    (VoiceboxIndisponivel("ConnectError"), "VOICEBOX_INDISPONIVEL"),
+    (ErroVoicebox(500, "boom"), "FALHA_FERRAMENTA"),
+    (ErroVoicebox(400, "Engine 'kokoro' does not support cloned voice profiles"), "ENTRADA_INVALIDA"),
+])
+def test_erros_do_voicebox_viram_codigos(motor, cliente_falso, tmp_path, excecao, codigo):
+    cliente_falso.erro = excecao
+    assert _codigo(motor, _job(tmp_path, "falar", {"voz": "David", "texto": "Oi"})) == codigo
+
+
+def test_carregar_confere_o_voicebox(motor, cliente_falso):
+    motor.carregar()
+    assert cliente_falso.chamadas == ["saude"]
+    cliente_falso.erro = VoiceboxIndisponivel("recusado")
+    with pytest.raises(ErroDeJob) as erro:
+        motor.carregar()
+    assert erro.value.codigo == "VOICEBOX_INDISPONIVEL"
+
+
+def test_falar_tempo_esgotado_cancela(cliente_falso, tmp_path):
+    relogio = iter(range(0, 10000, 10))
+    motor = MotorVoz(cliente_falso, timeout_s=25, intervalo_s=0, dormir=lambda s: None,
+                     relogio=lambda: next(relogio))
+    cliente_falso.consultas_ate_concluir = 10**6
+    assert _codigo(motor, _job(tmp_path, "falar", {"voz": "David", "texto": "Oi"})) == "TEMPO_ESGOTADO"
+    assert cliente_falso.canceladas == ["g-1"]
+
+
+def test_job_cancelado_pela_central_cancela_no_voicebox(motor, cliente_falso, tmp_path):
+    cliente_falso.consultas_ate_concluir = 10**6
+
+    def progresso(fracao, etapa=""):
+        if etapa == "gerando fala":
+            raise JobCancelado()
+
+    with pytest.raises(JobCancelado):
+        motor.processar(_job(tmp_path, "falar", {"voz": "David", "texto": "Oi"}), progresso)
+    assert cliente_falso.canceladas == ["g-1"]
+
+
+# ---- clonar-voz ----------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def amostra(tmp_path):
+    caminho = tmp_path / "minha-voz.wav"
+    escrever_wav(caminho, segundos=0.5)
+    return caminho
+
+
+@pytest.mark.parametrize("consentimento", [None, False, "true", 1])
+def test_clonar_sem_consentimento_recusa_sem_chamar_o_voicebox(motor, cliente_falso, tmp_path, amostra,
+                                                               consentimento):
+    parametros = {"nome": "Eu"}
+    if consentimento is not None:
+        parametros["consentimento"] = consentimento
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(_job(tmp_path, "clonar-voz", parametros, [amostra]), _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA"
+    assert "consentimento" in erro.value.mensagem
+    assert cliente_falso.chamadas == []
+
+
+def test_clonar_com_transcricao(motor, cliente_falso, tmp_path, amostra):
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True, "transcricao": "Olá, sou eu.",
+                                        "modelo_padrao": "chatterbox"}, [amostra])
+    saidas = motor.processar(job, _progresso)
+    assert saidas == [job.saida / "voz.json"]
+    voz = json.loads(saidas[0].read_text(encoding="utf-8"))
+    assert voz["nome"] == "Eu" and voz["idioma"] == "pt" and voz["perfil_criado"] is True
+    assert voz["modelo_padrao"] == "chatterbox"
+    assert voz["consentimento"]["declarado"] is True
+    assert "transcrever" not in cliente_falso.chamadas
+    perfil = cliente_falso.perfis[voz["id"]]
+    assert "Consentimento declarado" in perfil["description"]
+    assert cliente_falso.amostras == [(voz["id"], "minha-voz.wav", "Olá, sou eu.")]
+
+
+def test_clonar_transcreve_e_espera_whisper_baixar(cliente_falso, tmp_path, amostra):
+    motor = MotorVoz(cliente_falso, timeout_s=60, intervalo_s=0, dormir=lambda s: None)
+    cliente_falso.baixando_whisper = 2
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True}, [amostra])
+    voz = json.loads(motor.processar(job, _progresso)[0].read_text(encoding="utf-8"))
+    assert voz["amostra"]["transcricao"] == "Olá, esta é a minha voz."
+    assert cliente_falso.chamadas.count("transcrever") == 3
+
+
+def test_clonar_nome_repetido(motor, cliente_falso, tmp_path, amostra):
+    job = _job(tmp_path, "clonar-voz", {"nome": "david", "consentimento": True, "transcricao": "Oi"}, [amostra])
+    assert _codigo(motor, job) == "VOZ_JA_EXISTE"
+    assert "adicionar_amostra" not in cliente_falso.chamadas
+
+
+def test_clonar_adicionar_amostra_em_perfil_existente(motor, cliente_falso, tmp_path, amostra):
+    job = _job(tmp_path, "clonar-voz", {"nome": "David", "consentimento": True, "transcricao": "Oi",
+                                        "adicionar": True}, [amostra])
+    voz = json.loads(motor.processar(job, _progresso)[0].read_text(encoding="utf-8"))
+    assert voz["id"] == "p-david" and voz["perfil_criado"] is False
+    assert "criar_perfil" not in cliente_falso.chamadas
+
+
+def test_clonar_amostra_recusada_apaga_perfil_novo(motor, cliente_falso, tmp_path, amostra):
+    cliente_falso.erro_amostra = ErroVoicebox(400, "Invalid reference audio: Audio too long (maximum 30.0 seconds)")
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True, "transcricao": "Oi"}, [amostra])
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(job, _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA" and "too long" in erro.value.mensagem
+    assert "apagar_perfil" in cliente_falso.chamadas
+    assert list(cliente_falso.perfis) == ["p-david"]
+
+
+@pytest.mark.parametrize("entradas", ["nenhuma", "texto", "duas"])
+def test_clonar_entradas_invalidas(motor, tmp_path, amostra, entradas):
+    txt = tmp_path / "a.txt"
+    txt.write_text("x", encoding="utf-8")
+    lista = {"nenhuma": [], "texto": [txt], "duas": [amostra, amostra]}[entradas]
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True}, lista)
+    assert _codigo(motor, job) == "ENTRADA_INVALIDA"
+
+
+# ---- descarregar e vigia -------------------------------------------------------------------------------------
+
+def test_descarregar_pede_ao_voicebox(motor, cliente_falso):
+    cliente_falso.modelos_estado[1]["loaded"] = True
+    motor.descarregar()
+    assert cliente_falso.descarregados == ["chatterbox-tts"]
+
+
+def test_descarregar_nao_explode_com_voicebox_fora(motor, cliente_falso):
+    cliente_falso.erro = VoiceboxIndisponivel("fora")
+    motor.descarregar()  # só registra no log
+
+
+def test_vigia_descarrega_depois_de_ocioso(cliente_falso):
+    agora = [0.0]
+    vigia = VigiaVoicebox(cliente_falso, ocioso_s=100, relogio=lambda: agora[0])
+    cliente_falso.modelos_estado[0]["loaded"] = True
+    assert vigia.passo() == []          # começa a contar
+    agora[0] = 50
+    assert vigia.passo() == []
+    cliente_falso.tarefas = {"downloads": [], "generations": [{"task_id": "g"}]}
+    agora[0] = 120
+    assert vigia.passo() == []          # gerando: zera a contagem
+    cliente_falso.tarefas = {"downloads": [], "generations": []}
+    agora[0] = 130
+    assert vigia.passo() == []
+    agora[0] = 231
+    assert vigia.passo() == ["qwen-tts-1.7B"]
+
+
+def test_vigia_sem_modelo_carregado_nao_faz_nada(cliente_falso):
+    vigia = VigiaVoicebox(cliente_falso, ocioso_s=0)
+    assert vigia.passo() == [] and vigia.passo() == []
+    assert cliente_falso.descarregados == []
+
+
+# ---- cliente HTTP real (com transporte simulado) -------------------------------------------------------------
+
+def test_cliente_http_caminhos(tmp_path):
+    vistos = []
+
+    def responder(pedido: httpx.Request) -> httpx.Response:
+        vistos.append((pedido.method, pedido.url.path))
+        rota = (pedido.method, pedido.url.path)
+        if rota == ("GET", "/profiles"):
+            return httpx.Response(200, json=[{"id": "p1", "name": "Eu"}])
+        if rota == ("POST", "/generate"):
+            assert json.loads(pedido.content)["profile_id"] == "p1"
+            return httpx.Response(200, json={"id": "g1", "status": "generating"})
+        if rota == ("GET", "/history/g1"):
+            return httpx.Response(200, json={"id": "g1", "status": "completed"})
+        if rota == ("GET", "/audio/g1"):
+            return httpx.Response(200, content=b"RIFF....WAVE")
+        if rota == ("POST", "/transcribe"):
+            return httpx.Response(202, json={"detail": {"message": "Whisper model base is being downloaded"}})
+        if rota == ("POST", "/profiles/p1/samples"):
+            assert b"reference_text" in pedido.content
+            return httpx.Response(200, json={"id": "s1"})
+        if rota == ("GET", "/models/status"):
+            return httpx.Response(200, json={"models": [{"model_name": "chatterbox-tts", "loaded": True}]})
+        if rota == ("POST", "/models/chatterbox-tts/unload"):
+            return httpx.Response(200, json={"message": "ok"})
+        return httpx.Response(404, json={"detail": "Profile not found"})
+
+    cliente = ClienteVoicebox("http://voicebox:17493/", transporte=httpx.MockTransport(responder))
+    assert cliente.listar_perfis()[0]["id"] == "p1"
+    assert cliente.gerar({"profile_id": "p1", "text": "oi"})["id"] == "g1"
+    assert cliente.geracao("g1")["status"] == "completed"
+    destino = tmp_path / "a.wav"
+    cliente.baixar_audio("g1", destino)
+    assert destino.read_bytes() == b"RIFF....WAVE"
+    audio = tmp_path / "s.wav"
+    audio.write_bytes(b"x")
+    with pytest.raises(ModeloBaixando):
+        cliente.transcrever(audio, "pt")
+    assert cliente.adicionar_amostra("p1", audio, "oi")["id"] == "s1"
+    assert cliente.modelos()[0]["loaded"] is True
+    cliente.descarregar_modelo("chatterbox-tts")
+    with pytest.raises(ErroVoicebox) as erro:
+        cliente.geracao("nao-existe")
+    assert erro.value.status == 404 and erro.value.detalhe == "Profile not found"
+    with pytest.raises(ErroVoicebox):
+        cliente.baixar_audio("nao-existe", tmp_path / "b.wav")
+
+
+def test_cliente_http_fora_do_ar():
+    def recusar(pedido):
+        raise httpx.ConnectError("recusado", request=pedido)
+
+    cliente = ClienteVoicebox("http://voicebox:17493", transporte=httpx.MockTransport(recusar))
+    with pytest.raises(VoiceboxIndisponivel):
+        cliente.saude()

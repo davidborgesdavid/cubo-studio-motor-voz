@@ -1,0 +1,133 @@
+"""Cliente falso do Voicebox: mesma interface de `ClienteVoiceboxBase`, tudo em memória."""
+from __future__ import annotations
+
+import math
+import struct
+import wave
+from pathlib import Path
+from typing import Any
+
+from motor.voicebox import ErroVoicebox, ModeloBaixando
+
+
+def escrever_wav(destino: Path, segundos: float = 0.3, taxa: int = 16000) -> None:
+    with wave.open(str(destino), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(taxa)
+        quadros = b"".join(struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / taxa)))
+                           for i in range(int(segundos * taxa)))
+        w.writeframes(quadros)
+
+
+class ClienteFalso:
+    def __init__(self) -> None:
+        self.perfis: dict[str, dict[str, Any]] = {
+            "p-david": {"id": "p-david", "name": "David", "language": "pt", "voice_type": "cloned",
+                        "default_engine": "chatterbox", "sample_count": 1, "description": None},
+        }
+        self.amostras: list[tuple[str, str, str]] = []
+        self.geracoes: dict[str, dict[str, Any]] = {}
+        self.pedidos: list[dict[str, Any]] = []
+        self.chamadas: list[str] = []
+        self.canceladas: list[str] = []
+        self.descarregados: list[str] = []
+        self.modelos_estado = [{"model_name": "qwen-tts-1.7B", "loaded": False},
+                               {"model_name": "chatterbox-tts", "loaded": False}]
+        self.tarefas: dict[str, Any] = {"downloads": [], "generations": []}
+        # comportamento configurável
+        self.consultas_ate_concluir = 2
+        self.estado_final = "completed"
+        self.erro: Exception | None = None  # levantado em qualquer chamada
+        self.erro_amostra: Exception | None = None
+        self.baixando_whisper = 0  # quantas vezes /transcribe responde 202
+        self.texto_transcrito = "Olá, esta é a minha voz."
+
+    def _registrar(self, nome: str) -> None:
+        self.chamadas.append(nome)
+        if self.erro is not None:
+            raise self.erro
+
+    def saude(self) -> dict[str, Any]:
+        self._registrar("saude")
+        return {"status": "healthy", "model_loaded": False, "gpu_available": True}
+
+    def listar_perfis(self) -> list[dict[str, Any]]:
+        self._registrar("listar_perfis")
+        return list(self.perfis.values())
+
+    def criar_perfil(self, dados: dict[str, Any]) -> dict[str, Any]:
+        self._registrar("criar_perfil")
+        perfil = {"id": f"p-{len(self.perfis) + 1}", "voice_type": "cloned", "sample_count": 0,
+                  "default_engine": dados.get("default_engine"), "description": dados.get("description"),
+                  "name": dados["name"], "language": dados["language"]}
+        self.perfis[perfil["id"]] = perfil
+        return perfil
+
+    def apagar_perfil(self, perfil_id: str) -> None:
+        self._registrar("apagar_perfil")
+        self.perfis.pop(perfil_id, None)
+
+    def adicionar_amostra(self, perfil_id: str, audio: Path, transcricao: str) -> dict[str, Any]:
+        self._registrar("adicionar_amostra")
+        if self.erro_amostra is not None:
+            raise self.erro_amostra
+        if perfil_id not in self.perfis:
+            raise ErroVoicebox(400, f"Profile {perfil_id} not found")
+        self.amostras.append((perfil_id, audio.name, transcricao))
+        self.perfis[perfil_id]["sample_count"] += 1
+        return {"id": f"s-{len(self.amostras)}", "profile_id": perfil_id, "audio_path": "x.wav",
+                "reference_text": transcricao}
+
+    def transcrever(self, audio: Path, idioma: str | None) -> str:
+        self._registrar("transcrever")
+        if self.baixando_whisper > 0:
+            self.baixando_whisper -= 1
+            raise ModeloBaixando("Whisper model base is being downloaded")
+        return self.texto_transcrito
+
+    def gerar(self, pedido: dict[str, Any]) -> dict[str, Any]:
+        self._registrar("gerar")
+        if pedido["profile_id"] not in self.perfis:
+            raise ErroVoicebox(404, "Profile not found")
+        self.pedidos.append(pedido)
+        gid = f"g-{len(self.geracoes) + 1}"
+        perfil = self.perfis[pedido["profile_id"]]
+        self.geracoes[gid] = {"id": gid, "status": "generating", "consultas": 0,
+                              "engine": pedido.get("engine") or perfil.get("default_engine") or "qwen",
+                              "model_size": pedido.get("model_size"), "duration": 0.3, "seed": pedido.get("seed"),
+                              "error": None}
+        return {"id": gid, "status": "generating"}
+
+    def geracao(self, geracao_id: str) -> dict[str, Any]:
+        self._registrar("geracao")
+        g = self.geracoes[geracao_id]
+        g["consultas"] += 1
+        if g["status"] == "generating" and g["consultas"] >= self.consultas_ate_concluir:
+            g["status"] = self.estado_final
+            if self.estado_final == "failed":
+                g["error"] = "CUDA out of memory"
+        return dict(g)
+
+    def cancelar(self, geracao_id: str) -> None:
+        self._registrar("cancelar")
+        self.canceladas.append(geracao_id)
+
+    def baixar_audio(self, geracao_id: str, destino: Path) -> None:
+        self._registrar("baixar_audio")
+        escrever_wav(destino)
+
+    def tarefas_ativas(self) -> dict[str, Any]:
+        self._registrar("tarefas_ativas")
+        return self.tarefas
+
+    def modelos(self) -> list[dict[str, Any]]:
+        self._registrar("modelos")
+        return self.modelos_estado
+
+    def descarregar_modelo(self, nome: str) -> None:
+        self._registrar("descarregar_modelo")
+        self.descarregados.append(nome)
+        for m in self.modelos_estado:
+            if m["model_name"] == nome:
+                m["loaded"] = False

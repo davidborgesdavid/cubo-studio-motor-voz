@@ -1,0 +1,80 @@
+# src/motor/app.py
+from __future__ import annotations
+
+import json
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+from .arquivos import ESTADOS_FINAIS, ID_JOB, ler_json
+from .base import Motor
+from .contrato import Manifest
+from .executor import Executor, JobJaAtivo, MotorOcupado
+from .gpu import info_gpu
+
+
+class PedidoJob(BaseModel):
+    job_id: str
+
+
+def _erro(status: int, codigo: str, mensagem: str) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"codigo": codigo, "mensagem": mensagem})
+
+
+def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos: int = 1,
+              vigia: bool = True) -> FastAPI:
+    raiz = Path(raiz).resolve()
+    executor = Executor(motor, raiz, ocioso_s=ocioso_s, max_simultaneos=max_simultaneos)
+    nomes = {c.nome for c in motor.capacidades}
+
+    @asynccontextmanager
+    async def ciclo(_app: FastAPI):
+        parar = executor.iniciar_vigia() if vigia else None
+        yield
+        if parar is not None:
+            parar.set()
+
+    app = FastAPI(title=f"cubo-studio {motor.nome}", lifespan=ciclo)
+    app.state.executor = executor
+
+    @app.get("/manifest")
+    def manifest() -> dict[str, Any]:
+        return Manifest(nome=motor.nome, versao=motor.versao, usa_gpu=motor.usa_gpu,
+                        capacidades=motor.capacidades).model_dump()
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "modelo_carregado": executor.carregado, "ocupado": executor.ocupado, "gpu": info_gpu(),
+                "jobs_ativos": executor.jobs_ativos()}
+
+    @app.post("/jobs", status_code=202, response_model=None)
+    def receber(pedido: PedidoJob) -> dict[str, Any] | JSONResponse:
+        if not ID_JOB.match(pedido.job_id):
+            return _erro(400, "ENTRADA_INVALIDA", "job_id inválido")
+        arquivo = raiz / "trabalho" / pedido.job_id / "job.json"
+        if not arquivo.is_file():
+            return _erro(400, "ENTRADA_INVALIDA", "job.json não encontrado")
+        try:
+            dados = json.loads(arquivo.read_text(encoding="utf-8"))  # leitura única, sem laço de repetição
+        except (json.JSONDecodeError, OSError):
+            return _erro(400, "ENTRADA_INVALIDA", "job.json ilegível")
+        if not isinstance(dados, dict) or dados.get("capacidade") not in nomes:
+            return _erro(400, "ENTRADA_INVALIDA", "capacidade não oferecida por este motor")
+        try:
+            if ler_json(arquivo.with_name("status.json")).get("status") in ESTADOS_FINAIS:
+                return _erro(409, "JA_FINALIZADO", "job já finalizado")
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            pass
+        try:
+            executor.iniciar(pedido.job_id)
+        except JobJaAtivo:
+            return _erro(409, "OCUPADO", "job já está em execução")
+        except MotorOcupado:
+            return _erro(409, "OCUPADO", "motor ocupado")
+        return {"aceito": True}
+
+    return app
