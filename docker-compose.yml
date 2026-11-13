@@ -4,8 +4,8 @@
 # Rede: no Coolify, ligar 'Connect to Predefined Network' e 'Consistent Container Names';
 # a central acha o adaptador por motor-<uuid do app>:8000. Nenhuma porta publicada no host.
 # Pastas no host (dono: david, UID 1001), criar antes do primeiro deploy:
-#   /data/david/cubo-studio/voicebox  -> banco SQLite, perfis, amostras, gerações, cache do Voicebox
-#   /data/david/cubo-studio/modelos   -> pesos (Hugging Face), compartilhado com os outros motores
+#   nenhuma: o Voicebox cria /data/david/cubo-studio/voicebox (banco, perfis, gerações) e
+#   /data/david/cubo-studio/pesos (pesos do Hugging Face, compartilhado com os outros motores)
 services:
   voicebox:
     # Build direto da tag oficial (não há imagem publicada; ghcr.io/jamiepine/voicebox ainda é "coming soon").
@@ -18,17 +18,20 @@ services:
     environment:
       - LOG_LEVEL=info
       # a imagem roda como 'voicebox'; com UID 1001 o HOME original não é gravável
-      - HOME=/app/data/home
-      - HF_HOME=/modelos/huggingface
-      - VOICEBOX_MODELS_DIR=/modelos/huggingface/hub
+      - HOME=/tmp
+      - HF_HOME=/studio/pesos/huggingface
+      - VOICEBOX_MODELS_DIR=/studio/pesos/huggingface/hub
       - NUMBA_CACHE_DIR=/tmp/numba_cache
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
     volumes:
       # /app/data = diretório de dados do Voicebox (WORKDIR /app + "data", ver backend/config.py)
-      - /data/david/cubo-studio/voicebox:/app/data
-      - /data/david/cubo-studio/modelos:/modelos
+      # a raiz do estúdio já existe e é do david (UID 1001); o Voicebox cria voicebox/ e pesos/ dentro dela
+      # (montar subpastas inexistentes faria o Docker criá-las como root)
+      - /data/david/cubo-studio:/studio
+    # mesmo comando da imagem, mas com o diretório de dados fora de /app (que é do usuário da imagem)
+    command: ["python", "-m", "backend.main", "--host", "0.0.0.0", "--port", "17493", "--data-dir", "/studio/voicebox"]
     expose:
       - "17493"
     labels:
