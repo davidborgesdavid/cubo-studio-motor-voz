@@ -35,9 +35,9 @@ services:
     expose:
       - "17493"
     labels:
-      # Basic auth (receita do Coolify para Docker Compose). Gere com: htpasswd -nbB david 'senha'
-      # e cole em VOICEBOX_BASICAUTH (formato usuario:hash-bcrypt). Com "Escape special characters in
-      # labels" ligado (padrão), escreva cada $ do hash uma vez só.
+      # Basic auth do Traefik. VOICEBOX_BASICAUTH = david:{SHA}<base64(sha1(senha))> (sem '$').
+      # No app do Coolify, 'Escape special characters in labels' DESLIGADO: ligado, o ${...} chega literal ao
+      # Traefik, o middleware fica inválido e o roteador some (404). Hash bcrypt tem '$' e quebra com ele desligado.
       - "traefik.http.middlewares.voz-auth.basicauth.users=${VOICEBOX_BASICAUTH}"
       - "coolify.traefik.middlewares=voz-auth"
     deploy:
