@@ -41,7 +41,7 @@ services:
       resources:
         limits:
           cpus: "3"
-          memory: 10G
+          memory: 8G
         reservations:
           devices:
             - driver: nvidia
