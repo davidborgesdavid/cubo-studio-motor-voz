@@ -43,7 +43,8 @@ services:
     deploy:
       resources:
         limits:
-          cpus: "3"
+          # teto do Studio inteiro = 4 CPUs (central 0,5 + OpenList 0,5 + adaptador 0,5 + Voicebox 2,5)
+          cpus: "2.5"
           memory: 8G
         reservations:
           devices:
