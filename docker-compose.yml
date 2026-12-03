@@ -29,7 +29,10 @@ services:
       # /app/data = diretório de dados do Voicebox (WORKDIR /app + "data", ver backend/config.py)
       # a raiz do estúdio já existe e é do david (UID 1001); o Voicebox cria voicebox/ e pesos/ dentro dela
       # (montar subpastas inexistentes faria o Docker criá-las como root)
-      - /data/david/cubo-studio:/studio
+      # Só as subpastas que este container usa (revisão do Wellington, 2026-12-03): todos rodam com uid 1001,
+      # então permissão de pasta não isola nada; clientes/, editor/, brutos/ etc. ficam de fora.
+      - /data/david/cubo-studio/voicebox:/studio/voicebox
+      - /data/david/cubo-studio/pesos:/studio/pesos
     # mesmo comando da imagem, mas com o diretório de dados fora de /app (que é do usuário da imagem)
     command: ["python", "-m", "backend.main", "--host", "0.0.0.0", "--port", "17493", "--data-dir", "/studio/voicebox"]
     expose:
@@ -67,7 +70,11 @@ services:
       - MOTOR_OCIOSO_S=${MOTOR_OCIOSO_S:-120}
       - MOTOR_MAX_SIMULTANEOS=1
     volumes:
-      - /data/david/cubo-studio:/studio
+      # Só as subpastas que este container usa (revisão do Wellington, 2026-12-03): todos rodam com uid 1001,
+      # então permissão de pasta não isola nada; clientes/, editor/, brutos/ etc. ficam de fora.
+      - /data/david/cubo-studio/entrada:/studio/entrada
+      - /data/david/cubo-studio/trabalho:/studio/trabalho
+      - /data/david/cubo-studio/saida:/studio/saida
     expose:
       - "8000"
     deploy:
