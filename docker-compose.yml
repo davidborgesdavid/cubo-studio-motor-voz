@@ -85,3 +85,10 @@ services:
         limits:
           cpus: "0.5"
           memory: 512M
+        # Só "utility" (NVML): o adaptador mede a VRAM livre para o /health, sem rodar nada na GPU.
+        # Sem isso o /health vem com gpu: null e a fila da central acha que a GPU está ocupada.
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [utility]
