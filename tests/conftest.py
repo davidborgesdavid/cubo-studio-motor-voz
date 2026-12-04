@@ -2,7 +2,7 @@
 import pytest
 
 from motor.voz import MotorVoz
-from tests.falso import ClienteFalso
+from tests.falso import ClienteFalso, DesenhistaFalso
 
 
 @pytest.fixture
@@ -18,8 +18,13 @@ def cliente_falso():
 
 
 @pytest.fixture
-def motor(cliente_falso):
-    return MotorVoz(cliente_falso, timeout_s=30, intervalo_s=0.01)
+def desenhista_falso():
+    return DesenhistaFalso()
+
+
+@pytest.fixture
+def motor(cliente_falso, desenhista_falso):
+    return MotorVoz(cliente_falso, timeout_s=30, intervalo_s=0.01, desenhista=desenhista_falso)
 
 
 @pytest.fixture

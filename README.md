@@ -17,6 +17,7 @@ motor-voz pela central.
 | `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao` | `fala.wav` ou `fala.mp3`, `fala.json` |
 | `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao`, `descricao`, `adicionar` (acrescenta a amostra a um perfil existente) | `voz.json` |
 | `listar-vozes` | leve, sem GPU | nenhuma | nenhum | `vozes.json` |
+| `desenhar-voz` | pesada, GPU (serviço `desenhista`, Qwen3-TTS VoiceDesign 1.7B), `vram_mb` 6000 | nenhuma | `descricao` (obrigatório: gênero, idade, sotaque, timbre, ritmo), `nome` (sem ele: só prévias; com ele: cria o perfil), `semente` (0), `variacoes` (1–4, só sem nome), `texto_referencia`, `idioma` (`pt`), `formato` (`mp3`) | `previa-s<semente>.mp3`, `desenho.json` |
 
 Para pt-BR, os dois candidatos são `modelo: "qwen"` (Qwen3-TTS) e `modelo: "chatterbox"` (Chatterbox Multilingual).
 O usuário escolhe de ouvido: gere a mesma frase com os dois (ou fixe `modelo_padrao` no perfil e omita `modelo`).
@@ -43,6 +44,14 @@ carregado, devolvendo a VRAM à produção.
 O Voicebox **não descarrega sozinho** quando ocioso. Para cobrir o uso direto pela UI, o adaptador roda também um
 **vigia** (`VOICEBOX_OCIOSO_S`, padrão 600 s; 0 desliga): a cada 60 s olha `GET /tasks/active` e
 `GET /models/status`; se há modelo carregado e nenhuma geração/download por esse tempo, descarrega tudo.
+
+### desenhar-voz (voz por descrição)
+
+Segue o fluxo que o README do Qwen3-TTS recomenda para voz desenhada reutilizável: o VoiceDesign fala uma referência
+de ~10 s e ela vira a amostra de um perfil **clonado** no Voicebox (`default_engine: qwen`), com o texto exato (sem
+Whisper). Assim a voz é a mesma em qualquer `falar`; gerar tudo no VoiceDesign mudaria o timbre a cada fala.
+O serviço `desenhista` roda sobre a imagem do Voicebox (mesmo `qwen-tts` e cache de pesos), carrega o modelo no
+primeiro pedido e descarrega sozinho depois de `DESENHISTA_OCIOSO_S` (300 s) ou quando o motor fica ocioso.
 
 ## Voicebox: fatos verificados
 

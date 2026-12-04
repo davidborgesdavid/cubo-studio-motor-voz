@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 
 from .app import criar_app
+from .desenhista import ClienteDesenhista
 from .vigia_voicebox import VigiaVoicebox
 from .voicebox import ClienteVoicebox
 from .voz import MotorVoz
@@ -11,9 +12,12 @@ from .voz import MotorVoz
 logging.basicConfig(level=logging.INFO)
 
 cliente = ClienteVoicebox(os.environ.get("VOICEBOX_URL", "http://voicebox:17493"))
+# desenhar-voz (Qwen VoiceDesign). Vazio: a capacidade responde FALHA_FERRAMENTA.
+_url_desenhista = os.environ.get("DESENHISTA_URL", "")
+desenhista = ClienteDesenhista(_url_desenhista) if _url_desenhista else None
 
 app = criar_app(
-    MotorVoz(cliente, timeout_s=float(os.environ.get("VOICEBOX_TIMEOUT_S", "1800"))),
+    MotorVoz(cliente, timeout_s=float(os.environ.get("VOICEBOX_TIMEOUT_S", "1800")), desenhista=desenhista),
     Path(os.environ.get("STUDIO_ROOT", "/studio")),
     ocioso_s=float(os.environ.get("MOTOR_OCIOSO_S", "120")),
     max_simultaneos=int(os.environ.get("MOTOR_MAX_SIMULTANEOS", "1")),

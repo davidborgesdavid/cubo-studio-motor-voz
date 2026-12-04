@@ -1,5 +1,6 @@
-# Deploy no Coolify (build pack "Docker Compose"): UM app com dois serviços.
+# Deploy no Coolify (build pack "Docker Compose"): UM app com três serviços.
 #   voicebox: o Voicebox v0.5.0 (UI + API, GPU). Domínio voz.cubosuite.com.br, basic auth do Traefik.
+#   desenhista: Qwen3-TTS VoiceDesign (desenhar-voz), sobre a imagem do voicebox. Só o motor chama.
 #   motor:    o adaptador motor-voz (contrato dos motores), fala com o voicebox por http://voicebox:17493.
 # Rede: no Coolify, ligar 'Connect to Predefined Network' e 'Consistent Container Names';
 # a central acha o adaptador por motor-<uuid do app>:8000. Nenhuma porta publicada no host.
@@ -49,9 +50,47 @@ services:
     deploy:
       resources:
         limits:
-          # teto do Studio inteiro = 4 CPUs (central 0,5 + OpenList 0,5 + adaptador 0,5 + Voicebox 2,5)
-          cpus: "2.5"
-          memory: 8G
+          # teto do Studio inteiro = 4 CPUs / 12 GB somando os limites. Fatia da voz (inalterada desde 12/2026):
+          # 3 CPUs / 8,5 GB = adaptador 0,5/512M + voicebox 2,0/5G + desenhista 0,5/3G. Os pesos vão direto
+          # para a GPU (device_map), então a RAM só segura o processo e os pedaços em trânsito.
+          cpus: "2.0"
+          memory: 5G
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  desenhista:
+    # Qwen3-TTS VoiceDesign (voz criada por descrição) para a capacidade desenhar-voz. Usa a imagem do voicebox
+    # acima como base (mesmo qwen-tts, torch e cache de pesos); só o motor fala com ele, pela rede do compose.
+    build:
+      context: ./desenhista
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - voicebox
+    user: "1001:1001"
+    environment:
+      - HOME=/tmp
+      - HF_HOME=/studio/pesos/huggingface
+      - NUMBA_CACHE_DIR=/tmp/numba_cache
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+      # sai da GPU sozinho depois disto sem uso (o motor também pede ao ficar ocioso)
+      - DESENHISTA_OCIOSO_S=${DESENHISTA_OCIOSO_S:-300}
+    volumes:
+      # só o cache de pesos; o áudio volta pela resposta HTTP
+      - /data/david/cubo-studio/pesos:/studio/pesos
+    expose:
+      - "8100"
+    deploy:
+      resources:
+        limits:
+          # sai da fatia do voicebox (ver lá); os dois nunca geram ao mesmo tempo (motor com 1 job por vez)
+          cpus: "0.5"
+          memory: 3G
         reservations:
           devices:
             - driver: nvidia
@@ -65,9 +104,11 @@ services:
     restart: unless-stopped
     depends_on:
       - voicebox
+      - desenhista
     environment:
       - STUDIO_ROOT=/studio
       - VOICEBOX_URL=http://voicebox:17493
+      - DESENHISTA_URL=http://desenhista:8100
       - VOICEBOX_TIMEOUT_S=${VOICEBOX_TIMEOUT_S:-1800}
       - VOICEBOX_OCIOSO_S=${VOICEBOX_OCIOSO_S:-600}
       - MOTOR_OCIOSO_S=${MOTOR_OCIOSO_S:-120}

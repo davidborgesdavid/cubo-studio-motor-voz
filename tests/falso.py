@@ -138,3 +138,21 @@ class ClienteFalso:
         for m in self.modelos_estado:
             if m["model_name"] == nome:
                 m["loaded"] = False
+
+
+class DesenhistaFalso:
+    """Desenhista (Qwen VoiceDesign) em memória: grava um WAV curto por pedido."""
+
+    def __init__(self) -> None:
+        self.pedidos: list[dict[str, Any]] = []
+        self.descarregamentos = 0
+        self.erro: Exception | None = None
+
+    def desenhar(self, descricao: str, texto: str, idioma: str, semente: int, destino: Path) -> None:
+        if self.erro is not None:
+            raise self.erro
+        self.pedidos.append({"descricao": descricao, "texto": texto, "idioma": idioma, "semente": semente})
+        escrever_wav(destino)
+
+    def descarregar(self) -> None:
+        self.descarregamentos += 1

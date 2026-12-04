@@ -18,6 +18,7 @@ from typing import Any
 
 from .base import ErroDeJob, Job, JobCancelado, Motor, Progresso
 from .contrato import Capacidade
+from .desenhista import ClienteDesenhistaBase, DesenhistaIndisponivel, ErroDesenhista
 from .voicebox import ClienteVoiceboxBase, ErroVoicebox, ModeloBaixando, VoiceboxIndisponivel
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,18 @@ VRAM_CLONAR_MB = 3000
 # transcrição como referência: texto errado = voz pior. turbo (large-v3-turbo) é o melhor custo/qualidade.
 WHISPER_PADRAO = "turbo"
 WHISPERS = ["base", "small", "medium", "large", "turbo"]
+# desenhar-voz roda o Qwen3-TTS VoiceDesign 1.7B no serviço desenhista (bf16, ~4,5 GB + ativações).
+VRAM_DESENHAR_MB = 6000
+IDIOMAS_DESENHO = ["pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh"]
+MAX_VARIACOES = 4
+# Referência falada pela voz desenhada (~10 s): vira a amostra do perfil clonado. Frases variadas (pergunta,
+# afirmação, pausa) dão ao clone mais da entonação da voz do que uma frase só.
+TEXTO_REFERENCIA = {
+    "pt": "Oi, tudo bem? Hoje eu vou te mostrar uma novidade que vai facilitar muito o seu dia. É simples, "
+          "rápido e funciona de verdade. Fica comigo até o final, que eu te explico tudo.",
+    "en": "Hi, how are you? Today I'm going to show you something that will make your day a lot easier. It's "
+          "simple, fast, and it actually works. Stay with me until the end and I'll explain everything.",
+}
 
 
 def _esquema(propriedades: dict[str, Any], obrigatorios: list[str] | None = None) -> dict[str, Any]:
@@ -74,6 +87,24 @@ PARAMETROS_CLONAR = _esquema({
                   "description": "se o perfil já existe, acrescenta a amostra em vez de recusar"},
 }, ["nome", "consentimento"])
 
+PARAMETROS_DESENHAR = _esquema({
+    "descricao": {"type": "string", "minLength": 1, "maxLength": 1000,
+                  "description": "como a voz soa: gênero, idade, timbre, sotaque, ritmo, energia, estilo "
+                                 "(ex.: 'Locutor brasileiro, 35 anos, paulistano, voz grave e calorosa, ritmo "
+                                 "fluido de anúncio')"},
+    "nome": {"type": "string", "minLength": 1, "maxLength": 100,
+             "description": "sem nome: só prévias para ouvir; com nome: cria a voz no Voicebox (use em falar)"},
+    "semente": {"type": "integer", "minimum": 0, "default": 0,
+                "description": "a mesma descrição + semente repete a voz; para criar, use a semente da prévia"},
+    "variacoes": {"type": "integer", "minimum": 1, "maximum": MAX_VARIACOES, "default": 1,
+                  "description": "prévias com sementes seguidas (só sem nome)"},
+    "texto_referencia": {"type": "string", "minLength": 1, "maxLength": 500,
+                         "description": "o que a voz fala na prévia e na amostra do perfil (padrão: frase "
+                                        "neutra de ~10 s)"},
+    "idioma": {"type": "string", "enum": IDIOMAS_DESENHO, "default": "pt"},
+    "formato": {"type": "string", "enum": ["wav", "mp3"], "default": "mp3"},
+}, ["descricao"])
+
 
 class MotorVoz(Motor):
     nome = "motor-voz"
@@ -82,11 +113,14 @@ class MotorVoz(Motor):
         Capacidade(nome="falar", pesada=True, vram_mb=VRAM_FALAR_MB, parametros=PARAMETROS_FALAR),
         Capacidade(nome="clonar-voz", pesada=True, vram_mb=VRAM_CLONAR_MB, parametros=PARAMETROS_CLONAR),
         Capacidade(nome="listar-vozes", pesada=False, vram_mb=0, parametros=_esquema({})),
+        Capacidade(nome="desenhar-voz", pesada=True, vram_mb=VRAM_DESENHAR_MB, parametros=PARAMETROS_DESENHAR),
     ]
 
     def __init__(self, cliente: ClienteVoiceboxBase, timeout_s: float = 1800.0, intervalo_s: float = 1.0,
-                 dormir: Callable[[float], None] = time.sleep, relogio: Callable[[], float] = time.monotonic):
+                 dormir: Callable[[float], None] = time.sleep, relogio: Callable[[], float] = time.monotonic,
+                 desenhista: ClienteDesenhistaBase | None = None):
         self.cliente = cliente
+        self.desenhista = desenhista
         self.timeout_s = timeout_s
         self.intervalo_s = intervalo_s
         self._dormir = dormir
@@ -99,6 +133,11 @@ class MotorVoz(Motor):
 
     def descarregar(self) -> None:
         descarregar_modelos(self.cliente)
+        if self.desenhista is not None:
+            try:
+                self.desenhista.descarregar()
+            except Exception:  # noqa: BLE001 - melhor esforço (o desenhista também descarrega sozinho)
+                log.exception("falha ao descarregar o desenhista")
 
     def processar(self, job: Job, progresso: Progresso) -> list[Path]:
         job.saida.mkdir(parents=True, exist_ok=True)
@@ -108,6 +147,8 @@ class MotorVoz(Motor):
             return self._clonar(job, progresso)
         if job.capacidade == "listar-vozes":
             return self._listar(job, progresso)
+        if job.capacidade == "desenhar-voz":
+            return self._desenhar(job, progresso)
         raise ErroDeJob("ENTRADA_INVALIDA", f"capacidade desconhecida: {job.capacidade}")
 
     # ---- capacidades ---------------------------------------------------------------------------------------
@@ -264,6 +305,87 @@ class MotorVoz(Motor):
         progresso(1.0, "voz pronta")
         return [destino]
 
+    def _desenhar(self, job: Job, progresso: Progresso) -> list[Path]:
+        """Voz a partir de uma descrição (Qwen3-TTS VoiceDesign).
+
+        Fluxo recomendado pelo Qwen para voz desenhada reutilizável: o VoiceDesign fala uma referência curta,
+        e essa referência vira a amostra de um perfil clonado (Qwen Base no Voicebox). Assim a voz fica a mesma
+        em qualquer texto; gerar tudo direto no VoiceDesign mudaria o timbre a cada fala.
+        """
+        if self.desenhista is None:
+            raise ErroDeJob("FALHA_FERRAMENTA", "desenhista não configurado (DESENHISTA_URL)")
+        p = job.parametros
+        descricao = _texto_param(p, "descricao", obrigatorio=True)
+        if len(descricao) > 1000:
+            raise ErroDeJob("ENTRADA_INVALIDA", "descricao com mais de 1000 caracteres")
+        nome = _texto_param(p, "nome")
+        if len(nome) > 100:
+            raise ErroDeJob("ENTRADA_INVALIDA", "nome com mais de 100 caracteres")
+        idioma = _enum_param(p, "idioma", IDIOMAS_DESENHO, "pt")
+        formato = _enum_param(p, "formato", ["wav", "mp3"], "mp3")
+        semente = _inteiro_param(p, "semente", 0, 0, 2**31 - 1)
+        variacoes = _inteiro_param(p, "variacoes", 1, 1, MAX_VARIACOES)
+        if nome and variacoes > 1:
+            raise ErroDeJob("ENTRADA_INVALIDA",
+                            "para criar a voz, mande só a semente escolhida (variacoes: 1); "
+                            "sem nome, ouça as prévias primeiro")
+        texto = _texto_param(p, "texto_referencia") or TEXTO_REFERENCIA.get(idioma) or TEXTO_REFERENCIA["en"]
+        if len(texto) > 500:
+            raise ErroDeJob("ENTRADA_INVALIDA", "texto_referencia com mais de 500 caracteres")
+        if nome and self._achar_perfil(nome) is not None:
+            raise ErroDeJob("VOZ_JA_EXISTE", f"já existe a voz '{nome}'; escolha outro nome")
+
+        previas: list[dict[str, Any]] = []
+        wavs: list[Path] = []
+        for i in range(variacoes):
+            s = semente + i
+            progresso(0.1 + 0.6 * i / variacoes, f"desenhando a voz (semente {s})")
+            wav = job.saida / f"previa-s{s}.wav"
+            self._chamar(self.desenhista.desenhar, descricao, texto, idioma, s, wav)
+            wavs.append(wav)
+            previas.append({"semente": s, "wav": wav})
+
+        voz = None
+        if nome:
+            progresso(0.8, "criando a voz no Voicebox")
+            agora = datetime.now(UTC).isoformat(timespec="seconds")
+            dados = {"name": nome, "language": idioma, "voice_type": "cloned", "default_engine": "qwen",
+                     "description": f"Voz desenhada (Qwen VoiceDesign, semente {semente}, {agora}): {descricao}"[:500]}
+            perfil = self._chamar(self.cliente.criar_perfil, dados)
+            try:
+                self._chamar(self.cliente.adicionar_amostra, perfil["id"], wavs[0], texto)
+            except ErroDeJob:
+                try:
+                    self.cliente.apagar_perfil(perfil["id"])
+                except Exception:  # noqa: BLE001 - melhor esforço
+                    log.exception("falha ao apagar o perfil %s após erro na amostra", perfil["id"])
+                raise
+            voz = {"id": perfil["id"], "nome": perfil.get("name", nome), "modelo_padrao": "qwen"}
+
+        saidas: list[Path] = []
+        for previa in previas:
+            audio = previa.pop("wav")
+            if formato == "mp3":
+                mp3 = audio.with_suffix(".mp3")
+                _converter_mp3(audio, mp3)
+                audio.unlink(missing_ok=True)
+                audio = mp3
+            previa["arquivo"] = audio.name
+            saidas.append(audio)
+
+        meta = job.saida / "desenho.json"
+        meta.write_text(json.dumps({
+            "descricao": descricao,
+            "idioma": idioma,
+            "texto_referencia": texto,
+            "previas": previas,
+            "voz": voz,
+            "proximo_passo": (f"use falar com voz '{voz['nome']}'" if voz else
+                              "ouça as prévias; para criar, repita com nome e a semente escolhida"),
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        progresso(1.0, "voz pronta" if voz else f"{len(previas)} prévia(s)")
+        return [*saidas, meta]
+
     # ---- apoio ---------------------------------------------------------------------------------------------
 
     def _texto_para_falar(self, job: Job) -> str:
@@ -371,6 +493,12 @@ class MotorVoz(Motor):
             return funcao(*args)
         except VoiceboxIndisponivel as erro:
             raise ErroDeJob("VOICEBOX_INDISPONIVEL", f"Voicebox fora do ar: {erro}") from erro
+        except DesenhistaIndisponivel as erro:
+            raise ErroDeJob("FALHA_FERRAMENTA", f"desenhista fora do ar: {erro}") from erro
+        except ErroDesenhista as erro:
+            if erro.status == 422:
+                raise ErroDeJob("ENTRADA_INVALIDA", f"desenhista recusou: {erro.detalhe}") from erro
+            raise ErroDeJob("FALHA_FERRAMENTA", f"desenhista HTTP {erro.status}: {erro.detalhe}") from erro
         except ErroVoicebox as erro:
             if erro.status in (400, 413, 422):
                 raise ErroDeJob("ENTRADA_INVALIDA", f"Voicebox recusou: {erro.detalhe}") from erro
@@ -406,6 +534,13 @@ def _texto_param(p: dict[str, Any], nome: str, obrigatorio: bool = False) -> str
     if not isinstance(valor, str):
         raise ErroDeJob("ENTRADA_INVALIDA", f"{nome} precisa ser texto")
     return valor.strip()
+
+
+def _inteiro_param(p: dict[str, Any], nome: str, padrao: int, minimo: int, maximo: int) -> int:
+    valor = p.get(nome, padrao)
+    if not isinstance(valor, int) or isinstance(valor, bool) or not minimo <= valor <= maximo:
+        raise ErroDeJob("ENTRADA_INVALIDA", f"{nome} precisa ser inteiro entre {minimo} e {maximo}")
+    return valor
 
 
 def _enum_param(p: dict[str, Any], nome: str, opcoes: list[str], padrao: str | None) -> str | None:
