@@ -25,7 +25,14 @@ class VoiceboxIndisponivel(Exception):
 
 
 class ModeloBaixando(Exception):
-    """O Voicebox respondeu 202: o modelo (ex.: Whisper) está sendo baixado; tente de novo depois."""
+    """O Voicebox respondeu 202: o modelo (ex.: Whisper) está sendo baixado; tente de novo depois.
+
+    `modelo` é o nome da tarefa de download no Voicebox (ex.: "whisper-base"), quando ele informa.
+    """
+
+    def __init__(self, mensagem: str, modelo: str | None = None):
+        super().__init__(mensagem)
+        self.modelo = modelo
 
 
 class ClienteVoiceboxBase(Protocol):
@@ -53,6 +60,15 @@ def _detalhe(resposta: httpx.Response) -> str:
     if isinstance(detalhe, dict):
         return str(detalhe.get("message") or detalhe)
     return str(detalhe)
+
+
+def _modelo_baixando(resposta: httpx.Response) -> str | None:
+    try:
+        corpo = resposta.json()
+    except ValueError:
+        return None
+    detalhe = corpo.get("detail") if isinstance(corpo, dict) else None
+    return detalhe.get("model_name") if isinstance(detalhe, dict) else None
 
 
 class ClienteVoicebox:
@@ -93,7 +109,7 @@ class ClienteVoicebox:
         with audio.open("rb") as arquivo:
             resposta = self._pedir("POST", "/transcribe", files={"file": (audio.name, arquivo)}, data=dados)
         if resposta.status_code == 202:  # Whisper ainda baixando (o Voicebox devolve 202 via HTTPException)
-            raise ModeloBaixando(_detalhe(resposta))
+            raise ModeloBaixando(_detalhe(resposta), _modelo_baixando(resposta))
         return resposta.json()["text"]
 
     def gerar(self, pedido: dict[str, Any]) -> dict[str, Any]:

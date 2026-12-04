@@ -293,14 +293,43 @@ class MotorVoz(Motor):
 
     def _transcrever(self, amostra: Path, idioma: str, progresso: Progresso) -> str:
         limite = self._relogio() + self.timeout_s
+        reparado = False
         while True:
             try:
                 return self._chamar(self.cliente.transcrever, amostra, idioma)
-            except ModeloBaixando:
-                if self._relogio() >= limite:
-                    raise ErroDeJob("TEMPO_ESGOTADO", "o Whisper do Voicebox não terminou de baixar") from None
-                progresso(0.1, "Voicebox baixando o Whisper")
-                self._dormir(max(self.intervalo_s, 5.0))
+            except ModeloBaixando as baixando:
+                # O 202 dispara no Voicebox um download + carga em segundo plano. Chamar /transcribe de novo
+                # antes dela acabar abre uma segunda carga em paralelo, e as duas juntas deixam pesos no
+                # device "meta" (o Whisper quebrado fica na memória até ser descarregado). Por isso: esperar.
+                self._esperar_download(baixando.modelo, limite, progresso)
+            except ErroDeJob as erro:
+                if reparado or erro.codigo != "FALHA_FERRAMENTA" or "device meta" not in erro.mensagem:
+                    raise
+                # Whisper carregado pela metade (ver acima): descarrega e tenta uma vez mais.
+                reparado = True
+                log.warning("Whisper do Voicebox com pesos no device meta; descarregados: %s",
+                            descarregar_modelos(self.cliente))
+                progresso(0.1, "recarregando o Whisper do Voicebox")
+
+    def _esperar_download(self, modelo: str | None, limite: float, progresso: Progresso) -> None:
+        """Espera o Voicebox concluir a tarefa de download (ela só sai da lista depois de carregar o modelo)."""
+        while True:
+            if self._relogio() >= limite:
+                raise ErroDeJob("TEMPO_ESGOTADO", "o Whisper do Voicebox não terminou de baixar")
+            progresso(0.1, "Voicebox baixando o Whisper")
+            self._dormir(max(self.intervalo_s, 5.0))
+            tarefas = self._chamar(self.cliente.tarefas_ativas).get("downloads") or []
+            if modelo:
+                minhas = [t for t in tarefas if t.get("model_name") == modelo]
+            else:
+                minhas = [t for t in tarefas if str(t.get("model_name", "")).startswith("whisper")]
+            falhas = [t for t in minhas if t.get("status") == "error"]
+            if falhas:
+                raise ErroDeJob("FALHA_FERRAMENTA",
+                                f"Voicebox não conseguiu baixar o {falhas[0].get('model_name')}: "
+                                f"{falhas[0].get('error') or 'erro sem detalhe'}")
+            if not minhas:
+                return
 
     def _esperar_geracao(self, geracao_id: str, progresso: Progresso) -> dict[str, Any]:
         limite = self._relogio() + self.timeout_s

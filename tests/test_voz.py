@@ -204,6 +204,53 @@ def test_clonar_transcreve_e_espera_whisper_baixar(cliente_falso, tmp_path, amos
     assert cliente_falso.chamadas.count("transcrever") == 3
 
 
+def _baixando(status="downloading", erro=None):
+    return {"downloads": [{"model_name": "whisper-base", "status": status, "error": erro}], "generations": []}
+
+
+def test_clonar_nao_chama_transcribe_enquanto_whisper_carrega(cliente_falso, tmp_path, amostra):
+    # Chamar /transcribe com a carga do 202 ainda rodando abre uma 2a carga paralela (pesos no device meta).
+    motor = MotorVoz(cliente_falso, timeout_s=60, intervalo_s=0, dormir=lambda s: None)
+    cliente_falso.baixando_whisper = 1
+    cliente_falso.sequencia_tarefas = [_baixando(), _baixando(), {"downloads": [], "generations": []}]
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True}, [amostra])
+    motor.processar(job, _progresso)
+    chamadas = [c for c in cliente_falso.chamadas if c in ("transcrever", "tarefas_ativas")]
+    assert chamadas == ["transcrever", "tarefas_ativas", "tarefas_ativas", "tarefas_ativas", "transcrever"]
+
+
+def test_clonar_falha_se_download_do_whisper_falhar(cliente_falso, tmp_path, amostra):
+    motor = MotorVoz(cliente_falso, timeout_s=60, intervalo_s=0, dormir=lambda s: None)
+    cliente_falso.baixando_whisper = 1
+    cliente_falso.sequencia_tarefas = [_baixando("error", "disk full")]
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True}, [amostra])
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(job, _progresso)
+    assert erro.value.codigo == "FALHA_FERRAMENTA" and "disk full" in erro.value.mensagem
+    assert cliente_falso.chamadas.count("transcrever") == 1
+
+
+def test_clonar_descarrega_whisper_quebrado_e_tenta_de_novo(cliente_falso, tmp_path, amostra):
+    motor = MotorVoz(cliente_falso, timeout_s=60, intervalo_s=0, dormir=lambda s: None)
+    cliente_falso.modelos_estado.append({"model_name": "whisper-base", "loaded": True})
+    cliente_falso.erros_transcrever = [ErroVoicebox(500, "Tensor on device meta is not on the expected device cuda:0!")]
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True}, [amostra])
+    voz = json.loads(motor.processar(job, _progresso)[0].read_text(encoding="utf-8"))
+    assert voz["amostra"]["transcricao"] == "Olá, esta é a minha voz."
+    assert cliente_falso.descarregados == ["whisper-base"]
+
+
+def test_clonar_device_meta_repetido_vira_erro(cliente_falso, tmp_path, amostra):
+    motor = MotorVoz(cliente_falso, timeout_s=60, intervalo_s=0, dormir=lambda s: None)
+    meta = "Tensor on device meta is not on the expected device cuda:0!"
+    cliente_falso.erros_transcrever = [ErroVoicebox(500, meta), ErroVoicebox(500, meta)]
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True}, [amostra])
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(job, _progresso)
+    assert erro.value.codigo == "FALHA_FERRAMENTA"
+    assert cliente_falso.chamadas.count("transcrever") == 2
+
+
 def test_clonar_nome_repetido(motor, cliente_falso, tmp_path, amostra):
     job = _job(tmp_path, "clonar-voz", {"nome": "david", "consentimento": True, "transcricao": "Oi"}, [amostra])
     assert _codigo(motor, job) == "VOZ_JA_EXISTE"
@@ -291,7 +338,8 @@ def test_cliente_http_caminhos(tmp_path):
         if rota == ("GET", "/audio/g1"):
             return httpx.Response(200, content=b"RIFF....WAVE")
         if rota == ("POST", "/transcribe"):
-            return httpx.Response(202, json={"detail": {"message": "Whisper model base is being downloaded"}})
+            return httpx.Response(202, json={"detail": {"message": "Whisper model base is being downloaded",
+                                                        "model_name": "whisper-base", "downloading": True}})
         if rota == ("POST", "/profiles/p1/samples"):
             assert b"reference_text" in pedido.content
             return httpx.Response(200, json={"id": "s1"})
@@ -310,8 +358,9 @@ def test_cliente_http_caminhos(tmp_path):
     assert destino.read_bytes() == b"RIFF....WAVE"
     audio = tmp_path / "s.wav"
     audio.write_bytes(b"x")
-    with pytest.raises(ModeloBaixando):
+    with pytest.raises(ModeloBaixando) as baixando:
         cliente.transcrever(audio, "pt")
+    assert baixando.value.modelo == "whisper-base"
     assert cliente.adicionar_amostra("p1", audio, "oi")["id"] == "s1"
     assert cliente.modelos()[0]["loaded"] is True
     cliente.descarregar_modelo("chatterbox-tts")

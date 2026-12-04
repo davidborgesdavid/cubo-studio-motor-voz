@@ -41,6 +41,8 @@ class ClienteFalso:
         self.erro: Exception | None = None  # levantado em qualquer chamada
         self.erro_amostra: Exception | None = None
         self.baixando_whisper = 0  # quantas vezes /transcribe responde 202
+        self.erros_transcrever: list[Exception] = []  # levantados um a um antes de transcrever
+        self.sequencia_tarefas: list[dict[str, Any]] = []  # respostas de /tasks/active, uma por consulta
         self.texto_transcrito = "Olá, esta é a minha voz."
 
     def _registrar(self, nome: str) -> None:
@@ -83,7 +85,9 @@ class ClienteFalso:
         self._registrar("transcrever")
         if self.baixando_whisper > 0:
             self.baixando_whisper -= 1
-            raise ModeloBaixando("Whisper model base is being downloaded")
+            raise ModeloBaixando("Whisper model base is being downloaded", "whisper-base")
+        if self.erros_transcrever:
+            raise self.erros_transcrever.pop(0)
         return self.texto_transcrito
 
     def gerar(self, pedido: dict[str, Any]) -> dict[str, Any]:
@@ -119,6 +123,8 @@ class ClienteFalso:
 
     def tarefas_ativas(self) -> dict[str, Any]:
         self._registrar("tarefas_ativas")
+        if self.sequencia_tarefas:
+            return self.sequencia_tarefas.pop(0)
         return self.tarefas
 
     def modelos(self) -> list[dict[str, Any]]:
