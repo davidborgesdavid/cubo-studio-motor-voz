@@ -33,8 +33,8 @@ from pathlib import Path
 
 import soundfile as sf
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import Response
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO)
@@ -192,6 +192,16 @@ def _achar(nome: str) -> Path | None:
 
 
 app = FastAPI(title="desenhista")
+
+
+@app.exception_handler(Exception)
+async def _erro_inesperado(_pedido: Request, erro: Exception) -> JSONResponse:
+    # O motor mostra o `detail` no erro do job: sem isto, só chega "Internal Server Error" (e o david não lê os
+    # logs dos containers). Rede interna do compose: só o motor vê esta resposta.
+    log.exception("erro inesperado")
+    return JSONResponse(status_code=500, content={"detail": f"{type(erro).__name__}: {erro}"[:500]})
+
+
 if OCIOSO_S > 0:
     threading.Thread(target=_vigia, daemon=True, name="vigia-ocioso").start()
 
