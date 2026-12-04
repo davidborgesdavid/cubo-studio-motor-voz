@@ -1,4 +1,4 @@
-"""desenhar-voz: prévias do Qwen VoiceDesign e criação do perfil clonado a partir da prévia."""
+"""desenhar-voz: prévias do OmniVoice e a voz salva no desenhista a partir da prévia."""
 import json
 
 import httpx
@@ -8,7 +8,7 @@ from motor.base import ErroDeJob, Job
 from motor.desenhista import ClienteDesenhista, DesenhistaIndisponivel, ErroDesenhista
 from motor.voz import TEXTO_REFERENCIA, MotorVoz
 
-DESC = "Locutor brasileiro, 35 anos, paulistano, voz grave e calorosa"
+DESC = "masculino, adulto, grave"
 
 
 def _job(tmp_path, parametros):
@@ -44,17 +44,18 @@ def test_previa_mp3_por_padrao(motor, tmp_path):
     assert saidas[0].is_file() and not (saidas[0].with_suffix(".wav")).exists()
 
 
-def test_cria_perfil_clonado_com_a_referencia(motor, cliente_falso, desenhista_falso, tmp_path):
+def test_salva_a_voz_no_desenhista_com_a_referencia(motor, cliente_falso, desenhista_falso, tmp_path):
     job = _job(tmp_path, {"descricao": DESC, "nome": "Locutor BR", "semente": 7,
                           "texto_referencia": "Fala, pessoal. Tudo certo por aí?"})
     saidas = motor.processar(job, _p)
     meta = json.loads(saidas[-1].read_text(encoding="utf-8"))
-    perfil = next(p for p in cliente_falso.perfis.values() if p["name"] == "Locutor BR")
-    assert perfil["default_engine"] == "qwen" and "semente 7" in perfil["description"]
-    # a amostra é a própria prévia, com o texto exato (sem Whisper)
-    assert cliente_falso.amostras == [(perfil["id"], "previa-s7.wav", "Fala, pessoal. Tudo certo por aí?")]
-    assert "transcrever" not in cliente_falso.chamadas
-    assert meta["voz"] == {"id": perfil["id"], "nome": "Locutor BR", "modelo_padrao": "qwen"}
+    # a referência é a própria prévia, com o texto exato (sem Whisper); nada vai para o Voicebox
+    criada = desenhista_falso.criadas[0]
+    assert (criada["nome"], criada["referencia"], criada["texto_referencia"]) == (
+        "Locutor BR", "previa-s7.wav", "Fala, pessoal. Tudo certo por aí?")
+    assert "semente 7" in criada["descricao"]
+    assert "criar_perfil" not in cliente_falso.chamadas and "transcrever" not in cliente_falso.chamadas
+    assert meta["voz"] == {"id": "Locutor BR", "nome": "Locutor BR", "modelo_padrao": "omnivoice"}
     assert desenhista_falso.pedidos[0]["semente"] == 7
 
 
@@ -63,16 +64,10 @@ def test_criar_com_varias_variacoes_e_recusado(motor, desenhista_falso, tmp_path
     assert desenhista_falso.pedidos == []
 
 
-def test_nome_existente(motor, desenhista_falso, tmp_path):
-    assert _codigo(motor, _job(tmp_path, {"descricao": DESC, "nome": "david"})) == "VOZ_JA_EXISTE"
+@pytest.mark.parametrize("nome", ["david", "cubo doce 1"])  # Voicebox ou OmniVoice
+def test_nome_existente(motor, desenhista_falso, tmp_path, nome):
+    assert _codigo(motor, _job(tmp_path, {"descricao": DESC, "nome": nome})) == "VOZ_JA_EXISTE"
     assert desenhista_falso.pedidos == []
-
-
-def test_amostra_recusada_apaga_o_perfil(motor, cliente_falso, tmp_path):
-    from motor.voicebox import ErroVoicebox
-    cliente_falso.erro_amostra = ErroVoicebox(500, "falhou")
-    assert _codigo(motor, _job(tmp_path, {"descricao": DESC, "nome": "Nova"})) == "FALHA_FERRAMENTA"
-    assert all(p["name"] != "Nova" for p in cliente_falso.perfis.values())
 
 
 @pytest.mark.parametrize("params", [
@@ -82,7 +77,8 @@ def test_amostra_recusada_apaga_o_perfil(motor, cliente_falso, tmp_path):
     {"descricao": DESC, "semente": -1},
     {"descricao": DESC, "semente": True},
     {"descricao": DESC, "idioma": "he"},
-    {"descricao": "x" * 1001},
+    {"descricao": "x" * 301},
+    {"descricao": DESC, "texto_referencia": "x" * 301},
 ])
 def test_parametros_invalidos(motor, tmp_path, params):
     assert _codigo(motor, _job(tmp_path, params)) == "ENTRADA_INVALIDA"
@@ -110,7 +106,7 @@ def test_cliente_http(tmp_path):
 
     def tratar(pedido: httpx.Request) -> httpx.Response:
         vistos.append((pedido.url.path, json.loads(pedido.content or b"{}")))
-        if pedido.url.path == "/desenhar":
+        if pedido.url.path in ("/desenhar", "/falar"):
             return httpx.Response(200, content=b"RIFFxxxx")
         return httpx.Response(200, json={"descarregado": True})
 
@@ -118,12 +114,30 @@ def test_cliente_http(tmp_path):
     destino = tmp_path / "a.wav"
     cliente.desenhar("voz", "oi", "pt", 3, destino)
     cliente.descarregar()
+    cliente.falar("Cubo Doce 1", "oi", "pt", 0, 1.1, destino)
     assert destino.read_bytes() == b"RIFFxxxx"
     assert vistos[0] == ("/desenhar", {"descricao": "voz", "texto": "oi", "idioma": "pt", "semente": 3})
     assert vistos[1][0] == "/descarregar"
+    assert vistos[2] == ("/falar", {"voz": "Cubo Doce 1", "texto": "oi", "idioma": "pt", "semente": 0,
+                                    "velocidade": 1.1})
 
     erro = ClienteDesenhista("http://d:8100", transporte=httpx.MockTransport(
         lambda r: httpx.Response(422, json={"detail": "idioma ruim"})))
     with pytest.raises(ErroDesenhista) as e:
         erro.desenhar("v", "t", "xx", 0, destino)
     assert e.value.status == 422 and e.value.detalhe == "idioma ruim"
+
+
+def test_cliente_http_vozes(tmp_path):
+    def tratar(pedido: httpx.Request) -> httpx.Response:
+        if pedido.method == "GET":
+            return httpx.Response(200, json={"vozes": [{"nome": "A"}]})
+        corpo = pedido.read()
+        assert b'name="nome"' in corpo and b"Nova" in corpo and b'filename="r.wav"' in corpo
+        return httpx.Response(200, json={"nome": "Nova"})
+
+    cliente = ClienteDesenhista("http://d:8100", transporte=httpx.MockTransport(tratar))
+    ref = tmp_path / "r.wav"
+    ref.write_bytes(b"RIFF")
+    assert cliente.listar_vozes() == [{"nome": "A"}]
+    assert cliente.criar_voz("Nova", ref, "texto", "desc", "pt") == {"nome": "Nova"}

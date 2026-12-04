@@ -1,6 +1,8 @@
 """motor-voz: adaptador entre o contrato dos motores do cubo-studio e a API HTTP do Voicebox.
 
-O motor não carrega modelo nenhum: quem roda Qwen3-TTS / Chatterbox na GPU é o serviço `voicebox`.
+O motor não carrega modelo nenhum: quem roda Qwen3-TTS / Chatterbox na GPU é o serviço `voicebox`, e quem roda o
+OmniVoice BR-PT (vozes com sotaque brasileiro: desenhar-voz, vozes salvas nele, clonar-voz com
+modelo_padrao "omnivoice") é o serviço `desenhista`.
 `carregar()` só confere se o Voicebox responde; `descarregar()` pede ao Voicebox para tirar da memória
 todos os modelos carregados (`POST /models/{nome}/unload`), devolvendo a VRAM à produção.
 """
@@ -46,8 +48,10 @@ WHISPERS = ["base", "small", "medium", "large", "turbo"]
 INSTRUCAO_PTBR = ("Speak Brazilian Portuguese with a native São Paulo accent. Fast, energetic, upbeat pace like a "
                   "Brazilian Instagram reel ad. Short pauses, no sing-song intonation, no foreign accent.")
 SEMENTE_PTBR = 7
-# desenhar-voz roda o Qwen3-TTS VoiceDesign 1.7B no serviço desenhista (bf16, ~4,5 GB + ativações).
-VRAM_DESENHAR_MB = 6000
+# desenhar-voz roda o OmniVoice BR-PT (0.6B, fp16) no serviço desenhista: ~2,7 GB medidos em 04/12/2026.
+VRAM_DESENHAR_MB = 4000
+OMNIVOICE = "omnivoice"  # motor das vozes salvas no desenhista
+MODELOS_CLONE = [*MODELOS, OMNIVOICE]
 IDIOMAS_DESENHO = ["pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh"]
 MAX_VARIACOES = 4
 # Referência falada pela voz desenhada (~10 s): vira a amostra do perfil clonado. Frases variadas (pergunta,
@@ -70,12 +74,15 @@ def _esquema(propriedades: dict[str, Any], obrigatorios: list[str] | None = None
 PARAMETROS_FALAR = _esquema({
     "voz": {"type": "string", "description": "nome ou id do perfil de voz no Voicebox"},
     "texto": {"type": "string", "description": "texto a falar; sem ele, usa a entrada .txt"},
-    "modelo": {"type": "string", "enum": MODELOS, "description": "motor TTS; padrão: o do perfil, senão qwen"},
+    "modelo": {"type": "string", "enum": MODELOS,
+               "description": "motor TTS do Voicebox; padrão: o do perfil. Vozes OmniVoice ignoram"},
     "tamanho_modelo": {"type": "string", "enum": TAMANHOS, "description": "só para qwen/tada (padrão 1.7B)"},
     "idioma": {"type": "string", "enum": IDIOMAS, "default": "pt"},
     "formato": {"type": "string", "enum": ["wav", "mp3"], "default": "wav"},
     "semente": {"type": "integer", "minimum": 0},
     "instrucao": {"type": "string", "maxLength": 500, "description": "instrução de estilo (motores que aceitam)"},
+    "velocidade": {"type": "number", "minimum": 0.5, "maximum": 2.0,
+                   "description": "só vozes OmniVoice: >1 mais rápido, <1 mais devagar (padrão: natural)"},
 }, ["voz"])
 
 PARAMETROS_CLONAR = _esquema({
@@ -87,24 +94,27 @@ PARAMETROS_CLONAR = _esquema({
     "idioma": {"type": "string", "enum": IDIOMAS, "default": "pt"},
     "whisper": {"type": "string", "enum": WHISPERS, "default": WHISPER_PADRAO,
                 "description": "Whisper usado para transcrever a amostra quando transcricao não vem"},
-    "modelo_padrao": {"type": "string", "enum": MODELOS, "description": "motor TTS padrão do perfil"},
+    "modelo_padrao": {"type": "string", "enum": MODELOS_CLONE,
+                      "description": "motor da voz; omnivoice = sotaque brasileiro (amostra de 3 a 15 s, "
+                                     "salva no desenhista). Os outros criam um perfil no Voicebox"},
     "descricao": {"type": "string", "maxLength": 300},
     "adicionar": {"type": "boolean", "default": False,
                   "description": "se o perfil já existe, acrescenta a amostra em vez de recusar"},
 }, ["nome", "consentimento"])
 
 PARAMETROS_DESENHAR = _esquema({
-    "descricao": {"type": "string", "minLength": 1, "maxLength": 1000,
-                  "description": "como a voz soa: gênero, idade, timbre, sotaque, ritmo, energia, estilo "
-                                 "(ex.: 'Locutor brasileiro, 35 anos, paulistano, voz grave e calorosa, ritmo "
-                                 "fluido de anúncio')"},
+    "descricao": {"type": "string", "minLength": 1, "maxLength": 300,
+                  "description": "atributos separados por vírgula, um de cada: gênero (feminina/masculino), "
+                                 "idade (criança, adolescente, jovem, adulto, idoso), tom (muito grave, grave, "
+                                 "médio, agudo, muito agudo), opcional sussurro e 'sotaque brasileiro' "
+                                 "(ex.: 'feminina, jovem, agudo'). Texto livre não funciona"},
     "nome": {"type": "string", "minLength": 1, "maxLength": 100,
-             "description": "sem nome: só prévias para ouvir; com nome: cria a voz no Voicebox (use em falar)"},
+             "description": "sem nome: só prévias para ouvir; com nome: salva a voz (use em falar)"},
     "semente": {"type": "integer", "minimum": 0, "default": 0,
                 "description": "a mesma descrição + semente repete a voz; para criar, use a semente da prévia"},
     "variacoes": {"type": "integer", "minimum": 1, "maximum": MAX_VARIACOES, "default": 1,
                   "description": "prévias com sementes seguidas (só sem nome)"},
-    "texto_referencia": {"type": "string", "minLength": 1, "maxLength": 500,
+    "texto_referencia": {"type": "string", "minLength": 1, "maxLength": 300,
                          "description": "o que a voz fala na prévia e na amostra do perfil (padrão: frase "
                                         "neutra de ~10 s)"},
     "idioma": {"type": "string", "enum": IDIOMAS_DESENHO, "default": "pt"},
@@ -170,10 +180,61 @@ class MotorVoz(Motor):
             "amostras": p.get("sample_count", 0),
             "descricao": p.get("description"),
         } for p in perfis]
+        resultado: dict[str, Any] = {"vozes": vozes}
+        if self.desenhista is not None:
+            try:
+                omni = self._chamar(self.desenhista.listar_vozes)
+            except ErroDeJob as erro:  # o Voicebox respondeu: lista o que tem e avisa
+                resultado["aviso"] = f"vozes OmniVoice indisponíveis: {erro.mensagem}"
+            else:
+                vozes.extend({
+                    "id": v["nome"],
+                    "nome": v["nome"],
+                    "idioma": v.get("idioma"),
+                    "tipo": "omnivoice",
+                    "modelo_padrao": OMNIVOICE,
+                    "amostras": 1,
+                    "descricao": v.get("descricao"),
+                } for v in omni)
         destino = job.saida / "vozes.json"
-        destino.write_text(json.dumps({"vozes": vozes}, ensure_ascii=False, indent=2), encoding="utf-8")
+        destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, f"{len(vozes)} vozes")
         return [destino]
+
+    def _achar_omni(self, voz: str) -> dict[str, Any] | None:
+        if self.desenhista is None:
+            return None
+        alvo = voz.strip().casefold()
+        for v in self._chamar(self.desenhista.listar_vozes):
+            if str(v.get("nome", "")).strip().casefold() == alvo:
+                return v
+        return None
+
+    def _falar_omni(self, job: Job, progresso: Progresso, voz: dict[str, Any], texto: str, idioma: str,
+                    formato: str, semente: int | None, velocidade: float | None) -> list[Path]:
+        assert self.desenhista is not None
+        semente = 0 if semente is None else semente
+        progresso(0.1, "gerando fala (OmniVoice)")
+        wav = job.saida / "fala.wav"
+        self._chamar(self.desenhista.falar, voz["nome"], texto, idioma, semente, velocidade, wav)
+        audio = wav
+        if formato == "mp3":
+            audio = job.saida / "fala.mp3"
+            _converter_mp3(wav, audio)
+            wav.unlink(missing_ok=True)
+        meta = job.saida / "fala.json"
+        meta.write_text(json.dumps({
+            "voz": {"id": voz["nome"], "nome": voz["nome"]},
+            "modelo": OMNIVOICE,
+            "idioma": idioma,
+            "duracao_s": _duracao(audio),
+            "semente": semente,
+            "velocidade": velocidade,
+            "caracteres": len(texto),
+            "arquivo": audio.name,
+        }, ensure_ascii=False, indent=2), encoding="utf-8")
+        progresso(1.0, "concluído")
+        return [audio, meta]
 
     def _falar(self, job: Job, progresso: Progresso) -> list[Path]:
         p = job.parametros
@@ -189,6 +250,17 @@ class MotorVoz(Motor):
         instrucao = p.get("instrucao")
         if instrucao is not None and (not isinstance(instrucao, str) or len(instrucao) > 500):
             raise ErroDeJob("ENTRADA_INVALIDA", "instrucao precisa ser texto de até 500 caracteres")
+        velocidade = p.get("velocidade")
+        if velocidade is not None and (isinstance(velocidade, bool) or not isinstance(velocidade, int | float)
+                                       or not 0.5 <= velocidade <= 2.0):
+            raise ErroDeJob("ENTRADA_INVALIDA", "velocidade precisa ser número entre 0.5 e 2.0")
+
+        # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox.
+        if modelo is None:
+            omni = self._achar_omni(voz)
+            if omni is not None:
+                return self._falar_omni(job, progresso, omni, texto, idioma, formato, semente,
+                                        None if velocidade is None else float(velocidade))
 
         perfil = self._achar_perfil(voz)
         if perfil is None:
@@ -246,7 +318,7 @@ class MotorVoz(Motor):
         if len(nome) > 100:
             raise ErroDeJob("ENTRADA_INVALIDA", "nome com mais de 100 caracteres")
         idioma = _enum_param(p, "idioma", IDIOMAS, "pt")
-        modelo_padrao = _enum_param(p, "modelo_padrao", MODELOS, None)
+        modelo_padrao = _enum_param(p, "modelo_padrao", MODELOS_CLONE, None)
         whisper = _enum_param(p, "whisper", WHISPERS, WHISPER_PADRAO)
         transcricao = p.get("transcricao")
         if transcricao is not None and (not isinstance(transcricao, str) or not transcricao.strip()
@@ -265,9 +337,20 @@ class MotorVoz(Motor):
         if not amostra.is_file():
             raise ErroDeJob("ENTRADA_INVALIDA", f"amostra não existe: {amostra.name}")
 
-        existente = self._achar_perfil(nome)
-        if existente is not None and not adicionar:
-            raise ErroDeJob("VOZ_JA_EXISTE", f"já existe a voz '{nome}'; use adicionar: true para mais uma amostra")
+        omni = modelo_padrao == OMNIVOICE
+        if omni:
+            if self.desenhista is None:
+                raise ErroDeJob("FALHA_FERRAMENTA", "desenhista (OmniVoice) não configurado (DESENHISTA_URL)")
+            if adicionar:
+                raise ErroDeJob("ENTRADA_INVALIDA", "vozes omnivoice têm uma amostra só (adicionar não vale)")
+            if self._achar_omni(nome) is not None or self._achar_perfil(nome) is not None:
+                raise ErroDeJob("VOZ_JA_EXISTE", f"já existe a voz '{nome}'; escolha outro nome")
+            existente = None
+        else:
+            existente = self._achar_perfil(nome)
+            if existente is not None and not adicionar:
+                raise ErroDeJob("VOZ_JA_EXISTE",
+                                f"já existe a voz '{nome}'; use adicionar: true para mais uma amostra")
 
         if transcricao is None:
             progresso(0.1, "transcrevendo a amostra")
@@ -277,6 +360,27 @@ class MotorVoz(Motor):
             transcricao = transcricao.strip()[:1000]
 
         agora = datetime.now(UTC).isoformat(timespec="seconds")
+        if omni:
+            progresso(0.6, "salvando a voz no OmniVoice")
+            wav = job.saida / "referencia.wav"
+            _converter_wav(amostra, wav)
+            texto_desc = f"Consentimento declarado via cubo-studio em {agora}."
+            if descricao:
+                texto_desc = f"{descricao} | {texto_desc}"
+            criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma)
+            wav.unlink(missing_ok=True)
+            destino = job.saida / "voz.json"
+            destino.write_text(json.dumps({
+                "id": criada["nome"],
+                "nome": criada["nome"],
+                "idioma": idioma,
+                "modelo_padrao": OMNIVOICE,
+                "perfil_criado": True,
+                "amostra": {"arquivo": amostra.name, "transcricao": transcricao},
+                "consentimento": {"declarado": True, "em": agora},
+            }, ensure_ascii=False, indent=2), encoding="utf-8")
+            progresso(1.0, "voz pronta")
+            return [destino]
         criado = False
         if existente is None:
             progresso(0.5, "criando perfil")
@@ -317,18 +421,18 @@ class MotorVoz(Motor):
         return [destino]
 
     def _desenhar(self, job: Job, progresso: Progresso) -> list[Path]:
-        """Voz a partir de uma descrição (Qwen3-TTS VoiceDesign).
+        """Voz a partir de uma descrição (OmniVoice BR-PT, no desenhista).
 
-        Fluxo recomendado pelo Qwen para voz desenhada reutilizável: o VoiceDesign fala uma referência curta,
-        e essa referência vira a amostra de um perfil clonado (Qwen Base no Voicebox). Assim a voz fica a mesma
-        em qualquer texto; gerar tudo direto no VoiceDesign mudaria o timbre a cada fala.
+        A prévia aprovada (descrição + semente) vira a referência de uma voz salva no desenhista, que fala por
+        clonagem dessa referência. Assim a voz fica a mesma em qualquer texto; gerar tudo por descrição mudaria o
+        timbre a cada fala.
         """
         if self.desenhista is None:
             raise ErroDeJob("FALHA_FERRAMENTA", "desenhista não configurado (DESENHISTA_URL)")
         p = job.parametros
         descricao = _texto_param(p, "descricao", obrigatorio=True)
-        if len(descricao) > 1000:
-            raise ErroDeJob("ENTRADA_INVALIDA", "descricao com mais de 1000 caracteres")
+        if len(descricao) > 300:
+            raise ErroDeJob("ENTRADA_INVALIDA", "descricao com mais de 300 caracteres")
         nome = _texto_param(p, "nome")
         if len(nome) > 100:
             raise ErroDeJob("ENTRADA_INVALIDA", "nome com mais de 100 caracteres")
@@ -341,9 +445,9 @@ class MotorVoz(Motor):
                             "para criar a voz, mande só a semente escolhida (variacoes: 1); "
                             "sem nome, ouça as prévias primeiro")
         texto = _texto_param(p, "texto_referencia") or TEXTO_REFERENCIA.get(idioma) or TEXTO_REFERENCIA["en"]
-        if len(texto) > 500:
-            raise ErroDeJob("ENTRADA_INVALIDA", "texto_referencia com mais de 500 caracteres")
-        if nome and self._achar_perfil(nome) is not None:
+        if len(texto) > 300:
+            raise ErroDeJob("ENTRADA_INVALIDA", "texto_referencia com mais de 300 caracteres")
+        if nome and (self._achar_omni(nome) is not None or self._achar_perfil(nome) is not None):
             raise ErroDeJob("VOZ_JA_EXISTE", f"já existe a voz '{nome}'; escolha outro nome")
 
         previas: list[dict[str, Any]] = []
@@ -358,20 +462,11 @@ class MotorVoz(Motor):
 
         voz = None
         if nome:
-            progresso(0.8, "criando a voz no Voicebox")
+            progresso(0.8, "salvando a voz")
             agora = datetime.now(UTC).isoformat(timespec="seconds")
-            dados = {"name": nome, "language": idioma, "voice_type": "cloned", "default_engine": "qwen",
-                     "description": f"Voz desenhada (Qwen VoiceDesign, semente {semente}, {agora}): {descricao}"[:500]}
-            perfil = self._chamar(self.cliente.criar_perfil, dados)
-            try:
-                self._chamar(self.cliente.adicionar_amostra, perfil["id"], wavs[0], texto)
-            except ErroDeJob:
-                try:
-                    self.cliente.apagar_perfil(perfil["id"])
-                except Exception:  # noqa: BLE001 - melhor esforço
-                    log.exception("falha ao apagar o perfil %s após erro na amostra", perfil["id"])
-                raise
-            voz = {"id": perfil["id"], "nome": perfil.get("name", nome), "modelo_padrao": "qwen"}
+            desc = f"Voz desenhada (OmniVoice, semente {semente}, {agora}): {descricao}"[:500]
+            criada = self._chamar(self.desenhista.criar_voz, nome, wavs[0], texto, desc, idioma)
+            voz = {"id": criada["nome"], "nome": criada["nome"], "modelo_padrao": OMNIVOICE}
 
         saidas: list[Path] = []
         for previa in previas:
@@ -567,6 +662,29 @@ def _enum_param(p: dict[str, Any], nome: str, opcoes: list[str], padrao: str | N
     if valor not in opcoes:
         raise ErroDeJob("ENTRADA_INVALIDA", f"{nome} inválido: {valor!r} (opções: {', '.join(opcoes)})")
     return valor
+
+
+def _duracao(audio: Path) -> float | None:
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe is None:
+        return None
+    proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                           str(audio)], capture_output=True, text=True)
+    try:
+        return round(float(proc.stdout.strip()), 2)
+    except ValueError:
+        return None
+
+
+def _converter_wav(origem: Path, destino: Path) -> None:
+    """Qualquer áudio -> WAV mono 24 kHz (a taxa do OmniVoice), para a referência das vozes salvas."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para converter a amostra")
+    proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(origem), "-ac", "1", "-ar", "24000",
+                           "-c:a", "pcm_s16le", str(destino)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise ErroDeJob("ENTRADA_INVALIDA", f"amostra ilegível: {proc.stderr.strip()[-500:]}")
 
 
 def _converter_mp3(origem: Path, destino: Path) -> None:

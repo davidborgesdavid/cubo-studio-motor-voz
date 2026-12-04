@@ -1,4 +1,4 @@
-"""Cliente do serviço `desenhista` (Qwen3-TTS VoiceDesign), do mesmo compose do motor-voz."""
+"""Cliente do serviço `desenhista` (OmniVoice BR-PT), do mesmo compose do motor-voz."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -22,6 +22,11 @@ class DesenhistaIndisponivel(Exception):
 
 class ClienteDesenhistaBase(Protocol):
     def desenhar(self, descricao: str, texto: str, idioma: str, semente: int, destino: Path) -> None: ...
+    def listar_vozes(self) -> list[dict[str, Any]]: ...
+    def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
+                  idioma: str) -> dict[str, Any]: ...
+    def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
+              destino: Path) -> None: ...
     def descarregar(self) -> None: ...
 
 
@@ -29,7 +34,7 @@ class ClienteDesenhista:
     """Cliente real (httpx). `url` vem de `DESENHISTA_URL` (ex.: http://desenhista:8100)."""
 
     def __init__(self, url: str, timeout_s: float = 1800.0, transporte: httpx.BaseTransport | None = None):
-        # timeout longo: o primeiro pedido baixa o modelo (~4 GB) para o cache de pesos.
+        # timeout longo: o primeiro pedido baixa o modelo (~2,5 GB) e falas longas são geradas em pedaços.
         self._http = httpx.Client(base_url=url.rstrip("/"), timeout=timeout_s, transport=transporte)
 
     def _pedir(self, metodo: str, caminho: str, **kwargs: Any) -> httpx.Response:
@@ -49,6 +54,23 @@ class ClienteDesenhista:
         resposta = self._pedir("POST", "/desenhar", json={"descricao": descricao, "texto": texto,
                                                            "idioma": idioma, "semente": semente})
         destino.write_bytes(resposta.content)
+
+    def listar_vozes(self) -> list[dict[str, Any]]:
+        return self._pedir("GET", "/vozes").json()["vozes"]
+
+    def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
+                  idioma: str) -> dict[str, Any]:
+        with referencia.open("rb") as arquivo:
+            return self._pedir("POST", "/vozes", data={"nome": nome, "texto_referencia": texto_referencia,
+                                                       "descricao": descricao, "idioma": idioma},
+                               files={"audio": (referencia.name, arquivo, "audio/wav")}).json()
+
+    def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
+              destino: Path) -> None:
+        corpo: dict[str, Any] = {"voz": voz, "texto": texto, "idioma": idioma, "semente": semente}
+        if velocidade is not None:
+            corpo["velocidade"] = velocidade
+        destino.write_bytes(self._pedir("POST", "/falar", json=corpo).content)
 
     def descarregar(self) -> None:
         self._pedir("POST", "/descarregar")

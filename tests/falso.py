@@ -141,10 +141,13 @@ class ClienteFalso:
 
 
 class DesenhistaFalso:
-    """Desenhista (Qwen VoiceDesign) em memória: grava um WAV curto por pedido."""
+    """Desenhista (OmniVoice) em memória: grava um WAV curto por pedido e guarda as vozes salvas."""
 
     def __init__(self) -> None:
         self.pedidos: list[dict[str, Any]] = []
+        self.vozes: list[dict[str, Any]] = [{"nome": "Cubo Doce 1", "idioma": "pt", "descricao": "doce"}]
+        self.criadas: list[dict[str, Any]] = []
+        self.falas: list[dict[str, Any]] = []
         self.descarregamentos = 0
         self.erro: Exception | None = None
 
@@ -152,6 +155,29 @@ class DesenhistaFalso:
         if self.erro is not None:
             raise self.erro
         self.pedidos.append({"descricao": descricao, "texto": texto, "idioma": idioma, "semente": semente})
+        escrever_wav(destino)
+
+    def listar_vozes(self) -> list[dict[str, Any]]:
+        if self.erro is not None:
+            raise self.erro
+        return list(self.vozes)
+
+    def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
+                  idioma: str) -> dict[str, Any]:
+        if self.erro is not None:
+            raise self.erro
+        assert referencia.is_file()
+        voz = {"nome": nome, "idioma": idioma, "descricao": descricao}
+        self.criadas.append({**voz, "referencia": referencia.name, "texto_referencia": texto_referencia})
+        self.vozes.append(voz)
+        return voz
+
+    def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
+              destino: Path) -> None:
+        if self.erro is not None:
+            raise self.erro
+        self.falas.append({"voz": voz, "texto": texto, "idioma": idioma, "semente": semente,
+                           "velocidade": velocidade})
         escrever_wav(destino)
 
     def descarregar(self) -> None:

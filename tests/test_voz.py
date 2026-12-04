@@ -50,7 +50,17 @@ def test_listar_vozes(motor, tmp_path):
     assert saidas == [job.saida / "vozes.json"]
     vozes = json.loads(saidas[0].read_text(encoding="utf-8"))["vozes"]
     assert vozes == [{"id": "p-david", "nome": "David", "idioma": "pt", "tipo": "cloned",
-                      "modelo_padrao": "chatterbox", "amostras": 1, "descricao": None}]
+                      "modelo_padrao": "chatterbox", "amostras": 1, "descricao": None},
+                     {"id": "Cubo Doce 1", "nome": "Cubo Doce 1", "idioma": "pt", "tipo": "omnivoice",
+                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "doce"}]
+
+
+def test_listar_vozes_com_desenhista_fora(motor, desenhista_falso, tmp_path):
+    from motor.desenhista import DesenhistaIndisponivel
+    desenhista_falso.erro = DesenhistaIndisponivel("ConnectError")
+    saidas = motor.processar(_job(tmp_path, "listar-vozes", {}), _progresso)
+    dados = json.loads(saidas[0].read_text(encoding="utf-8"))
+    assert [v["nome"] for v in dados["vozes"]] == ["David"] and "OmniVoice" in dados["aviso"]
 
 
 # ---- falar ---------------------------------------------------------------------------------------------------
@@ -412,3 +422,61 @@ def test_receita_respeita_o_que_foi_pedido(motor, cliente_falso, tmp_path):
     assert "instruct" not in cliente_falso.pedidos[-1] and "seed" not in cliente_falso.pedidos[-1]
     motor.processar(_job(tmp_path, "falar", {"voz": "David", "texto": "Oi."}), _progresso)  # clonada: sem receita
     assert "instruct" not in cliente_falso.pedidos[-1]
+
+
+# ---- vozes OmniVoice (desenhista) ----------------------------------------------------------------------------
+
+def test_falar_com_voz_omnivoice(motor, cliente_falso, desenhista_falso, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "cubo doce 1", "texto": " Oi, gente. ", "formato": "mp3",
+                                   "velocidade": 1.1, "semente": 3})
+    saidas = motor.processar(job, _progresso)
+    assert [s.name for s in saidas] == ["fala.mp3", "fala.json"]
+    assert desenhista_falso.falas == [{"voz": "Cubo Doce 1", "texto": "Oi, gente.", "idioma": "pt", "semente": 3,
+                                       "velocidade": 1.1}]
+    meta = json.loads(saidas[1].read_text(encoding="utf-8"))
+    assert meta["modelo"] == "omnivoice" and meta["voz"]["nome"] == "Cubo Doce 1"
+    assert "gerar" not in cliente_falso.chamadas
+
+
+def test_falar_omnivoice_semente_padrao_zero(motor, desenhista_falso, tmp_path):
+    motor.processar(_job(tmp_path, "falar", {"voz": "Cubo Doce 1", "texto": "Oi."}), _progresso)
+    assert desenhista_falso.falas[0]["semente"] == 0 and desenhista_falso.falas[0]["velocidade"] is None
+
+
+def test_modelo_do_voicebox_ignora_a_voz_omnivoice(motor, cliente_falso, desenhista_falso, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "David", "texto": "Oi.", "modelo": "chatterbox"})
+    motor.processar(job, _progresso)
+    assert desenhista_falso.falas == [] and "gerar" in cliente_falso.chamadas
+
+
+@pytest.mark.parametrize("velocidade", [0.4, 2.5, True, "1"])
+def test_velocidade_invalida(motor, tmp_path, velocidade):
+    job = _job(tmp_path, "falar", {"voz": "Cubo Doce 1", "texto": "Oi.", "velocidade": velocidade})
+    assert _codigo(motor, job) == "ENTRADA_INVALIDA"
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg ausente")
+def test_clonar_omnivoice_salva_no_desenhista(motor, cliente_falso, desenhista_falso, tmp_path, amostra):
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "transcricao": "Oi, sou a Ana.",
+                                        "modelo_padrao": "omnivoice"}, [amostra])
+    saidas = motor.processar(job, _progresso)
+    voz = json.loads(saidas[0].read_text(encoding="utf-8"))
+    assert voz["modelo_padrao"] == "omnivoice" and voz["nome"] == "Ana"
+    criada = desenhista_falso.criadas[0]
+    assert criada["referencia"] == "referencia.wav" and criada["texto_referencia"] == "Oi, sou a Ana."
+    assert "Consentimento declarado" in criada["descricao"]
+    assert "criar_perfil" not in cliente_falso.chamadas and not (job.saida / "referencia.wav").exists()
+
+
+@pytest.mark.parametrize("nome", ["David", "Cubo Doce 1"])
+def test_clonar_omnivoice_nome_repetido(motor, tmp_path, amostra, nome):
+    job = _job(tmp_path, "clonar-voz", {"nome": nome, "consentimento": True, "transcricao": "Oi.",
+                                        "modelo_padrao": "omnivoice"}, [amostra])
+    assert _codigo(motor, job) == "VOZ_JA_EXISTE"
+
+
+def test_clonar_omnivoice_sem_desenhista(cliente_falso, tmp_path, amostra):
+    motor = MotorVoz(cliente_falso, timeout_s=30, intervalo_s=0.01)
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice"},
+               [amostra])
+    assert _codigo(motor, job) == "FALHA_FERRAMENTA"

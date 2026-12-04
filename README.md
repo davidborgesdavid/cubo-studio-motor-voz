@@ -14,10 +14,10 @@ motor-voz pela central.
 
 | Capacidade | Faixa | Entradas | Parâmetros | Saídas |
 |---|---|---|---|---|
-| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao` | `fala.wav` ou `fala.mp3`, `fala.json` |
-| `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao`, `descricao`, `adicionar` (acrescenta a amostra a um perfil existente) | `voz.json` |
+| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao`, `velocidade` (0.5–2.0, só vozes OmniVoice). Voz OmniVoice (tipo `omnivoice` no `listar-vozes`) vai para o `desenhista`, a menos que `modelo` peça um motor do Voicebox | `fala.wav` ou `fala.mp3`, `fala.json` |
+| `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao` (`omnivoice` = salva no desenhista, sotaque brasileiro, amostra de 3 a 15 s; os outros criam perfil no Voicebox), `descricao`, `adicionar` (acrescenta a amostra a um perfil existente) | `voz.json` |
 | `listar-vozes` | leve, sem GPU | nenhuma | nenhum | `vozes.json` |
-| `desenhar-voz` | pesada, GPU (serviço `desenhista`, Qwen3-TTS VoiceDesign 1.7B), `vram_mb` 6000 | nenhuma | `descricao` (obrigatório: gênero, idade, sotaque, timbre, ritmo), `nome` (sem ele: só prévias; com ele: cria o perfil), `semente` (0), `variacoes` (1–4, só sem nome), `texto_referencia`, `idioma` (`pt`), `formato` (`mp3`) | `previa-s<semente>.mp3`, `desenho.json` |
+| `desenhar-voz` | pesada, GPU (serviço `desenhista`, OmniVoice BR-PT 0.6B), `vram_mb` 4000 | nenhuma | `descricao` (obrigatório: atributos separados por vírgula, ex. `feminina, jovem, agudo`), `nome` (sem ele: só prévias; com ele: salva a voz OmniVoice), `semente` (0), `variacoes` (1–4, só sem nome), `texto_referencia`, `idioma` (`pt`), `formato` (`mp3`) | `previa-s<semente>.mp3`, `desenho.json` |
 
 Para pt-BR, os dois candidatos são `modelo: "qwen"` (Qwen3-TTS) e `modelo: "chatterbox"` (Chatterbox Multilingual).
 O usuário escolhe de ouvido: gere a mesma frase com os dois (ou fixe `modelo_padrao` no perfil e omita `modelo`).
@@ -47,11 +47,25 @@ O Voicebox **não descarrega sozinho** quando ocioso. Para cobrir o uso direto p
 
 ### desenhar-voz (voz por descrição)
 
-Segue o fluxo que o README do Qwen3-TTS recomenda para voz desenhada reutilizável: o VoiceDesign fala uma referência
-de ~10 s e ela vira a amostra de um perfil **clonado** no Voicebox (`default_engine: qwen`), com o texto exato (sem
-Whisper). Assim a voz é a mesma em qualquer `falar`; gerar tudo no VoiceDesign mudaria o timbre a cada fala.
-O serviço `desenhista` roda sobre a imagem do Voicebox (mesmo `qwen-tts` e cache de pesos), carrega o modelo no
-primeiro pedido e descarrega sozinho depois de `DESENHISTA_OCIOSO_S` (300 s) ou quando o motor fica ocioso.
+O serviço `desenhista` roda o **OmniVoice BR-PT** (`edwixx/omnivoice-brpt-v15`, fine-tune brasileiro do
+`k2-fsa/OmniVoice`). Trocou o Qwen3-TTS VoiceDesign em 04/12/2026: o Qwen soou estrangeiro com qualquer descrição
+(ele cai no sotaque inglês sem um áudio nativo de referência); o OmniVoice soou nativo no teste de ouvido.
+**Pesos CC-BY-NC: uso interno do time, nada comercial.**
+
+- A `descricao` é uma lista fechada de atributos (um por grupo): gênero (`masculino`/`feminina`), idade
+  (`criança`, `adolescente`, `jovem`, `adulto`, `idoso`), tom (`muito grave`, `grave`, `médio`, `agudo`,
+  `muito agudo`), `sussurro` e `sotaque brasileiro`; também aceita os nomes em inglês do OmniVoice. Texto livre
+  é recusado (422) com a lista.
+- Com `nome`, a prévia (descrição + semente) vira a **referência** de uma voz salva em
+  `/data/david/cubo-studio/vozes-omni/<nome>/` (`referencia.wav` + `voz.json` com o texto exato). O `falar` com
+  essa voz clona a referência, então o timbre é o mesmo em qualquer texto.
+- `clonar-voz` com `modelo_padrao: "omnivoice"` salva uma voz real (com consentimento) do mesmo jeito.
+- O modelo carrega no primeiro pedido (~2,7 GB de VRAM, ~2,1 GB de RAM) e descarrega sozinho depois de
+  `DESENHISTA_OCIOSO_S` (300 s) ou quando o motor fica ocioso. Fala de ~10 s em ~3,5 s; texto longo é gerado em
+  pedaços pelo próprio OmniVoice.
+- Imagem própria (`python:3.12-slim` + torch 2.8 cu128): o transformers 5.x do OmniVoice não convive com o
+  `qwen-tts` do Voicebox. `USE_HUB_KERNELS=0` e sem o pacote `kernels`: os kernels do Hub compilam com Triton e
+  pedem um compilador C que a imagem não tem.
 
 ## Voicebox: fatos verificados
 

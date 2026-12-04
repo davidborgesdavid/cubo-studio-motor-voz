@@ -1,11 +1,12 @@
 # Deploy no Coolify (build pack "Docker Compose"): UM app com três serviços.
 #   voicebox: o Voicebox v0.5.0 (UI + API, GPU). Domínio voz.cubosuite.com.br, basic auth do Traefik.
-#   desenhista: Qwen3-TTS VoiceDesign (desenhar-voz), sobre a imagem do voicebox. Só o motor chama.
+#   desenhista: OmniVoice BR-PT (desenhar-voz e as vozes com sotaque brasileiro). Só o motor chama.
 #   motor:    o adaptador motor-voz (contrato dos motores), fala com o voicebox por http://voicebox:17493.
 # Rede: no Coolify, ligar 'Connect to Predefined Network' e 'Consistent Container Names';
 # a central acha o adaptador por motor-<uuid do app>:8000. Nenhuma porta publicada no host.
 # Pastas no host (dono: david, UID 1001), criar antes do primeiro deploy:
-#   nenhuma: o Voicebox cria /data/david/cubo-studio/voicebox (banco, perfis, gerações) e
+#   /data/david/cubo-studio/vozes-omni (vozes salvas do OmniVoice; montar pasta inexistente a criaria como root).
+#   O Voicebox cria sozinho /data/david/cubo-studio/voicebox (banco, perfis, gerações) e
 #   /data/david/cubo-studio/pesos (pesos do Hugging Face, compartilhado com os outros motores)
 services:
   voicebox:
@@ -62,18 +63,14 @@ services:
               capabilities: [gpu]
 
   desenhista:
-    # Qwen3-TTS VoiceDesign (voz criada por descrição) para a capacidade desenhar-voz. Usa a imagem do voicebox
-    # acima como base (mesmo qwen-tts, torch e cache de pesos); só o motor fala com ele, pela rede do compose.
+    # OmniVoice BR-PT (edwixx/omnivoice-brpt-v15): desenhar-voz e as vozes salvas com sotaque brasileiro. Trocou o
+    # Qwen VoiceDesign em 04/12/2026 (o Qwen soou estrangeiro). Pesos CC-BY-NC: uso interno do time.
+    # Imagem própria (transformers 5.x do OmniVoice não convive com o qwen-tts do Voicebox).
+    image: cubo-studio-desenhista:omnivoice-0.2.1
     build:
       context: ./desenhista
       dockerfile: Dockerfile
-      # "FROM voicebox" no Dockerfile = a imagem que o serviço voicebox acabou de construir (o compose constrói
-      # o voicebox antes). Sem isto o BuildKit tenta baixar cubo-studio-voicebox do Docker Hub e falha.
-      additional_contexts:
-        voicebox: service:voicebox
     restart: unless-stopped
-    depends_on:
-      - voicebox
     user: "1001:1001"
     environment:
       - HOME=/tmp
@@ -84,9 +81,12 @@ services:
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
       # sai da GPU sozinho depois disto sem uso (o motor também pede ao ficar ocioso)
       - DESENHISTA_OCIOSO_S=${DESENHISTA_OCIOSO_S:-300}
+      - DESENHISTA_VOZES=/studio/vozes-omni
+      - USE_HUB_KERNELS=0
     volumes:
-      # só o cache de pesos; o áudio volta pela resposta HTTP
+      # cache de pesos + as vozes salvas (referência + texto); o áudio gerado volta pela resposta HTTP
       - /data/david/cubo-studio/pesos:/studio/pesos
+      - /data/david/cubo-studio/vozes-omni:/studio/vozes-omni
     expose:
       - "8100"
     deploy:
