@@ -67,6 +67,10 @@ services:
     build:
       context: ./desenhista
       dockerfile: Dockerfile
+      # "FROM voicebox" no Dockerfile = a imagem que o serviço voicebox acabou de construir (o compose constrói
+      # o voicebox antes). Sem isto o BuildKit tenta baixar cubo-studio-voicebox do Docker Hub e falha.
+      additional_contexts:
+        voicebox: service:voicebox
     restart: unless-stopped
     depends_on:
       - voicebox
