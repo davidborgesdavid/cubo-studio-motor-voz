@@ -40,6 +40,12 @@ VRAM_CLONAR_MB = 3000
 # transcrição como referência: texto errado = voz pior. turbo (large-v3-turbo) é o melhor custo/qualidade.
 WHISPER_PADRAO = "turbo"
 WHISPERS = ["base", "small", "medium", "large", "turbo"]
+# Vozes prontas do Qwen CustomVoice (nativas de zh/en/ja/ko) em PT-BR: o que soou natural nos testes de ouvido.
+# Instrução curta e direta em inglês venceu a em português, a em chinês e a longa por atributos (mais lenta, mais
+# erros). A semente fixa repete o resultado aprovado.
+INSTRUCAO_PTBR = ("Speak Brazilian Portuguese with a native São Paulo accent. Fast, energetic, upbeat pace like a "
+                  "Brazilian Instagram reel ad. Short pauses, no sing-song intonation, no foreign accent.")
+SEMENTE_PTBR = 7
 # desenhar-voz roda o Qwen3-TTS VoiceDesign 1.7B no serviço desenhista (bf16, ~4,5 GB + ativações).
 VRAM_DESENHAR_MB = 6000
 IDIOMAS_DESENHO = ["pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh"]
@@ -187,6 +193,11 @@ class MotorVoz(Motor):
         perfil = self._achar_perfil(voz)
         if perfil is None:
             raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"voz '{voz}' não existe no Voicebox (veja listar-vozes)")
+        if _usa_receita_ptbr(perfil, modelo, idioma):
+            # Receita aprovada de ouvido (04/12/2026) para as vozes prontas do Qwen em PT-BR (Cubo Ryan/Sohee).
+            # Quem manda instrucao/semente próprias continua no controle.
+            instrucao = instrucao or INSTRUCAO_PTBR
+            semente = SEMENTE_PTBR if semente is None else semente
 
         # engine nulo explícito: o Voicebox usa o motor padrão do perfil (omitido, ele assumiria "qwen").
         pedido: dict[str, Any] = {"profile_id": perfil["id"], "text": texto, "language": idioma, "engine": modelo}
@@ -534,6 +545,12 @@ def _texto_param(p: dict[str, Any], nome: str, obrigatorio: bool = False) -> str
     if not isinstance(valor, str):
         raise ErroDeJob("ENTRADA_INVALIDA", f"{nome} precisa ser texto")
     return valor.strip()
+
+
+def _usa_receita_ptbr(perfil: dict[str, Any], modelo: str | None, idioma: str | None) -> bool:
+    """Voz pronta do Qwen CustomVoice falando português (o motor escolhido é o do perfil ou o próprio CustomVoice)."""
+    return (idioma == "pt" and perfil.get("voice_type") == "preset"
+            and perfil.get("preset_engine") == "qwen_custom_voice" and modelo in (None, "qwen_custom_voice"))
 
 
 def _inteiro_param(p: dict[str, Any], nome: str, padrao: int, minimo: int, maximo: int) -> int:

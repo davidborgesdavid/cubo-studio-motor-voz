@@ -385,3 +385,30 @@ def test_cliente_http_fora_do_ar():
     cliente = ClienteVoicebox("http://voicebox:17493", transporte=httpx.MockTransport(recusar))
     with pytest.raises(VoiceboxIndisponivel):
         cliente.saude()
+
+
+# ---- receita PT-BR das vozes prontas do Qwen -------------------------------------------------------------------
+
+def _preset(cliente_falso):
+    cliente_falso.perfis["p-ryan"] = {"id": "p-ryan", "name": "Cubo Ryan", "language": "pt", "voice_type": "preset",
+                                      "preset_engine": "qwen_custom_voice", "preset_voice_id": "Ryan",
+                                      "default_engine": "qwen_custom_voice", "sample_count": 0}
+
+
+def test_voz_pronta_em_pt_recebe_a_receita(motor, cliente_falso, tmp_path):
+    from motor.voz import INSTRUCAO_PTBR, SEMENTE_PTBR
+    _preset(cliente_falso)
+    motor.processar(_job(tmp_path, "falar", {"voz": "Cubo Ryan", "texto": "Fala, pessoal."}), _progresso)
+    pedido = cliente_falso.pedidos[-1]
+    assert pedido["instruct"] == INSTRUCAO_PTBR and pedido["seed"] == SEMENTE_PTBR
+
+
+def test_receita_respeita_o_que_foi_pedido(motor, cliente_falso, tmp_path):
+    _preset(cliente_falso)
+    motor.processar(_job(tmp_path, "falar", {"voz": "Cubo Ryan", "texto": "Oi.", "instrucao": "Calmo.",
+                                             "semente": 3}), _progresso)
+    assert cliente_falso.pedidos[-1]["instruct"] == "Calmo." and cliente_falso.pedidos[-1]["seed"] == 3
+    motor.processar(_job(tmp_path, "falar", {"voz": "Cubo Ryan", "texto": "Hi.", "idioma": "en"}), _progresso)
+    assert "instruct" not in cliente_falso.pedidos[-1] and "seed" not in cliente_falso.pedidos[-1]
+    motor.processar(_job(tmp_path, "falar", {"voz": "David", "texto": "Oi."}), _progresso)  # clonada: sem receita
+    assert "instruct" not in cliente_falso.pedidos[-1]
