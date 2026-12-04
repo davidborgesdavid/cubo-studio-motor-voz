@@ -208,6 +208,12 @@ def _baixando(status="downloading", erro=None):
     return {"downloads": [{"model_name": "whisper-base", "status": status, "error": erro}], "generations": []}
 
 
+def test_clonar_transcreve_com_whisper_turbo_por_padrao(motor, cliente_falso, tmp_path, amostra):
+    job = _job(tmp_path, "clonar-voz", {"nome": "Eu", "consentimento": True}, [amostra])
+    motor.processar(job, _progresso)
+    assert cliente_falso.whisper_usado == "turbo"
+
+
 def test_clonar_nao_chama_transcribe_enquanto_whisper_carrega(cliente_falso, tmp_path, amostra):
     # Chamar /transcribe com a carga do 202 ainda rodando abre uma 2a carga paralela (pesos no device meta).
     motor = MotorVoz(cliente_falso, timeout_s=60, intervalo_s=0, dormir=lambda s: None)

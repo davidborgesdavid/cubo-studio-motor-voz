@@ -81,8 +81,9 @@ class ClienteFalso:
         return {"id": f"s-{len(self.amostras)}", "profile_id": perfil_id, "audio_path": "x.wav",
                 "reference_text": transcricao}
 
-    def transcrever(self, audio: Path, idioma: str | None) -> str:
+    def transcrever(self, audio: Path, idioma: str | None, modelo: str | None = None) -> str:
         self._registrar("transcrever")
+        self.whisper_usado = modelo
         if self.baixando_whisper > 0:
             self.baixando_whisper -= 1
             raise ModeloBaixando("Whisper model base is being downloaded", "whisper-base")

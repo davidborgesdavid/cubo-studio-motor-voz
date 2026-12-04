@@ -35,6 +35,10 @@ MAX_CARACTERES = 50000  # limite de GenerationRequest.text
 VRAM_FALAR_MB = 5000
 # clonar-voz roda o Whisper do Voicebox para transcrever a amostra quando `transcricao` não vem.
 VRAM_CLONAR_MB = 3000
+# Whisper do Voicebox para a transcrição da amostra. O padrão dele (base) erra muito em PT-BR, e o clone usa a
+# transcrição como referência: texto errado = voz pior. turbo (large-v3-turbo) é o melhor custo/qualidade.
+WHISPER_PADRAO = "turbo"
+WHISPERS = ["base", "small", "medium", "large", "turbo"]
 
 
 def _esquema(propriedades: dict[str, Any], obrigatorios: list[str] | None = None) -> dict[str, Any]:
@@ -62,6 +66,8 @@ PARAMETROS_CLONAR = _esquema({
     "transcricao": {"type": "string", "maxLength": 1000,
                     "description": "o que é dito na amostra; sem ela, o Whisper do Voicebox transcreve"},
     "idioma": {"type": "string", "enum": IDIOMAS, "default": "pt"},
+    "whisper": {"type": "string", "enum": WHISPERS, "default": WHISPER_PADRAO,
+                "description": "Whisper usado para transcrever a amostra quando transcricao não vem"},
     "modelo_padrao": {"type": "string", "enum": MODELOS, "description": "motor TTS padrão do perfil"},
     "descricao": {"type": "string", "maxLength": 300},
     "adicionar": {"type": "boolean", "default": False,
@@ -189,6 +195,7 @@ class MotorVoz(Motor):
             raise ErroDeJob("ENTRADA_INVALIDA", "nome com mais de 100 caracteres")
         idioma = _enum_param(p, "idioma", IDIOMAS, "pt")
         modelo_padrao = _enum_param(p, "modelo_padrao", MODELOS, None)
+        whisper = _enum_param(p, "whisper", WHISPERS, WHISPER_PADRAO)
         transcricao = p.get("transcricao")
         if transcricao is not None and (not isinstance(transcricao, str) or not transcricao.strip()
                                         or len(transcricao) > 1000):
@@ -212,7 +219,7 @@ class MotorVoz(Motor):
 
         if transcricao is None:
             progresso(0.1, "transcrevendo a amostra")
-            transcricao = self._transcrever(amostra, idioma, progresso)
+            transcricao = self._transcrever(amostra, idioma, whisper, progresso)
             if not transcricao.strip():
                 raise ErroDeJob("ENTRADA_INVALIDA", "a amostra não tem fala reconhecível")
             transcricao = transcricao.strip()[:1000]
@@ -291,12 +298,12 @@ class MotorVoz(Motor):
                 return perfil
         return None
 
-    def _transcrever(self, amostra: Path, idioma: str, progresso: Progresso) -> str:
+    def _transcrever(self, amostra: Path, idioma: str, whisper: str | None, progresso: Progresso) -> str:
         limite = self._relogio() + self.timeout_s
         reparado = False
         while True:
             try:
-                return self._chamar(self.cliente.transcrever, amostra, idioma)
+                return self._chamar(self.cliente.transcrever, amostra, idioma, whisper)
             except ModeloBaixando as baixando:
                 # O 202 dispara no Voicebox um download + carga em segundo plano. Chamar /transcribe de novo
                 # antes dela acabar abre uma segunda carga em paralelo, e as duas juntas deixam pesos no
