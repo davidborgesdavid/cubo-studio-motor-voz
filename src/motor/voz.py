@@ -215,6 +215,7 @@ class MotorVoz(Motor):
                     "amostras": 1,
                     "descricao": v.get("descricao"),
                     "cliente": v.get("cliente", COMPARTILHADAS),
+                    **({"velocidade": v["velocidade"]} if v.get("velocidade") is not None else {}),
                 } for v in omni if cliente is None or v.get("cliente", COMPARTILHADAS) in (cliente, COMPARTILHADAS))
         destino = job.saida / "vozes.json"
         destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -283,6 +284,10 @@ class MotorVoz(Motor):
                     cliente, COMPARTILHADAS):
                 raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"a voz '{voz}' não é do cliente '{cliente}' (veja listar-vozes)")
             if omni is not None:
+                # sem velocidade no pedido: a padrão da voz (voz.json "velocidade", ex.: 0.9 = mais cadenciada)
+                padrao = omni.get("velocidade")
+                if velocidade is None and isinstance(padrao, int | float) and not isinstance(padrao, bool)                         and 0.5 <= padrao <= 2.0:
+                    velocidade = padrao
                 return self._falar_omni(job, progresso, omni, texto, idioma, formato, semente,
                                         None if velocidade is None else float(velocidade))
 

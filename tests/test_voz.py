@@ -512,3 +512,12 @@ def test_clonar_omnivoice_sem_desenhista(cliente_falso, tmp_path, amostra):
     job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice"},
                [amostra])
     assert _codigo(motor, job) == "FALHA_FERRAMENTA"
+
+
+@pytest.mark.parametrize("pedido,esperada", [(None, 0.9), (1.2, 1.2)])
+def test_falar_usa_a_velocidade_padrao_da_voz(motor, desenhista_falso, tmp_path, pedido, esperada):
+    desenhista_falso.vozes.append({"nome": "Helena", "idioma": "pt", "descricao": "d", "cliente": "compartilhadas",
+                                   "velocidade": 0.9})
+    params = {"voz": "Helena", "texto": "oi"} | ({"velocidade": pedido} if pedido else {})
+    motor.processar(_job(tmp_path, "falar", params), _progresso)
+    assert desenhista_falso.falas[0]["velocidade"] == esperada
