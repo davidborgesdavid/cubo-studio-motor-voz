@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import shutil
 import subprocess
 import time
@@ -71,6 +72,11 @@ def _esquema(propriedades: dict[str, Any], obrigatorios: list[str] | None = None
     return esquema
 
 
+# Vozes OmniVoice têm dono: a pasta do cliente (id do cliente.json, ex.: "ornamentare") ou "compartilhadas" (de
+# todos). As do Voicebox contam como compartilhadas.
+COMPARTILHADAS = "compartilhadas"
+CLIENTE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
+
 PARAMETROS_FALAR = _esquema({
     "voz": {"type": "string", "description": "nome ou id do perfil de voz no Voicebox"},
     "texto": {"type": "string", "description": "texto a falar; sem ele, usa a entrada .txt"},
@@ -83,6 +89,8 @@ PARAMETROS_FALAR = _esquema({
     "instrucao": {"type": "string", "maxLength": 500, "description": "instrução de estilo (motores que aceitam)"},
     "velocidade": {"type": "number", "minimum": 0.5, "maximum": 2.0,
                    "description": "só vozes OmniVoice: >1 mais rápido, <1 mais devagar (padrão: natural)"},
+    "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
+                "description": "se vier, recusa voz de outro cliente (aceita as dele e as compartilhadas)"},
 }, ["voz"])
 
 PARAMETROS_CLONAR = _esquema({
@@ -100,6 +108,8 @@ PARAMETROS_CLONAR = _esquema({
     "descricao": {"type": "string", "maxLength": 300},
     "adicionar": {"type": "boolean", "default": False,
                   "description": "se o perfil já existe, acrescenta a amostra em vez de recusar"},
+    "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
+                "description": "só omnivoice: cliente dono da voz (padrão: compartilhadas)"},
 }, ["nome", "consentimento"])
 
 PARAMETROS_DESENHAR = _esquema({
@@ -119,7 +129,14 @@ PARAMETROS_DESENHAR = _esquema({
                                         "neutra de ~10 s)"},
     "idioma": {"type": "string", "enum": IDIOMAS_DESENHO, "default": "pt"},
     "formato": {"type": "string", "enum": ["wav", "mp3"], "default": "mp3"},
+    "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
+                "description": "com nome: cliente dono da voz (padrão: compartilhadas)"},
 }, ["descricao"])
+
+PARAMETROS_LISTAR = _esquema({
+    "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
+                "description": "só as vozes deste cliente e as compartilhadas"},
+})
 
 
 class MotorVoz(Motor):
@@ -128,7 +145,7 @@ class MotorVoz(Motor):
     capacidades = [
         Capacidade(nome="falar", pesada=True, vram_mb=VRAM_FALAR_MB, parametros=PARAMETROS_FALAR),
         Capacidade(nome="clonar-voz", pesada=True, vram_mb=VRAM_CLONAR_MB, parametros=PARAMETROS_CLONAR),
-        Capacidade(nome="listar-vozes", pesada=False, vram_mb=0, parametros=_esquema({})),
+        Capacidade(nome="listar-vozes", pesada=False, vram_mb=0, parametros=PARAMETROS_LISTAR),
         Capacidade(nome="desenhar-voz", pesada=True, vram_mb=VRAM_DESENHAR_MB, parametros=PARAMETROS_DESENHAR),
     ]
 
@@ -170,6 +187,7 @@ class MotorVoz(Motor):
     # ---- capacidades ---------------------------------------------------------------------------------------
 
     def _listar(self, job: Job, progresso: Progresso) -> list[Path]:
+        cliente = _cliente_param(job.parametros)
         perfis = self._chamar(self.cliente.listar_perfis)
         vozes = [{
             "id": p.get("id"),
@@ -179,6 +197,7 @@ class MotorVoz(Motor):
             "modelo_padrao": p.get("default_engine") or p.get("preset_engine"),
             "amostras": p.get("sample_count", 0),
             "descricao": p.get("description"),
+            "cliente": COMPARTILHADAS,
         } for p in perfis]
         resultado: dict[str, Any] = {"vozes": vozes}
         if self.desenhista is not None:
@@ -195,7 +214,8 @@ class MotorVoz(Motor):
                     "modelo_padrao": OMNIVOICE,
                     "amostras": 1,
                     "descricao": v.get("descricao"),
-                } for v in omni)
+                    "cliente": v.get("cliente", COMPARTILHADAS),
+                } for v in omni if cliente is None or v.get("cliente", COMPARTILHADAS) in (cliente, COMPARTILHADAS))
         destino = job.saida / "vozes.json"
         destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, f"{len(vozes)} vozes")
@@ -250,6 +270,7 @@ class MotorVoz(Motor):
         instrucao = p.get("instrucao")
         if instrucao is not None and (not isinstance(instrucao, str) or len(instrucao) > 500):
             raise ErroDeJob("ENTRADA_INVALIDA", "instrucao precisa ser texto de até 500 caracteres")
+        cliente = _cliente_param(p)
         velocidade = p.get("velocidade")
         if velocidade is not None and (isinstance(velocidade, bool) or not isinstance(velocidade, int | float)
                                        or not 0.5 <= velocidade <= 2.0):
@@ -258,6 +279,9 @@ class MotorVoz(Motor):
         # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox.
         if modelo is None:
             omni = self._achar_omni(voz)
+            if omni is not None and cliente is not None and omni.get("cliente", COMPARTILHADAS) not in (
+                    cliente, COMPARTILHADAS):
+                raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"a voz '{voz}' não é do cliente '{cliente}' (veja listar-vozes)")
             if omni is not None:
                 return self._falar_omni(job, progresso, omni, texto, idioma, formato, semente,
                                         None if velocidade is None else float(velocidade))
@@ -367,7 +391,8 @@ class MotorVoz(Motor):
             texto_desc = f"Consentimento declarado via cubo-studio em {agora}."
             if descricao:
                 texto_desc = f"{descricao} | {texto_desc}"
-            criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma)
+            criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma,
+                                  _cliente_param(p) or COMPARTILHADAS)
             wav.unlink(missing_ok=True)
             destino = job.saida / "voz.json"
             destino.write_text(json.dumps({
@@ -375,6 +400,7 @@ class MotorVoz(Motor):
                 "nome": criada["nome"],
                 "idioma": idioma,
                 "modelo_padrao": OMNIVOICE,
+                "cliente": _cliente_param(p) or COMPARTILHADAS,
                 "perfil_criado": True,
                 "amostra": {"arquivo": amostra.name, "transcricao": transcricao},
                 "consentimento": {"declarado": True, "em": agora},
@@ -465,8 +491,9 @@ class MotorVoz(Motor):
             progresso(0.8, "salvando a voz")
             agora = datetime.now(UTC).isoformat(timespec="seconds")
             desc = f"Voz desenhada (OmniVoice, semente {semente}, {agora}): {descricao}"[:500]
-            criada = self._chamar(self.desenhista.criar_voz, nome, wavs[0], texto, desc, idioma)
-            voz = {"id": criada["nome"], "nome": criada["nome"], "modelo_padrao": OMNIVOICE}
+            dono = _cliente_param(p) or COMPARTILHADAS
+            criada = self._chamar(self.desenhista.criar_voz, nome, wavs[0], texto, desc, idioma, dono)
+            voz = {"id": criada["nome"], "nome": criada["nome"], "modelo_padrao": OMNIVOICE, "cliente": dono}
 
         saidas: list[Path] = []
         for previa in previas:
@@ -629,6 +656,15 @@ def descarregar_modelos(cliente: ClienteVoiceboxBase) -> list[str]:
             except Exception:  # noqa: BLE001
                 log.exception("falha ao descarregar %s no Voicebox", modelo.get("model_name"))
     return feitos
+
+
+def _cliente_param(p: dict[str, Any]) -> str | None:
+    cliente = p.get("cliente")
+    if cliente is None:
+        return None
+    if not isinstance(cliente, str) or not CLIENTE_RE.match(cliente):
+        raise ErroDeJob("ENTRADA_INVALIDA", "cliente precisa ser o id da pasta do cliente (minúsculas, números e hífen)")
+    return cliente
 
 
 def _texto_param(p: dict[str, Any], nome: str, obrigatorio: bool = False) -> str:

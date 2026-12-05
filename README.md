@@ -57,8 +57,12 @@ O serviço `desenhista` roda o **OmniVoice BR-PT** (`edwixx/omnivoice-brpt-v15`,
   `muito agudo`), `sussurro` e `sotaque brasileiro`; também aceita os nomes em inglês do OmniVoice. Texto livre
   é recusado (422) com a lista.
 - Com `nome`, a prévia (descrição + semente) vira a **referência** de uma voz salva em
-  `/data/david/cubo-studio/vozes-omni/<nome>/` (`referencia.wav` + `voz.json` com o texto exato). O `falar` com
-  essa voz clona a referência, então o timbre é o mesmo em qualquer texto.
+  `/data/david/cubo-studio/vozes-omni/<cliente>/<nome>/` (`referencia.wav` + `voz.json` com o texto exato). O
+  `falar` com essa voz clona a referência, então o timbre é o mesmo em qualquer texto.
+- **Vozes por cliente:** `cliente` (id da pasta do cliente, ex.: `ornamentare`) em `desenhar-voz`/`clonar-voz`
+  diz o dono; sem ele, vai para `compartilhadas` (de todos). O nome é único entre todos os clientes.
+  `listar-vozes` com `cliente` mostra as dele + as compartilhadas; `falar` com `cliente` recusa voz de outro.
+  As do Voicebox contam como compartilhadas.
 - `clonar-voz` com `modelo_padrao: "omnivoice"` salva uma voz real (com consentimento) do mesmo jeito.
 - O modelo carrega no primeiro pedido (~2,7 GB de VRAM, ~2,1 GB de RAM) e descarrega sozinho depois de
   `DESENHISTA_OCIOSO_S` (300 s) ou quando o motor fica ocioso. Fala de ~10 s em ~3,5 s; texto longo é gerado em

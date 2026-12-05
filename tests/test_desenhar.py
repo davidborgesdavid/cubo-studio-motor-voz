@@ -55,8 +55,15 @@ def test_salva_a_voz_no_desenhista_com_a_referencia(motor, cliente_falso, desenh
         "Locutor BR", "previa-s7.wav", "Fala, pessoal. Tudo certo por aí?")
     assert "semente 7" in criada["descricao"]
     assert "criar_perfil" not in cliente_falso.chamadas and "transcrever" not in cliente_falso.chamadas
-    assert meta["voz"] == {"id": "Locutor BR", "nome": "Locutor BR", "modelo_padrao": "omnivoice"}
+    assert meta["voz"] == {"id": "Locutor BR", "nome": "Locutor BR", "modelo_padrao": "omnivoice",
+                           "cliente": "compartilhadas"}
     assert desenhista_falso.pedidos[0]["semente"] == 7
+
+
+def test_salva_a_voz_na_pasta_do_cliente(motor, desenhista_falso, tmp_path):
+    saidas = motor.processar(_job(tmp_path, {"descricao": DESC, "nome": "Locutora Orna", "cliente": "ornamentare"}), _p)
+    assert desenhista_falso.criadas[0]["cliente"] == "ornamentare"
+    assert json.loads(saidas[-1].read_text(encoding="utf-8"))["voz"]["cliente"] == "ornamentare"
 
 
 def test_criar_com_varias_variacoes_e_recusado(motor, desenhista_falso, tmp_path):

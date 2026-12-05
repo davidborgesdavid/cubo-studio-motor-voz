@@ -5,14 +5,15 @@ brasileiro do OmniVoice (edwixx/omnivoice-brpt-v15) soou nativo nos testes de ou
 interno do time, nada comercial.
 
     POST   /desenhar       {"descricao", "texto", "idioma", "semente"} -> audio/wav  (voz nova por descrição)
-    GET    /vozes          vozes salvas
-    POST   /vozes          multipart: nome, texto_referencia, descricao, audio (WAV) -> cria a voz
+    GET    /vozes          vozes salvas (cada uma com o "cliente" dono; "compartilhadas" = de todos)
+    POST   /vozes          multipart: nome, texto_referencia, descricao, idioma, cliente, audio (WAV) -> cria a voz
     DELETE /vozes/{nome}
     POST   /falar          {"voz", "texto", "idioma", "semente", "velocidade"} -> audio/wav
     POST   /descarregar    tira o modelo da GPU
     GET    /health
 
-Voz salva = um áudio de referência + o texto exato dele (clonagem). Assim o timbre fica igual em qualquer texto;
+Voz salva = um áudio de referência + o texto exato dele (clonagem), em VOZES_DIR/<cliente>/<voz>/. O nome é único
+entre todos os clientes (o falar acha a voz só pelo nome). Assim o timbre fica igual em qualquer texto;
 gerar tudo por descrição mudaria a voz a cada fala. O modelo carrega no primeiro pedido e sai da GPU sozinho
 depois de DESENHISTA_OCIOSO_S sem uso.
 """
@@ -44,6 +45,8 @@ MODELO = os.environ.get("DESENHISTA_MODELO", "edwixx/omnivoice-brpt-v15")
 OCIOSO_S = float(os.environ.get("DESENHISTA_OCIOSO_S", "600"))
 VOZES_DIR = Path(os.environ.get("DESENHISTA_VOZES", "/studio/vozes-omni"))
 TAXA = 24000
+COMPARTILHADAS = "compartilhadas"
+CLIENTE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
 IDIOMAS = {"pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh"}
 
 # Atributos que o OmniVoice entende (omnivoice/utils/voice_design.py): lista fechada, separada por vírgula, no
@@ -179,16 +182,26 @@ def _ler_voz(pasta: Path) -> dict | None:
         return None
 
 
-def _vozes() -> list[dict]:
+def _pastas() -> list[Path]:
+    """Pastas de voz: VOZES_DIR/<cliente>/<voz>/ (só as que têm voz.json)."""
     if not VOZES_DIR.is_dir():
         return []
-    vozes = [v for p in sorted(VOZES_DIR.iterdir()) if p.is_dir() and (v := _ler_voz(p))]
-    return sorted(vozes, key=lambda v: v["nome"].casefold())
+    return [voz for grupo in sorted(VOZES_DIR.iterdir()) if grupo.is_dir() and CLIENTE.match(grupo.name)
+            for voz in sorted(grupo.iterdir()) if voz.is_dir() and (voz / "voz.json").is_file()]
+
+
+def _vozes() -> list[dict]:
+    vozes = [{**v, "cliente": p.parent.name} for p in _pastas() if (v := _ler_voz(p))]
+    return sorted(vozes, key=lambda v: (v["cliente"] != COMPARTILHADAS, v["cliente"], v["nome"].casefold()))
 
 
 def _achar(nome: str) -> Path | None:
-    pasta = VOZES_DIR / slug(nome)
-    return pasta if _ler_voz(pasta) else None
+    alvo = slug(nome)
+    return next((p for p in _pastas() if p.name == alvo), None)
+
+
+def _chave(pasta: Path) -> str:
+    return f"{pasta.parent.name}/{pasta.name}"
 
 
 app = FastAPI(title="desenhista")
@@ -238,13 +251,16 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
           texto_referencia: str = Form(..., min_length=1, max_length=1000),
           descricao: str = Form("", max_length=500),
           idioma: str = Form("pt"),
+          cliente: str = Form(COMPARTILHADAS),
           audio: UploadFile = File(...)) -> dict:
     _idioma(idioma)
-    pasta = VOZES_DIR / slug(nome)
+    if not CLIENTE.match(cliente):
+        raise HTTPException(422, f"cliente inválido: {cliente!r} (minúsculas, números e hífen)")
     if not slug(nome):
         raise HTTPException(422, "nome sem letras ou números")
-    if pasta.exists():
+    if _achar(nome) is not None:
         raise HTTPException(409, f"já existe a voz {nome!r}")
+    pasta = VOZES_DIR / cliente / slug(nome)
     dados = audio.file.read()
     try:
         info = sf.info(io.BytesIO(dados))
@@ -252,7 +268,7 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
         raise HTTPException(422, f"áudio de referência ilegível (mande WAV): {erro}") from erro
     if not 2.0 <= info.duration <= 30.0:
         raise HTTPException(422, f"referência com {info.duration:.1f}s (use de 3 a 15 s)")
-    pasta.mkdir(parents=True)
+    pasta.mkdir(parents=True)  # cria também VOZES_DIR/<cliente>/
     try:
         (pasta / "referencia.wav").write_bytes(dados)
         voz = {"nome": nome.strip(), "idioma": idioma, "texto_referencia": texto_referencia.strip(),
@@ -262,7 +278,7 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
     except OSError:
         shutil.rmtree(pasta, ignore_errors=True)
         raise
-    return voz
+    return {**voz, "cliente": cliente}
 
 
 @app.delete("/vozes/{nome}")
@@ -272,7 +288,7 @@ def apagar(nome: str) -> dict:
         raise HTTPException(404, f"voz {nome!r} não existe")
     with _trava:
         shutil.rmtree(pasta)
-        _prompts.pop(pasta.name, None)
+        _prompts.pop(_chave(pasta), None)
     return {"apagada": nome}
 
 
@@ -286,11 +302,11 @@ def falar(pedido: PedidoFala) -> Response:
     voz = _ler_voz(pasta)
     with _trava:
         modelo = _carregar()
-        prompt = _prompts.get(pasta.name)
+        prompt = _prompts.get(_chave(pasta))
         if prompt is None:
             prompt = modelo.create_voice_clone_prompt(ref_audio=str(pasta / "referencia.wav"),
                                                       ref_text=voz["texto_referencia"])
-            _prompts[pasta.name] = prompt
+            _prompts[_chave(pasta)] = prompt
         _semear(pedido.semente)
         audio = modelo.generate(text=pedido.texto, language=idioma, voice_clone_prompt=prompt,
                                 speed=pedido.velocidade)[0]

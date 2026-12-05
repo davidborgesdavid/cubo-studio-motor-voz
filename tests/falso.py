@@ -145,7 +145,10 @@ class DesenhistaFalso:
 
     def __init__(self) -> None:
         self.pedidos: list[dict[str, Any]] = []
-        self.vozes: list[dict[str, Any]] = [{"nome": "Cubo Doce 1", "idioma": "pt", "descricao": "doce"}]
+        self.vozes: list[dict[str, Any]] = [{"nome": "Cubo Doce 1", "idioma": "pt", "descricao": "doce",
+                                               "cliente": "compartilhadas"},
+                                              {"nome": "Voz Orna", "idioma": "pt", "descricao": "da loja",
+                                               "cliente": "ornamentare"}]
         self.criadas: list[dict[str, Any]] = []
         self.falas: list[dict[str, Any]] = []
         self.descarregamentos = 0
@@ -163,11 +166,11 @@ class DesenhistaFalso:
         return list(self.vozes)
 
     def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
-                  idioma: str) -> dict[str, Any]:
+                  idioma: str, cliente: str = "compartilhadas") -> dict[str, Any]:
         if self.erro is not None:
             raise self.erro
         assert referencia.is_file()
-        voz = {"nome": nome, "idioma": idioma, "descricao": descricao}
+        voz = {"nome": nome, "idioma": idioma, "descricao": descricao, "cliente": cliente}
         self.criadas.append({**voz, "referencia": referencia.name, "texto_referencia": texto_referencia})
         self.vozes.append(voz)
         return voz

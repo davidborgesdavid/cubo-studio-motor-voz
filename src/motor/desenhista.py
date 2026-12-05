@@ -24,7 +24,7 @@ class ClienteDesenhistaBase(Protocol):
     def desenhar(self, descricao: str, texto: str, idioma: str, semente: int, destino: Path) -> None: ...
     def listar_vozes(self) -> list[dict[str, Any]]: ...
     def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
-                  idioma: str) -> dict[str, Any]: ...
+                  idioma: str, cliente: str = "compartilhadas") -> dict[str, Any]: ...
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
               destino: Path) -> None: ...
     def descarregar(self) -> None: ...
@@ -59,10 +59,11 @@ class ClienteDesenhista:
         return self._pedir("GET", "/vozes").json()["vozes"]
 
     def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
-                  idioma: str) -> dict[str, Any]:
+                  idioma: str, cliente: str = "compartilhadas") -> dict[str, Any]:
         with referencia.open("rb") as arquivo:
             return self._pedir("POST", "/vozes", data={"nome": nome, "texto_referencia": texto_referencia,
-                                                       "descricao": descricao, "idioma": idioma},
+                                                       "descricao": descricao, "idioma": idioma,
+                                                       "cliente": cliente},
                                files={"audio": (referencia.name, arquivo, "audio/wav")}).json()
 
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,

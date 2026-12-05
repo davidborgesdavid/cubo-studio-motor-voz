@@ -50,9 +50,41 @@ def test_listar_vozes(motor, tmp_path):
     assert saidas == [job.saida / "vozes.json"]
     vozes = json.loads(saidas[0].read_text(encoding="utf-8"))["vozes"]
     assert vozes == [{"id": "p-david", "nome": "David", "idioma": "pt", "tipo": "cloned",
-                      "modelo_padrao": "chatterbox", "amostras": 1, "descricao": None},
+                      "modelo_padrao": "chatterbox", "amostras": 1, "descricao": None, "cliente": "compartilhadas"},
                      {"id": "Cubo Doce 1", "nome": "Cubo Doce 1", "idioma": "pt", "tipo": "omnivoice",
-                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "doce"}]
+                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "doce", "cliente": "compartilhadas"},
+                     {"id": "Voz Orna", "nome": "Voz Orna", "idioma": "pt", "tipo": "omnivoice",
+                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "da loja", "cliente": "ornamentare"}]
+
+
+@pytest.mark.parametrize("cliente,esperadas", [
+    ("ornamentare", ["David", "Cubo Doce 1", "Voz Orna"]),
+    ("prospecta", ["David", "Cubo Doce 1"]),  # a da Ornamentare some; as compartilhadas ficam
+])
+def test_listar_vozes_por_cliente(motor, tmp_path, cliente, esperadas):
+    saidas = motor.processar(_job(tmp_path, "listar-vozes", {"cliente": cliente}), _progresso)
+    assert [v["nome"] for v in json.loads(saidas[0].read_text(encoding="utf-8"))["vozes"]] == esperadas
+
+
+def test_falar_recusa_voz_de_outro_cliente(motor, desenhista_falso, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "Voz Orna", "texto": "oi", "cliente": "prospecta"})
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(job, _progresso)
+    assert erro.value.codigo == "VOZ_NAO_ENCONTRADA" and desenhista_falso.falas == []
+
+
+@pytest.mark.parametrize("cliente", ["ornamentare", None])
+def test_falar_voz_do_cliente(motor, desenhista_falso, tmp_path, cliente):
+    params = {"voz": "Voz Orna", "texto": "oi"} | ({"cliente": cliente} if cliente else {})
+    motor.processar(_job(tmp_path, "falar", params), _progresso)
+    assert desenhista_falso.falas[0]["voz"] == "Voz Orna"
+
+
+@pytest.mark.parametrize("cliente", ["Ornamentare", "../x", ""])
+def test_cliente_invalido(motor, tmp_path, cliente):
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(_job(tmp_path, "listar-vozes", {"cliente": cliente}), _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA"
 
 
 def test_listar_vozes_com_desenhista_fora(motor, desenhista_falso, tmp_path):
