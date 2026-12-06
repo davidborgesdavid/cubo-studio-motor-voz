@@ -73,9 +73,10 @@ def _esquema(propriedades: dict[str, Any], obrigatorios: list[str] | None = None
 
 
 # Vozes OmniVoice têm dono: a pasta do cliente (id do cliente.json, ex.: "ornamentare") ou "compartilhadas" (de
-# todos). As do Voicebox contam como compartilhadas.
+# todos). As do Voicebox contam como compartilhadas. Voz com dono só aparece e só fala para quem manda `cliente`
+# igual ao dono; sem `cliente`, só as compartilhadas existem.
 COMPARTILHADAS = "compartilhadas"
-CLIENTE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
+CLIENTE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,49}")  # sempre com fullmatch: "x" + quebra de linha não passa
 
 PARAMETROS_FALAR = _esquema({
     "voz": {"type": "string", "description": "nome ou id do perfil de voz no Voicebox"},
@@ -90,7 +91,7 @@ PARAMETROS_FALAR = _esquema({
     "velocidade": {"type": "number", "minimum": 0.5, "maximum": 2.0,
                    "description": "só vozes OmniVoice: >1 mais rápido, <1 mais devagar (padrão: natural)"},
     "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
-                "description": "se vier, recusa voz de outro cliente (aceita as dele e as compartilhadas)"},
+                "description": "aceita as vozes deste cliente e as compartilhadas; sem ele, só as compartilhadas"},
 }, ["voz"])
 
 PARAMETROS_CLONAR = _esquema({
@@ -135,7 +136,7 @@ PARAMETROS_DESENHAR = _esquema({
 
 PARAMETROS_LISTAR = _esquema({
     "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
-                "description": "só as vozes deste cliente e as compartilhadas"},
+                "description": "as vozes deste cliente e as compartilhadas; sem ele, só as compartilhadas"},
 })
 
 
@@ -216,20 +217,25 @@ class MotorVoz(Motor):
                     "descricao": v.get("descricao"),
                     "cliente": v.get("cliente", COMPARTILHADAS),
                     **({"velocidade": v["velocidade"]} if v.get("velocidade") is not None else {}),
-                } for v in omni if cliente is None or v.get("cliente", COMPARTILHADAS) in (cliente, COMPARTILHADAS))
+                } for v in omni if _permitida(v, cliente))
         destino = job.saida / "vozes.json"
         destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, f"{len(vozes)} vozes")
         return [destino]
 
-    def _achar_omni(self, voz: str) -> dict[str, Any] | None:
+    def _achar_omni(self, voz: str, cliente: str | None = None, todas: bool = False) -> dict[str, Any] | None:
+        """Voz OmniVoice pelo nome, só entre as que `cliente` pode usar (as dele e as compartilhadas).
+
+        `todas=True` procura em todos os donos: só para conferir se o nome já existe (o nome é único no desenhista).
+        """
         if self.desenhista is None:
             return None
         alvo = voz.strip().casefold()
-        for v in self._chamar(self.desenhista.listar_vozes):
-            if str(v.get("nome", "")).strip().casefold() == alvo:
-                return v
-        return None
+        achadas = [v for v in self._chamar(self.desenhista.listar_vozes)
+                   if str(v.get("nome", "")).strip().casefold() == alvo and (todas or _permitida(v, cliente))]
+        # o mesmo nome em dois donos (não devia): a do cliente vence a compartilhada
+        achadas.sort(key=lambda v: v.get("cliente", COMPARTILHADAS) != cliente)
+        return achadas[0] if achadas else None
 
     def _falar_omni(self, job: Job, progresso: Progresso, voz: dict[str, Any], texto: str, idioma: str,
                     formato: str, semente: int | None, velocidade: float | None) -> list[Path]:
@@ -279,10 +285,8 @@ class MotorVoz(Motor):
 
         # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox.
         if modelo is None:
-            omni = self._achar_omni(voz)
-            if omni is not None and cliente is not None and omni.get("cliente", COMPARTILHADAS) not in (
-                    cliente, COMPARTILHADAS):
-                raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"a voz '{voz}' não é do cliente '{cliente}' (veja listar-vozes)")
+            # voz de outro dono = voz inexistente (mesma mensagem: não confirma que ela existe)
+            omni = self._achar_omni(voz, cliente)
             if omni is not None:
                 # sem velocidade no pedido: a padrão da voz (voz.json "velocidade", ex.: 0.9 = mais cadenciada)
                 padrao = omni.get("velocidade")
@@ -293,7 +297,7 @@ class MotorVoz(Motor):
 
         perfil = self._achar_perfil(voz)
         if perfil is None:
-            raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"voz '{voz}' não existe no Voicebox (veja listar-vozes)")
+            raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"voz '{voz}' não existe (veja listar-vozes)")
         if _usa_receita_ptbr(perfil, modelo, idioma):
             # Receita aprovada de ouvido (04/12/2026) para as vozes prontas do Qwen em PT-BR (Cubo Ryan/Sohee).
             # Quem manda instrucao/semente próprias continua no controle.
@@ -372,7 +376,7 @@ class MotorVoz(Motor):
                 raise ErroDeJob("FALHA_FERRAMENTA", "desenhista (OmniVoice) não configurado (DESENHISTA_URL)")
             if adicionar:
                 raise ErroDeJob("ENTRADA_INVALIDA", "vozes omnivoice têm uma amostra só (adicionar não vale)")
-            if self._achar_omni(nome) is not None or self._achar_perfil(nome) is not None:
+            if self._achar_omni(nome, todas=True) is not None or self._achar_perfil(nome) is not None:
                 raise ErroDeJob("VOZ_JA_EXISTE", f"já existe a voz '{nome}'; escolha outro nome")
             existente = None
         else:
@@ -478,7 +482,7 @@ class MotorVoz(Motor):
         texto = _texto_param(p, "texto_referencia") or TEXTO_REFERENCIA.get(idioma) or TEXTO_REFERENCIA["en"]
         if len(texto) > 300:
             raise ErroDeJob("ENTRADA_INVALIDA", "texto_referencia com mais de 300 caracteres")
-        if nome and (self._achar_omni(nome) is not None or self._achar_perfil(nome) is not None):
+        if nome and (self._achar_omni(nome, todas=True) is not None or self._achar_perfil(nome) is not None):
             raise ErroDeJob("VOZ_JA_EXISTE", f"já existe a voz '{nome}'; escolha outro nome")
 
         previas: list[dict[str, Any]] = []
@@ -667,9 +671,15 @@ def _cliente_param(p: dict[str, Any]) -> str | None:
     cliente = p.get("cliente")
     if cliente is None:
         return None
-    if not isinstance(cliente, str) or not CLIENTE_RE.match(cliente):
+    if not isinstance(cliente, str) or not CLIENTE_RE.fullmatch(cliente):
         raise ErroDeJob("ENTRADA_INVALIDA", "cliente precisa ser o id da pasta do cliente (minúsculas, números e hífen)")
     return cliente
+
+
+def _permitida(voz: dict[str, Any], cliente: str | None) -> bool:
+    """A voz OmniVoice é compartilhada ou do próprio cliente. Sem cliente, só as compartilhadas."""
+    dono = voz.get("cliente", COMPARTILHADAS)
+    return dono == COMPARTILHADAS or (cliente is not None and dono == cliente)
 
 
 def _texto_param(p: dict[str, Any], nome: str, obrigatorio: bool = False) -> str:

@@ -45,7 +45,7 @@ def test_capacidades_e_faixas(motor):
 # ---- listar-vozes --------------------------------------------------------------------------------------------
 
 def test_listar_vozes(motor, tmp_path):
-    job = _job(tmp_path, "listar-vozes", {})
+    job = _job(tmp_path, "listar-vozes", {"cliente": "ornamentare"})
     saidas = motor.processar(job, _progresso)
     assert saidas == [job.saida / "vozes.json"]
     vozes = json.loads(saidas[0].read_text(encoding="utf-8"))["vozes"]
@@ -55,6 +55,11 @@ def test_listar_vozes(motor, tmp_path):
                       "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "doce", "cliente": "compartilhadas"},
                      {"id": "Voz Orna", "nome": "Voz Orna", "idioma": "pt", "tipo": "omnivoice",
                       "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "da loja", "cliente": "ornamentare"}]
+
+
+def test_listar_vozes_sem_cliente_so_compartilhadas(motor, tmp_path):
+    saidas = motor.processar(_job(tmp_path, "listar-vozes", {}), _progresso)
+    assert [v["nome"] for v in json.loads(saidas[0].read_text(encoding="utf-8"))["vozes"]] == ["David", "Cubo Doce 1"]
 
 
 @pytest.mark.parametrize("cliente,esperadas", [
@@ -73,14 +78,32 @@ def test_falar_recusa_voz_de_outro_cliente(motor, desenhista_falso, tmp_path):
     assert erro.value.codigo == "VOZ_NAO_ENCONTRADA" and desenhista_falso.falas == []
 
 
-@pytest.mark.parametrize("cliente", ["ornamentare", None])
-def test_falar_voz_do_cliente(motor, desenhista_falso, tmp_path, cliente):
-    params = {"voz": "Voz Orna", "texto": "oi"} | ({"cliente": cliente} if cliente else {})
-    motor.processar(_job(tmp_path, "falar", params), _progresso)
+def test_falar_voz_do_cliente(motor, desenhista_falso, tmp_path):
+    motor.processar(_job(tmp_path, "falar", {"voz": "Voz Orna", "texto": "oi", "cliente": "ornamentare"}), _progresso)
     assert desenhista_falso.falas[0]["voz"] == "Voz Orna"
 
 
-@pytest.mark.parametrize("cliente", ["Ornamentare", "../x", ""])
+@pytest.mark.parametrize("cliente", [None, "prospecta"])
+def test_falar_voz_com_dono_recusada_como_inexistente(motor, desenhista_falso, tmp_path, cliente):
+    """Sem cliente (ou com outro), a voz com dono some: mesma mensagem de voz inexistente (não confirma que existe)."""
+    extra = {"cliente": cliente} if cliente else {}
+
+    def mensagem(voz):
+        with pytest.raises(ErroDeJob) as erro:
+            motor.processar(_job(tmp_path, "falar", {"voz": voz, "texto": "oi"} | extra), _progresso)
+        assert erro.value.codigo == "VOZ_NAO_ENCONTRADA"
+        return erro.value.mensagem.replace(voz, "<voz>")
+
+    assert mensagem("Voz Orna") == mensagem("Ninguém")
+    assert desenhista_falso.falas == []
+
+
+def test_falar_voz_compartilhada_sem_cliente(motor, desenhista_falso, tmp_path):
+    motor.processar(_job(tmp_path, "falar", {"voz": "Cubo Doce 1", "texto": "oi"}), _progresso)
+    assert desenhista_falso.falas[0]["voz"] == "Cubo Doce 1"
+
+
+@pytest.mark.parametrize("cliente", ["Ornamentare", "../x", "", "ornamentare" + chr(10), 7])
 def test_cliente_invalido(motor, tmp_path, cliente):
     with pytest.raises(ErroDeJob) as erro:
         motor.processar(_job(tmp_path, "listar-vozes", {"cliente": cliente}), _progresso)
