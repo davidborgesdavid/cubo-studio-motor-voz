@@ -110,7 +110,8 @@ PARAMETROS_CLONAR = _esquema({
     "adicionar": {"type": "boolean", "default": False,
                   "description": "se o perfil já existe, acrescenta a amostra em vez de recusar"},
     "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
-                "description": "só omnivoice: cliente dono da voz (padrão: compartilhadas)"},
+                "description": "obrigatório com omnivoice: cliente dono da voz (não pode ser compartilhadas: voz de "
+                               "pessoa real). Recusado nos motores do Voicebox, que não guardam dono"},
 }, ["nome", "consentimento"])
 
 PARAMETROS_DESENHAR = _esquema({
@@ -361,6 +362,15 @@ class MotorVoz(Motor):
         if descricao is not None and (not isinstance(descricao, str) or len(descricao) > 300):
             raise ErroDeJob("ENTRADA_INVALIDA", "descricao precisa ser texto de até 300 caracteres")
         adicionar = p.get("adicionar", False) is True
+        omni = modelo_padrao == OMNIVOICE
+        dono = _cliente_param(p)
+        if omni and dono in (None, COMPARTILHADAS):
+            # voz de pessoa real em compartilhadas = qualquer cliente poderia usar
+            raise ErroDeJob("ENTRADA_INVALIDA", "voz de pessoa real precisa de um cliente dono (parâmetro cliente, "
+                                                "diferente de compartilhadas)")
+        if not omni and dono is not None:
+            raise ErroDeJob("ENTRADA_INVALIDA", "Voicebox não guarda dono; use o motor OmniVoice "
+                                                "(modelo_padrao: omnivoice)")
 
         audios = [e for e in job.entradas if e.suffix.lower() in EXTENSOES_AUDIO]
         if len(job.entradas) != 1 or len(audios) != 1:
@@ -370,7 +380,6 @@ class MotorVoz(Motor):
         if not amostra.is_file():
             raise ErroDeJob("ENTRADA_INVALIDA", f"amostra não existe: {amostra.name}")
 
-        omni = modelo_padrao == OMNIVOICE
         if omni:
             if self.desenhista is None:
                 raise ErroDeJob("FALHA_FERRAMENTA", "desenhista (OmniVoice) não configurado (DESENHISTA_URL)")
@@ -400,8 +409,7 @@ class MotorVoz(Motor):
             texto_desc = f"Consentimento declarado via cubo-studio em {agora}."
             if descricao:
                 texto_desc = f"{descricao} | {texto_desc}"
-            criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma,
-                                  _cliente_param(p) or COMPARTILHADAS)
+            criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma, dono)
             wav.unlink(missing_ok=True)
             destino = job.saida / "voz.json"
             destino.write_text(json.dumps({
@@ -409,7 +417,7 @@ class MotorVoz(Motor):
                 "nome": criada["nome"],
                 "idioma": idioma,
                 "modelo_padrao": OMNIVOICE,
-                "cliente": _cliente_param(p) or COMPARTILHADAS,
+                "cliente": dono,
                 "perfil_criado": True,
                 "amostra": {"arquivo": amostra.name, "transcricao": transcricao},
                 "consentimento": {"declarado": True, "em": agora},

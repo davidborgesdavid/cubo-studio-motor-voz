@@ -66,6 +66,12 @@ def test_salva_a_voz_na_pasta_do_cliente(motor, desenhista_falso, tmp_path):
     assert json.loads(saidas[-1].read_text(encoding="utf-8"))["voz"]["cliente"] == "ornamentare"
 
 
+def test_desenhar_aceita_compartilhadas_explicito(motor, desenhista_falso, tmp_path):
+    saidas = motor.processar(_job(tmp_path, {"descricao": DESC, "nome": "Locutora", "cliente": "compartilhadas"}), _p)
+    assert desenhista_falso.criadas[0]["cliente"] == "compartilhadas"
+    assert json.loads(saidas[-1].read_text(encoding="utf-8"))["voz"]["cliente"] == "compartilhadas"
+
+
 def test_criar_com_varias_variacoes_e_recusado(motor, desenhista_falso, tmp_path):
     assert _codigo(motor, _job(tmp_path, {"descricao": DESC, "nome": "X", "variacoes": 2})) == "ENTRADA_INVALIDA"
     assert desenhista_falso.pedidos == []

@@ -513,11 +513,12 @@ def test_velocidade_invalida(motor, tmp_path, velocidade):
 @pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg ausente")
 def test_clonar_omnivoice_salva_no_desenhista(motor, cliente_falso, desenhista_falso, tmp_path, amostra):
     job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "transcricao": "Oi, sou a Ana.",
-                                        "modelo_padrao": "omnivoice"}, [amostra])
+                                        "modelo_padrao": "omnivoice", "cliente": "cubo"}, [amostra])
     saidas = motor.processar(job, _progresso)
     voz = json.loads(saidas[0].read_text(encoding="utf-8"))
-    assert voz["modelo_padrao"] == "omnivoice" and voz["nome"] == "Ana"
+    assert voz["modelo_padrao"] == "omnivoice" and voz["nome"] == "Ana" and voz["cliente"] == "cubo"
     criada = desenhista_falso.criadas[0]
+    assert criada["cliente"] == "cubo"
     assert criada["referencia"] == "referencia.wav" and criada["texto_referencia"] == "Oi, sou a Ana."
     assert "Consentimento declarado" in criada["descricao"]
     assert "criar_perfil" not in cliente_falso.chamadas and not (job.saida / "referencia.wav").exists()
@@ -526,14 +527,37 @@ def test_clonar_omnivoice_salva_no_desenhista(motor, cliente_falso, desenhista_f
 @pytest.mark.parametrize("nome", ["David", "Cubo Doce 1"])
 def test_clonar_omnivoice_nome_repetido(motor, tmp_path, amostra, nome):
     job = _job(tmp_path, "clonar-voz", {"nome": nome, "consentimento": True, "transcricao": "Oi.",
-                                        "modelo_padrao": "omnivoice"}, [amostra])
+                                        "modelo_padrao": "omnivoice", "cliente": "cubo"}, [amostra])
     assert _codigo(motor, job) == "VOZ_JA_EXISTE"
+
+
+@pytest.mark.parametrize("extra", [{}, {"cliente": "compartilhadas"}])
+def test_clonar_omnivoice_exige_cliente_dono(motor, cliente_falso, desenhista_falso, tmp_path, amostra, extra):
+    """Voz de pessoa real nunca vai para compartilhadas (todo cliente poderia usar)."""
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "transcricao": "Oi.",
+                                        "modelo_padrao": "omnivoice"} | extra, [amostra])
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(job, _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA"
+    assert "voz de pessoa real precisa de um cliente dono" in erro.value.mensagem
+    assert desenhista_falso.criadas == [] and cliente_falso.chamadas == []
+
+
+@pytest.mark.parametrize("modelo", [None, "chatterbox"])
+def test_clonar_no_voicebox_recusa_cliente(motor, cliente_falso, tmp_path, amostra, modelo):
+    params = {"nome": "Ana", "consentimento": True, "transcricao": "Oi.", "cliente": "cubo"}
+    job = _job(tmp_path, "clonar-voz", params | ({"modelo_padrao": modelo} if modelo else {}), [amostra])
+    with pytest.raises(ErroDeJob) as erro:
+        motor.processar(job, _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA"
+    assert "Voicebox não guarda dono; use o motor OmniVoice" in erro.value.mensagem
+    assert cliente_falso.chamadas == []
 
 
 def test_clonar_omnivoice_sem_desenhista(cliente_falso, tmp_path, amostra):
     motor = MotorVoz(cliente_falso, timeout_s=30, intervalo_s=0.01)
-    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice"},
-               [amostra])
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice",
+                                        "cliente": "cubo"}, [amostra])
     assert _codigo(motor, job) == "FALHA_FERRAMENTA"
 
 
