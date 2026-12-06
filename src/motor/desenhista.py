@@ -26,7 +26,7 @@ class ClienteDesenhistaBase(Protocol):
     def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
                   idioma: str, cliente: str = "compartilhadas") -> dict[str, Any]: ...
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
-              destino: Path) -> None: ...
+              destino: Path, voz_id: str | None = None, cliente: str | None = None) -> None: ...
     def descarregar(self) -> None: ...
 
 
@@ -67,10 +67,16 @@ class ClienteDesenhista:
                                files={"audio": (referencia.name, arquivo, "audio/wav")}).json()
 
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
-              destino: Path) -> None:
+              destino: Path, voz_id: str | None = None, cliente: str | None = None) -> None:
+        """`voz_id` ("grupo/slug", do GET /vozes) diz exatamente qual pasta; `cliente` limita às vozes dele e às
+        compartilhadas. O desenhista confere os dois de novo (sem cliente, só compartilhadas)."""
         corpo: dict[str, Any] = {"voz": voz, "texto": texto, "idioma": idioma, "semente": semente}
         if velocidade is not None:
             corpo["velocidade"] = velocidade
+        if voz_id is not None:
+            corpo["voz_id"] = voz_id
+        if cliente is not None:
+            corpo["cliente"] = cliente
         destino.write_bytes(self._pedir("POST", "/falar", json=corpo).content)
 
     def descarregar(self) -> None:

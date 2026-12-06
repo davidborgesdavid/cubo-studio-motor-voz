@@ -80,7 +80,9 @@ def test_falar_recusa_voz_de_outro_cliente(motor, desenhista_falso, tmp_path):
 
 def test_falar_voz_do_cliente(motor, desenhista_falso, tmp_path):
     motor.processar(_job(tmp_path, "falar", {"voz": "Voz Orna", "texto": "oi", "cliente": "ornamentare"}), _progresso)
-    assert desenhista_falso.falas[0]["voz"] == "Voz Orna"
+    fala = desenhista_falso.falas[0]
+    # o motor manda a identidade exata (grupo/slug) e o cliente: o desenhista confere de novo
+    assert (fala["voz"], fala["voz_id"], fala["cliente"]) == ("Voz Orna", "ornamentare/voz-orna", "ornamentare")
 
 
 @pytest.mark.parametrize("cliente", [None, "prospecta"])
@@ -487,7 +489,7 @@ def test_falar_com_voz_omnivoice(motor, cliente_falso, desenhista_falso, tmp_pat
     saidas = motor.processar(job, _progresso)
     assert [s.name for s in saidas] == ["fala.mp3", "fala.json"]
     assert desenhista_falso.falas == [{"voz": "Cubo Doce 1", "texto": "Oi, gente.", "idioma": "pt", "semente": 3,
-                                       "velocidade": 1.1}]
+                                       "velocidade": 1.1, "voz_id": "compartilhadas/cubo-doce-1", "cliente": None}]
     meta = json.loads(saidas[1].read_text(encoding="utf-8"))
     assert meta["modelo"] == "omnivoice" and meta["voz"]["nome"] == "Cubo Doce 1"
     assert "gerar" not in cliente_falso.chamadas

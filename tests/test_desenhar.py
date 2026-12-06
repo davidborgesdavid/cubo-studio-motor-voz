@@ -128,11 +128,14 @@ def test_cliente_http(tmp_path):
     cliente.desenhar("voz", "oi", "pt", 3, destino)
     cliente.descarregar()
     cliente.falar("Cubo Doce 1", "oi", "pt", 0, 1.1, destino)
+    cliente.falar("Voz Orna", "oi", "pt", 0, None, destino, voz_id="ornamentare/voz-orna", cliente="ornamentare")
     assert destino.read_bytes() == b"RIFFxxxx"
     assert vistos[0] == ("/desenhar", {"descricao": "voz", "texto": "oi", "idioma": "pt", "semente": 3})
     assert vistos[1][0] == "/descarregar"
     assert vistos[2] == ("/falar", {"voz": "Cubo Doce 1", "texto": "oi", "idioma": "pt", "semente": 0,
                                     "velocidade": 1.1})
+    assert vistos[3] == ("/falar", {"voz": "Voz Orna", "texto": "oi", "idioma": "pt", "semente": 0,
+                                    "voz_id": "ornamentare/voz-orna", "cliente": "ornamentare"})
 
     erro = ClienteDesenhista("http://d:8100", transporte=httpx.MockTransport(
         lambda r: httpx.Response(422, json={"detail": "idioma ruim"})))

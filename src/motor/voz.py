@@ -240,12 +240,15 @@ class MotorVoz(Motor):
         return achadas[0] if achadas else None
 
     def _falar_omni(self, job: Job, progresso: Progresso, voz: dict[str, Any], texto: str, idioma: str,
-                    formato: str, semente: int | None, velocidade: float | None) -> list[Path]:
+                    formato: str, semente: int | None, velocidade: float | None,
+                    cliente: str | None) -> list[Path]:
         assert self.desenhista is not None
         semente = 0 if semente is None else semente
         progresso(0.1, "gerando fala (OmniVoice)")
         wav = job.saida / "fala.wav"
-        self._chamar(self.desenhista.falar, voz["nome"], texto, idioma, semente, velocidade, wav)
+        # identidade exata (grupo/slug) + cliente: o desenhista resolve essa pasta e confere o dono de novo
+        self._chamar(self.desenhista.falar, voz["nome"], texto, idioma, semente, velocidade, wav,
+                     voz.get("voz_id"), cliente)
         audio = wav
         if formato == "mp3":
             audio = job.saida / "fala.mp3"
@@ -294,7 +297,7 @@ class MotorVoz(Motor):
                 if velocidade is None:
                     velocidade = _velocidade_padrao(omni)
                 return self._falar_omni(job, progresso, omni, texto, idioma, formato, semente,
-                                        None if velocidade is None else float(velocidade))
+                                        None if velocidade is None else float(velocidade), cliente)
 
         perfil = self._achar_perfil(voz)
         if perfil is None:

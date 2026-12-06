@@ -146,9 +146,9 @@ class DesenhistaFalso:
     def __init__(self) -> None:
         self.pedidos: list[dict[str, Any]] = []
         self.vozes: list[dict[str, Any]] = [{"nome": "Cubo Doce 1", "idioma": "pt", "descricao": "doce",
-                                               "cliente": "compartilhadas"},
+                                               "cliente": "compartilhadas", "voz_id": "compartilhadas/cubo-doce-1"},
                                               {"nome": "Voz Orna", "idioma": "pt", "descricao": "da loja",
-                                               "cliente": "ornamentare"}]
+                                               "cliente": "ornamentare", "voz_id": "ornamentare/voz-orna"}]
         self.criadas: list[dict[str, Any]] = []
         self.falas: list[dict[str, Any]] = []
         self.descarregamentos = 0
@@ -170,17 +170,18 @@ class DesenhistaFalso:
         if self.erro is not None:
             raise self.erro
         assert referencia.is_file()
-        voz = {"nome": nome, "idioma": idioma, "descricao": descricao, "cliente": cliente}
+        voz = {"nome": nome, "idioma": idioma, "descricao": descricao, "cliente": cliente,
+               "voz_id": f"{cliente}/{'-'.join(nome.lower().split())}"}
         self.criadas.append({**voz, "referencia": referencia.name, "texto_referencia": texto_referencia})
         self.vozes.append(voz)
         return voz
 
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
-              destino: Path) -> None:
+              destino: Path, voz_id: str | None = None, cliente: str | None = None) -> None:
         if self.erro is not None:
             raise self.erro
         self.falas.append({"voz": voz, "texto": texto, "idioma": idioma, "semente": semente,
-                           "velocidade": velocidade})
+                           "velocidade": velocidade, "voz_id": voz_id, "cliente": cliente})
         escrever_wav(destino)
 
     def descarregar(self) -> None:
