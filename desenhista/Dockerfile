@@ -14,6 +14,6 @@ RUN pip install torch==2.8.0 torchaudio==2.8.0 --index-url https://download.pyto
  && pip install --no-deps -r /tmp/requisitos.txt
 
 WORKDIR /desenhista
-COPY servidor.py .
+COPY servidor.py vozes.py ./
 EXPOSE 8100
 CMD ["python", "-m", "uvicorn", "servidor:app", "--host", "0.0.0.0", "--port", "8100"]

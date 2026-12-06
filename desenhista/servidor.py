@@ -5,17 +5,18 @@ brasileiro do OmniVoice (edwixx/omnivoice-brpt-v15) soou nativo nos testes de ou
 interno do time, nada comercial.
 
     POST   /desenhar       {"descricao", "texto", "idioma", "semente"} -> audio/wav  (voz nova por descrição)
-    GET    /vozes          vozes salvas (cada uma com o "cliente" dono; "compartilhadas" = de todos)
+    GET    /vozes          vozes salvas (cada uma com o "cliente" dono e o "voz_id" = "grupo/slug")
     POST   /vozes          multipart: nome, texto_referencia, descricao, idioma, cliente, audio (WAV) -> cria a voz
     DELETE /vozes/{nome}
-    POST   /falar          {"voz", "texto", "idioma", "semente", "velocidade"} -> audio/wav
+    POST   /falar          {"voz", "voz_id"?, "cliente"?, "texto", "idioma", "semente", "velocidade"?} -> audio/wav
     POST   /descarregar    tira o modelo da GPU
     GET    /health
 
-Voz salva = um áudio de referência + o texto exato dele (clonagem), em VOZES_DIR/<cliente>/<voz>/. O nome é único
-entre todos os clientes (o falar acha a voz só pelo nome). Assim o timbre fica igual em qualquer texto;
-gerar tudo por descrição mudaria a voz a cada fala. O modelo carrega no primeiro pedido e sai da GPU sozinho
-depois de DESENHISTA_OCIOSO_S sem uso.
+Voz salva = um áudio de referência + o texto exato dele (clonagem), em VOZES_DIR/<cliente>/<voz>/ (pastas e regra
+de acesso em vozes.py). O nome é único entre todos os clientes. O /falar usa a voz do `voz_id` se vier, senão
+procura o nome; nos dois casos só entre as do `cliente` e as compartilhadas (sem `cliente`, só as compartilhadas).
+Assim o timbre fica igual em qualquer texto; gerar tudo por descrição mudaria a voz a cada fala. O modelo carrega
+no primeiro pedido e sai da GPU sozinho depois de DESENHISTA_OCIOSO_S sem uso.
 """
 from __future__ import annotations
 
@@ -24,11 +25,9 @@ import io
 import json
 import logging
 import os
-import re
 import shutil
 import threading
 import time
-import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -38,6 +37,8 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+import vozes as V
+
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("desenhista")
 
@@ -45,8 +46,7 @@ MODELO = os.environ.get("DESENHISTA_MODELO", "edwixx/omnivoice-brpt-v15")
 OCIOSO_S = float(os.environ.get("DESENHISTA_OCIOSO_S", "600"))
 VOZES_DIR = Path(os.environ.get("DESENHISTA_VOZES", "/studio/vozes-omni"))
 TAXA = 24000
-COMPARTILHADAS = "compartilhadas"
-CLIENTE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,49}$")
+COMPARTILHADAS = V.COMPARTILHADAS
 IDIOMAS = {"pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh"}
 
 # Atributos que o OmniVoice entende (omnivoice/utils/voice_design.py): lista fechada, separada por vírgula, no
@@ -98,11 +98,6 @@ def ajuda_descricao() -> str:
             "sussurro, sotaque brasileiro")
 
 
-def slug(nome: str) -> str:
-    sem_acento = unicodedata.normalize("NFKD", nome).encode("ascii", "ignore").decode()
-    return re.sub(r"[^a-z0-9]+", "-", sem_acento.lower()).strip("-")[:80]
-
-
 class PedidoDesenho(BaseModel):
     descricao: str = Field(min_length=1, max_length=300)
     texto: str = Field(min_length=1, max_length=2000)
@@ -115,12 +110,15 @@ class PedidoFala(BaseModel):
     texto: str = Field(min_length=1, max_length=50000)
     idioma: str = "pt"
     semente: int = Field(default=0, ge=0, le=2**31 - 1)
-    velocidade: float | None = Field(default=None, ge=0.5, le=2.0)
+    velocidade: float | None = Field(default=None, ge=0.5, le=2.0)  # sem ela: a padrão do voz.json
+    voz_id: str | None = Field(default=None, max_length=140)  # "grupo/slug", resolvido pelo motor
+    cliente: str | None = Field(default=None, max_length=50)  # sem ele: só vozes compartilhadas
 
 
 _trava = threading.Lock()
 _modelo = None
-_prompts: dict[str, object] = {}  # voz -> VoiceClonePrompt (evita recodificar a referência a cada fala)
+# (pasta, mtime_ns, tamanho da referência) -> VoiceClonePrompt (evita recodificar a referência a cada fala)
+_prompts: dict[tuple[str, int, int], object] = {}
 _ultimo_uso = time.monotonic()
 
 
@@ -175,33 +173,9 @@ def _idioma(idioma: str) -> str:
     return idioma
 
 
-def _ler_voz(pasta: Path) -> dict | None:
-    try:
-        return json.loads((pasta / "voz.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-
-
-def _pastas() -> list[Path]:
-    """Pastas de voz: VOZES_DIR/<cliente>/<voz>/ (só as que têm voz.json)."""
-    if not VOZES_DIR.is_dir():
-        return []
-    return [voz for grupo in sorted(VOZES_DIR.iterdir()) if grupo.is_dir() and CLIENTE.match(grupo.name)
-            for voz in sorted(grupo.iterdir()) if voz.is_dir() and (voz / "voz.json").is_file()]
-
-
-def _vozes() -> list[dict]:
-    vozes = [{**v, "cliente": p.parent.name} for p in _pastas() if (v := _ler_voz(p))]
-    return sorted(vozes, key=lambda v: (v["cliente"] != COMPARTILHADAS, v["cliente"], v["nome"].casefold()))
-
-
-def _achar(nome: str) -> Path | None:
-    alvo = slug(nome)
-    return next((p for p in _pastas() if p.name == alvo), None)
-
-
-def _chave(pasta: Path) -> str:
-    return f"{pasta.parent.name}/{pasta.name}"
+def _esquecer_prompts(pasta: Path) -> None:
+    for chave in [c for c in _prompts if c[0] == str(pasta)]:
+        del _prompts[chave]
 
 
 app = FastAPI(title="desenhista")
@@ -222,7 +196,7 @@ if OCIOSO_S > 0:
 @app.get("/health")
 def saude() -> dict:
     return {"status": "ok", "modelo": MODELO, "carregado": _modelo is not None,
-            "gpu": torch.cuda.is_available(), "vozes": len(_vozes())}
+            "gpu": torch.cuda.is_available(), "vozes": len(V.listar(VOZES_DIR))}
 
 
 @app.post("/desenhar")
@@ -243,7 +217,7 @@ def desenhar(pedido: PedidoDesenho) -> Response:
 
 @app.get("/vozes")
 def listar() -> dict:
-    return {"vozes": _vozes()}
+    return {"vozes": V.listar(VOZES_DIR)}
 
 
 @app.post("/vozes")
@@ -254,13 +228,12 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
           cliente: str = Form(COMPARTILHADAS),
           audio: UploadFile = File(...)) -> dict:
     _idioma(idioma)
-    if not CLIENTE.match(cliente):
+    if not V.cliente_valido(cliente):
         raise HTTPException(422, f"cliente inválido: {cliente!r} (minúsculas, números e hífen)")
-    if not slug(nome):
+    if not V.slug(nome):
         raise HTTPException(422, "nome sem letras ou números")
-    if _achar(nome) is not None:
+    if V.existe(VOZES_DIR, nome):  # checagem rápida; a definitiva é dentro de V.criar, sob trava
         raise HTTPException(409, f"já existe a voz {nome!r}")
-    pasta = VOZES_DIR / cliente / slug(nome)
     dados = audio.file.read()
     try:
         info = sf.info(io.BytesIO(dados))
@@ -268,27 +241,33 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
         raise HTTPException(422, f"áudio de referência ilegível (mande WAV): {erro}") from erro
     if not 2.0 <= info.duration <= 30.0:
         raise HTTPException(422, f"referência com {info.duration:.1f}s (use de 3 a 15 s)")
-    pasta.mkdir(parents=True)  # cria também VOZES_DIR/<cliente>/
-    try:
+
+    def escrever(pasta: Path) -> dict:
         (pasta / "referencia.wav").write_bytes(dados)
         voz = {"nome": nome.strip(), "idioma": idioma, "texto_referencia": texto_referencia.strip(),
                "descricao": descricao.strip(), "duracao_referencia_s": round(info.duration, 2),
                "modelo": MODELO, "criada_em": datetime.now(UTC).isoformat(timespec="seconds")}
         (pasta / "voz.json").write_text(json.dumps(voz, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        shutil.rmtree(pasta, ignore_errors=True)
-        raise
-    return {**voz, "cliente": cliente}
+        return voz
+
+    try:
+        voz = V.criar(VOZES_DIR, cliente, nome, escrever)
+    except FileExistsError as erro:
+        raise HTTPException(409, f"já existe a voz {nome!r}") from erro
+    return {**voz, "cliente": cliente, "voz_id": f"{cliente}/{V.slug(nome)}"}
 
 
 @app.delete("/vozes/{nome}")
 def apagar(nome: str) -> dict:
-    pasta = _achar(nome)
-    if pasta is None:
+    achadas = V.achar_todas(VOZES_DIR, nome)
+    if not achadas:
         raise HTTPException(404, f"voz {nome!r} não existe")
+    if len(achadas) > 1:
+        raise HTTPException(409, f"a voz {nome!r} aparece em mais de um grupo; apague a pasta certa à mão")
+    pasta = achadas[0]
     with _trava:
         shutil.rmtree(pasta)
-        _prompts.pop(_chave(pasta), None)
+        _esquecer_prompts(pasta)
     return {"apagada": nome}
 
 
@@ -296,20 +275,26 @@ def apagar(nome: str) -> dict:
 def falar(pedido: PedidoFala) -> Response:
     global _ultimo_uso
     idioma = _idioma(pedido.idioma)
-    pasta = _achar(pedido.voz)
-    if pasta is None:
+    if pedido.cliente is not None and not V.cliente_valido(pedido.cliente):
+        raise HTTPException(422, f"cliente inválido: {pedido.cliente!r} (minúsculas, números e hífen)")
+    # voz de outro dono = voz inexistente (mesma resposta: não confirma que ela existe)
+    pasta = V.resolver(VOZES_DIR, nome=pedido.voz, voz_id=pedido.voz_id, cliente=pedido.cliente)
+    voz = V.ler_voz(pasta) if pasta is not None else None
+    if voz is None:
         raise HTTPException(404, f"voz {pedido.voz!r} não existe")
-    voz = _ler_voz(pasta)
+    velocidade = V.velocidade_efetiva(pedido.velocidade, voz)
     with _trava:
         modelo = _carregar()
-        prompt = _prompts.get(_chave(pasta))
+        chave = V.chave_prompt(pasta)
+        prompt = _prompts.get(chave)
         if prompt is None:
+            _esquecer_prompts(pasta)  # referência trocada: o prompt antigo não vale mais
             prompt = modelo.create_voice_clone_prompt(ref_audio=str(pasta / "referencia.wav"),
                                                       ref_text=voz["texto_referencia"])
-            _prompts[_chave(pasta)] = prompt
+            _prompts[chave] = prompt
         _semear(pedido.semente)
         audio = modelo.generate(text=pedido.texto, language=idioma, voice_clone_prompt=prompt,
-                                speed=pedido.velocidade)[0]
+                                speed=velocidade)[0]
         _ultimo_uso = time.monotonic()
     return _wav(audio)
 
