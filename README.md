@@ -59,11 +59,21 @@ O serviço `desenhista` roda o **OmniVoice BR-PT** (`edwixx/omnivoice-brpt-v15`,
 - Com `nome`, a prévia (descrição + semente) vira a **referência** de uma voz salva em
   `/data/david/cubo-studio/vozes-omni/<cliente>/<nome>/` (`referencia.wav` + `voz.json` com o texto exato). O
   `falar` com essa voz clona a referência, então o timbre é o mesmo em qualquer texto.
-- **Vozes por cliente:** `cliente` (id da pasta do cliente, ex.: `ornamentare`) em `desenhar-voz`/`clonar-voz`
-  diz o dono; sem ele, vai para `compartilhadas` (de todos). O nome é único entre todos os clientes.
-  `listar-vozes` com `cliente` mostra as dele + as compartilhadas; `falar` com `cliente` recusa voz de outro.
-  As do Voicebox contam como compartilhadas.
-- `clonar-voz` com `modelo_padrao: "omnivoice"` salva uma voz real (com consentimento) do mesmo jeito.
+- **Vozes por cliente:** cada voz OmniVoice tem um dono: o grupo `compartilhadas` (de todos) ou um cliente
+  (id da pasta do cliente, ex.: `ornamentare`, `cubo`). O nome é único entre todos os clientes. As do Voicebox
+  contam como compartilhadas.
+  - Voz compartilhada: qualquer um usa, com ou sem `cliente`.
+  - Voz com dono: só quem manda `cliente` igual ao dono. Sem `cliente` (ou com outro), `falar` responde como
+    se ela não existisse (`VOZ_NAO_ENCONTRADA`, a mesma mensagem) e `listar-vozes` não a mostra.
+  - `desenhar-voz` com nome: `cliente` diz o dono; sem ele, vai para `compartilhadas`.
+  - `clonar-voz` com `modelo_padrao: "omnivoice"` salva uma voz real (com consentimento) e **exige** `cliente`,
+    que não pode ser `compartilhadas`: voz de pessoa real nunca fica disponível para todos. Nos motores do
+    Voicebox, que não guardam dono, `cliente` é recusado (use o OmniVoice).
+  - O desenhista aplica a mesma regra: o motor manda no `POST /falar` o `voz_id` (`grupo/slug`) e o `cliente`,
+    e o desenhista só resolve vozes do cliente e as compartilhadas. Chamada antiga só com o nome procura só
+    nesses grupos. Pastas antigas `vozes-omni/<voz>/` (sem grupo) contam como compartilhadas.
+  - `velocidade` no `voz.json` (0.5 a 2.0) é o ritmo padrão da voz quando o pedido não traz um; valor inválido
+    é ignorado (fica no log).
 - O modelo carrega no primeiro pedido (~2,7 GB de VRAM, ~2,1 GB de RAM) e descarrega sozinho depois de
   `DESENHISTA_OCIOSO_S` (300 s) ou quando o motor fica ocioso. Fala de ~10 s em ~3,5 s; texto longo é gerado em
   pedaços pelo próprio OmniVoice.
@@ -162,7 +172,8 @@ uv run pytest -q
 ```
 
 Os testes trocam o Voicebox por `tests/falso.py` (`ClienteFalso`) e testam o cliente HTTP real com
-`httpx.MockTransport`. A suíte `tests/contrato/` é a do template, sem alterações.
+`httpx.MockTransport`. A suíte `tests/contrato/` é a do template, sem alterações. As pastas e a regra de dono do desenhista ficam em
+`desenhista/vozes.py` (sem torch) e são testadas em `tests/test_servidor_desenhista.py`.
 
 ### Usuário do container
 O adaptador roda com `APP_UID`/`APP_GID` (build args, padrão 1001 = usuário `david` no cubo-render); o serviço
