@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import shutil
 import subprocess
@@ -217,7 +218,7 @@ class MotorVoz(Motor):
                     "amostras": 1,
                     "descricao": v.get("descricao"),
                     "cliente": v.get("cliente", COMPARTILHADAS),
-                    **({"velocidade": v["velocidade"]} if v.get("velocidade") is not None else {}),
+                    **({"velocidade": vel} if (vel := _velocidade_padrao(v)) is not None else {}),
                 } for v in omni if _permitida(v, cliente))
         destino = job.saida / "vozes.json"
         destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -290,9 +291,8 @@ class MotorVoz(Motor):
             omni = self._achar_omni(voz, cliente)
             if omni is not None:
                 # sem velocidade no pedido: a padrão da voz (voz.json "velocidade", ex.: 0.9 = mais cadenciada)
-                padrao = omni.get("velocidade")
-                if velocidade is None and isinstance(padrao, int | float) and not isinstance(padrao, bool)                         and 0.5 <= padrao <= 2.0:
-                    velocidade = padrao
+                if velocidade is None:
+                    velocidade = _velocidade_padrao(omni)
                 return self._falar_omni(job, progresso, omni, texto, idioma, formato, semente,
                                         None if velocidade is None else float(velocidade))
 
@@ -682,6 +682,21 @@ def _cliente_param(p: dict[str, Any]) -> str | None:
     if not isinstance(cliente, str) or not CLIENTE_RE.fullmatch(cliente):
         raise ErroDeJob("ENTRADA_INVALIDA", "cliente precisa ser o id da pasta do cliente (minúsculas, números e hífen)")
     return cliente
+
+
+def _velocidade_padrao(voz: dict[str, Any]) -> float | None:
+    """A velocidade padrão do voz.json, se válida: número finito entre 0.5 e 2.0 (nem bool nem texto).
+
+    Inválida: registra no log e ignora (a voz fala no ritmo natural).
+    """
+    valor = voz.get("velocidade")
+    if valor is None:
+        return None
+    if (isinstance(valor, bool) or not isinstance(valor, int | float) or not math.isfinite(valor)
+            or not 0.5 <= valor <= 2.0):
+        log.warning("velocidade inválida no voz.json da voz %r: %r (ignorada)", voz.get("nome"), valor)
+        return None
+    return float(valor)
 
 
 def _permitida(voz: dict[str, Any], cliente: str | None) -> bool:

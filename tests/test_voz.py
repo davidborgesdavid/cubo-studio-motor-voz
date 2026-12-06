@@ -568,3 +568,20 @@ def test_falar_usa_a_velocidade_padrao_da_voz(motor, desenhista_falso, tmp_path,
     params = {"voz": "Helena", "texto": "oi"} | ({"velocidade": pedido} if pedido else {})
     motor.processar(_job(tmp_path, "falar", params), _progresso)
     assert desenhista_falso.falas[0]["velocidade"] == esperada
+
+
+@pytest.mark.parametrize("valor,efetiva", [
+    (0.9, 0.9), (2, 2.0), (0.4, None), (2.5, None), (True, None), ("0.9", None), (float("nan"), None),
+    (float("inf"), None), (None, None),
+])
+def test_velocidade_do_voz_json_validada(motor, desenhista_falso, tmp_path, caplog, valor, efetiva):
+    """Velocidade ruim no voz.json: registrada no log e ignorada; listar-vozes mostra só o valor efetivo."""
+    desenhista_falso.vozes.append({"nome": "Helena", "idioma": "pt", "descricao": "d", "cliente": "compartilhadas",
+                                   "velocidade": valor})
+    saidas = motor.processar(_job(tmp_path, "listar-vozes", {}), _progresso)
+    helena = next(v for v in json.loads(saidas[0].read_text(encoding="utf-8"))["vozes"] if v["nome"] == "Helena")
+    assert helena.get("velocidade") == efetiva
+    motor.processar(_job(tmp_path, "falar", {"voz": "Helena", "texto": "oi"}), _progresso)
+    assert desenhista_falso.falas[0]["velocidade"] == efetiva
+    if valor is not None and efetiva is None:
+        assert "velocidade" in caplog.text and "Helena" in caplog.text
