@@ -1,0 +1,50 @@
+# Monta as imagens pesadas fora do servidor (o build no servidor enchia o disco com dezenas de GB de cache) e publica
+# no GHCR. São públicas e não têm código nosso: o Voicebox é open source (tag oficial) e a base do desenhista só tem
+# bibliotecas. Rodar à mão (Actions → Imagens base → Run workflow) ao trocar a versão do Voicebox ou os requisitos.
+name: Imagens base
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [desenhista/Dockerfile.base, desenhista/requisitos.txt, .github/workflows/imagens-base.yml]
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  VOICEBOX_TAG: v0.5.0
+  DESENHISTA_BASE_TAG: omnivoice-0.2.1
+
+jobs:
+  voicebox:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Liberar disco do runner (imagem CUDA grande)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with: { tool-cache: true }
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: docker/build-push-action@v6
+        with:
+          context: https://github.com/jamiepine/voicebox.git#${{ env.VOICEBOX_TAG }}
+          push: true
+          tags: ghcr.io/davidborgesdavid/cubo-studio-voicebox:${{ env.VOICEBOX_TAG }}
+
+  desenhista-base:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Liberar disco do runner (torch cu128)
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with: { tool-cache: true }
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ secrets.GITHUB_TOKEN }}" }
+      - uses: docker/build-push-action@v6
+        with:
+          context: desenhista
+          file: desenhista/Dockerfile.base
+          push: true
+          tags: ghcr.io/davidborgesdavid/cubo-studio-desenhista-base:${{ env.DESENHISTA_BASE_TAG }}

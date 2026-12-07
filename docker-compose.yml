@@ -10,14 +10,10 @@
 #   /data/david/cubo-studio/pesos (pesos do Hugging Face, compartilhado com os outros motores)
 services:
   voicebox:
-    # Build direto da tag oficial (não há imagem publicada; ghcr.io/jamiepine/voicebox ainda é "coming soon").
-    # v0.5.0 = commit 2bcb98d1a8b6fe05e15fbc1559e3085669e4035d.
-    # Nome fixo: cada deploy substitui a mesma imagem (as antigas ficam órfãs e a limpeza do Coolify apaga),
-    # em vez de acumular uma imagem nova por commit no disco do sistema (/). Trocar junto com a tag do context.
-    image: cubo-studio-voicebox:v0.5.0
-    build:
-      context: https://github.com/jamiepine/voicebox.git#v0.5.0
-      dockerfile: Dockerfile
+    # Imagem da tag oficial v0.5.0 (commit 2bcb98d1), montada no GitHub Actions (.github/workflows/imagens-base.yml)
+    # e só baixada aqui: montar no servidor refazia tudo a cada deploy e enchia o disco (/) com dezenas de GB de cache
+    # (07/12/2026). Trocar a versão = mudar VOICEBOX_TAG no workflow, rodar o workflow e trocar a tag abaixo.
+    image: ghcr.io/davidborgesdavid/cubo-studio-voicebox:v0.5.0
     restart: unless-stopped
     user: "1001:1001"
     environment:
