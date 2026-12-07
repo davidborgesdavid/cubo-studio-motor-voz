@@ -10,12 +10,21 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from .voicebox import ClienteVoiceboxBase
 from .voz import descarregar_modelos
 
 log = logging.getLogger(__name__)
+
+PADRAO_S = 600.0
+
+
+def descarregar_apos_s(ambiente: Mapping[str, str]) -> float:
+    """Segundos parado até descarregar. VOZ_DESCARREGAR_APOS_S (o mesmo do desenhista); VOICEBOX_OCIOSO_S é o
+    nome antigo. 0 desliga."""
+    valor = ambiente.get("VOZ_DESCARREGAR_APOS_S") or ambiente.get("VOICEBOX_OCIOSO_S")
+    return float(valor) if valor else PADRAO_S
 
 
 class VigiaVoicebox:

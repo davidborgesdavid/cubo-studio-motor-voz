@@ -49,7 +49,8 @@ def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {"ok": True, "modelo_carregado": executor.carregado, "ocupado": executor.ocupado, "gpu": info_gpu(),
-                "jobs_ativos": executor.jobs_ativos()}
+                "jobs_ativos": executor.jobs_ativos(), "vram_residente_mb": motor.vram_residente_mb(),
+                "vram_servicos_mb": motor.vram_servicos_mb()}
 
     @app.post("/jobs", status_code=202, response_model=None)
     def receber(pedido: PedidoJob) -> dict[str, Any] | JSONResponse:

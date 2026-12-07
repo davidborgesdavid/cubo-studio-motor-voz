@@ -16,7 +16,8 @@ Voz salva = um áudio de referência + o texto exato dele (clonagem), em VOZES_D
 de acesso em vozes.py). O nome é único entre todos os clientes. O /falar usa a voz do `voz_id` se vier, senão
 procura o nome; nos dois casos só entre as do `cliente` e as compartilhadas (sem `cliente`, só as compartilhadas).
 Assim o timbre fica igual em qualquer texto; gerar tudo por descrição mudaria a voz a cada fala. O modelo carrega
-no primeiro pedido e sai da GPU sozinho depois de DESENHISTA_OCIOSO_S sem uso.
+no primeiro pedido e sai da GPU sozinho depois de VOZ_DESCARREGAR_APOS_S sem uso (padrão 600; 0 desliga). O /health
+informa em `vram_mb` a VRAM que o processo segura agora: a central desconta isso do que o job precisa.
 """
 from __future__ import annotations
 
@@ -37,13 +38,14 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
+import ocioso as O
 import vozes as V
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("desenhista")
 
 MODELO = os.environ.get("DESENHISTA_MODELO", "edwixx/omnivoice-brpt-v15")
-OCIOSO_S = float(os.environ.get("DESENHISTA_OCIOSO_S", "600"))
+OCIOSO_S = O.descarregar_apos_s(os.environ)
 VOZES_DIR = Path(os.environ.get("DESENHISTA_VOZES", "/studio/vozes-omni"))
 TAXA = 24000
 COMPARTILHADAS = V.COMPARTILHADAS
@@ -148,7 +150,8 @@ def _descarregar() -> bool:
 def _vigia() -> None:
     while True:
         time.sleep(30)
-        if _modelo is not None and time.monotonic() - _ultimo_uso > OCIOSO_S and _trava.acquire(blocking=False):
+        if (O.deve_descarregar(_modelo is not None, _ultimo_uso, time.monotonic(), OCIOSO_S)
+                and _trava.acquire(blocking=False)):
             try:
                 _descarregar()
             finally:
@@ -196,7 +199,7 @@ if OCIOSO_S > 0:
 @app.get("/health")
 def saude() -> dict:
     return {"status": "ok", "modelo": MODELO, "carregado": _modelo is not None,
-            "gpu": torch.cuda.is_available(), "vozes": len(V.listar(VOZES_DIR))}
+            "gpu": torch.cuda.is_available(), "vram_mb": O.vram_mb(torch), "vozes": len(V.listar(VOZES_DIR))}
 
 
 @app.post("/desenhar")

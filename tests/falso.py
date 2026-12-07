@@ -44,15 +44,17 @@ class ClienteFalso:
         self.erros_transcrever: list[Exception] = []  # levantados um a um antes de transcrever
         self.sequencia_tarefas: list[dict[str, Any]] = []  # respostas de /tasks/active, uma por consulta
         self.texto_transcrito = "Olá, esta é a minha voz."
+        self.vram_usada_mb: Any = None  # vram_used_mb do /health (o Voicebox manda None sem CUDA)
 
     def _registrar(self, nome: str) -> None:
         self.chamadas.append(nome)
         if self.erro is not None:
             raise self.erro
 
-    def saude(self) -> dict[str, Any]:
+    def saude(self, timeout_s: float | None = None) -> dict[str, Any]:
         self._registrar("saude")
-        return {"status": "healthy", "model_loaded": False, "gpu_available": True}
+        return {"status": "healthy", "model_loaded": False, "gpu_available": True,
+                "vram_used_mb": self.vram_usada_mb}
 
     def listar_perfis(self) -> list[dict[str, Any]]:
         self._registrar("listar_perfis")
@@ -152,6 +154,7 @@ class DesenhistaFalso:
         self.criadas: list[dict[str, Any]] = []
         self.falas: list[dict[str, Any]] = []
         self.descarregamentos = 0
+        self.vram_mb = 0
         self.erro: Exception | None = None
 
     def desenhar(self, descricao: str, texto: str, idioma: str, semente: int, destino: Path) -> None:
@@ -186,3 +189,8 @@ class DesenhistaFalso:
 
     def descarregar(self) -> None:
         self.descarregamentos += 1
+
+    def saude(self, timeout_s: float | None = None) -> dict[str, Any]:
+        if self.erro is not None:
+            raise self.erro
+        return {"status": "ok", "carregado": self.vram_mb > 0, "vram_mb": self.vram_mb}

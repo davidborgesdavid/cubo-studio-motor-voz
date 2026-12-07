@@ -42,8 +42,20 @@ O adaptador não carrega modelo. `carregar()` só confere `GET /health` do Voice
 carregado, devolvendo a VRAM à produção.
 
 O Voicebox **não descarrega sozinho** quando ocioso. Para cobrir o uso direto pela UI, o adaptador roda também um
-**vigia** (`VOICEBOX_OCIOSO_S`, padrão 600 s; 0 desliga): a cada 60 s olha `GET /tasks/active` e
-`GET /models/status`; se há modelo carregado e nenhuma geração/download por esse tempo, descarrega tudo.
+**vigia** (`VOZ_DESCARREGAR_APOS_S`, padrão 600 s; 0 desliga; `VOICEBOX_OCIOSO_S` é o nome antigo): a cada 60 s
+olha `GET /tasks/active` e `GET /models/status`; se há modelo carregado e nenhuma geração/download por esse tempo,
+descarrega tudo.
+
+### VRAM residente (`/health`)
+
+O `/health` do adaptador traz `vram_servicos_mb` (`{"voicebox": MB, "desenhista": MB}`: `vram_used_mb` do
+`/health` do Voicebox e `vram_mb` do `/health` do desenhista; serviço sem resposta conta 0) e `vram_residente_mb`
+(`{capacidade: MB}`, a soma dos dois para cada capacidade de GPU). A central desconta esse valor do `vram_mb` da
+capacidade: sem isso, um modelo parado na GPU fazia a fila esperar por ele mesmo. A soma vale porque, antes de cada
+job, o motor libera o que o job não vai usar: fala OmniVoice e desenhar-voz descarregam o Voicebox; fala no
+Voicebox descarrega o desenhista e o Whisper; transcrição descarrega o desenhista e os modelos de fala. A sonda usa
+0,7 s por serviço e fica 15 s em cache. Limite: dentro do Voicebox, dois modelos de fala diferentes (ex.: Qwen e
+Chatterbox) não são trocados um pelo outro; a margem de VRAM da central cobre a diferença.
 
 ### desenhar-voz (voz por descrição)
 
@@ -75,7 +87,7 @@ O serviço `desenhista` roda o **OmniVoice BR-PT** (`edwixx/omnivoice-brpt-v15`,
   - `velocidade` no `voz.json` (0.5 a 2.0) é o ritmo padrão da voz quando o pedido não traz um; valor inválido
     é ignorado (fica no log).
 - O modelo carrega no primeiro pedido (~2,7 GB de VRAM, ~2,1 GB de RAM) e descarrega sozinho depois de
-  `DESENHISTA_OCIOSO_S` (300 s) ou quando o motor fica ocioso. Fala de ~10 s em ~3,5 s; texto longo é gerado em
+  `VOZ_DESCARREGAR_APOS_S` (600 s; `DESENHISTA_OCIOSO_S` é o nome antigo) ou quando o motor fica ocioso. Fala de ~10 s em ~3,5 s; texto longo é gerado em
   pedaços pelo próprio OmniVoice.
 - Imagem própria (`python:3.12-slim` + torch 2.8 cu128): o transformers 5.x do OmniVoice não convive com o
   `qwen-tts` do Voicebox. `USE_HUB_KERNELS=0` e sem o pacote `kernels`: os kernels do Hub compilam com Triton e
@@ -134,7 +146,7 @@ Voicebox pelo nome do serviço (`http://voicebox:17493`) sem depender do UUID de
    - `VOICEBOX_BASICAUTH` (obrigatória): saída de `htpasswd -nbB david 'SENHA'`, formato `david:$2y$05$...`.
      O Docker Compose interpola `$` em `.env`; se o login falhar, troque cada `$` do hash por `$$` no valor da
      variável (ou cole o hash direto no label, como manda a doc do Coolify).
-   - Opcionais: `VOICEBOX_OCIOSO_S` (600), `VOICEBOX_TIMEOUT_S` (1800), `MOTOR_OCIOSO_S` (120).
+   - Opcionais: `VOZ_DESCARREGAR_APOS_S` (600), `VOICEBOX_TIMEOUT_S` (1800), `MOTOR_OCIOSO_S` (120).
 6. DNS: `voz.cubosuite.com.br` apontando para o servidor.
 7. Depois do deploy: abrir `https://voz.cubosuite.com.br` em janela anônima (deve pedir senha), ver
    `GET /health` do Voicebox com `gpu_available: true`, e cadastrar o motor na central.
@@ -150,7 +162,7 @@ mundo, inclusive `POST /shutdown` e `POST /models/migrate`.
 |---|---|---|
 | `VOICEBOX_URL` | `http://voicebox:17493` | onde está a API do Voicebox |
 | `VOICEBOX_TIMEOUT_S` | `1800` | tempo máximo de uma geração (inclui baixar o modelo na 1ª vez) |
-| `VOICEBOX_OCIOSO_S` | `600` | vigia: descarrega os modelos do Voicebox após este ocioso (0 desliga) |
+| `VOZ_DESCARREGAR_APOS_S` | `600` | vigia: descarrega os modelos do Voicebox (e o desenhista, no serviço dele) parados há este tempo (0 desliga) |
 | `STUDIO_ROOT` | `/studio` | raiz compartilhada com a central |
 | `MOTOR_OCIOSO_S` | `120` | segundos sem job até o executor chamar `descarregar()` |
 | `MOTOR_MAX_SIMULTANEOS` | `1` | jobs simultâneos |

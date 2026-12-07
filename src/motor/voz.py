@@ -5,6 +5,10 @@ OmniVoice BR-PT (vozes com sotaque brasileiro: desenhar-voz, vozes salvas nele, 
 modelo_padrao "omnivoice") é o serviço `desenhista`.
 `carregar()` só confere se o Voicebox responde; `descarregar()` pede ao Voicebox para tirar da memória
 todos os modelos carregados (`POST /models/{nome}/unload`), devolvendo a VRAM à produção.
+
+VRAM residente: o /health informa quanto o voicebox e o desenhista seguram agora. Antes de cada job o motor libera o
+que o job não vai usar (o outro serviço; Whisper x modelos de fala no Voicebox), então tudo o que eles seguram ou é
+reaproveitado ou é devolvido: a central desconta essa soma do `vram_mb` da capacidade.
 """
 from __future__ import annotations
 
@@ -54,6 +58,10 @@ SEMENTE_PTBR = 7
 VRAM_DESENHAR_MB = 4000
 OMNIVOICE = "omnivoice"  # motor das vozes salvas no desenhista
 MODELOS_CLONE = [*MODELOS, OMNIVOICE]
+# Sonda de VRAM do /health: curta (a central espera o /health por 2 s) e guardada uns segundos (a fila consulta a
+# cada 5 s e o /health do Voicebox varre o cache do Hugging Face).
+SONDA_VRAM_TIMEOUT_S = 0.7
+SONDA_VRAM_CACHE_S = 15.0
 IDIOMAS_DESENHO = ["pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh"]
 MAX_VARIACOES = 4
 # Referência falada pela voz desenhada (~10 s): vira a amostra do perfil clonado. Frases variadas (pergunta,
@@ -161,6 +169,7 @@ class MotorVoz(Motor):
         self.intervalo_s = intervalo_s
         self._dormir = dormir
         self._relogio = relogio
+        self._residente_cache: tuple[float, dict[str, int]] | None = None
 
     # ---- ciclo de vida -------------------------------------------------------------------------------------
 
@@ -174,6 +183,44 @@ class MotorVoz(Motor):
                 self.desenhista.descarregar()
             except Exception:  # noqa: BLE001 - melhor esforço (o desenhista também descarrega sozinho)
                 log.exception("falha ao descarregar o desenhista")
+
+    # ---- VRAM residente -------------------------------------------------------------------------------------
+
+    def vram_servicos_mb(self) -> dict[str, int]:
+        """VRAM (MB) que o voicebox e o desenhista seguram agora. Serviço que não responde conta 0."""
+        agora = self._relogio()
+        if self._residente_cache is not None and agora - self._residente_cache[0] < SONDA_VRAM_CACHE_S:
+            return dict(self._residente_cache[1])
+        servicos = {"voicebox": _mb(_sondar(self.cliente.saude, "vram_used_mb"))}
+        if self.desenhista is not None:
+            servicos["desenhista"] = _mb(_sondar(self.desenhista.saude, "vram_mb"))
+        self._residente_cache = (agora, servicos)
+        return dict(servicos)
+
+    def vram_residente_mb(self) -> dict[str, int]:
+        total = sum(self.vram_servicos_mb().values())
+        return {c.nome: total for c in self.capacidades if c.vram_mb > 0}
+
+    def _liberar_voicebox(self) -> None:
+        """Antes de usar o desenhista: tira da GPU tudo o que o Voicebox carregou."""
+        descarregar_modelos(self.cliente)
+
+    def _liberar_desenhista(self) -> None:
+        if self.desenhista is not None:
+            try:
+                self.desenhista.descarregar()
+            except Exception:  # noqa: BLE001 - melhor esforço (o desenhista também descarrega sozinho)
+                log.exception("falha ao descarregar o desenhista")
+
+    def _liberar_para_fala(self) -> None:
+        """Antes de gerar fala no Voicebox: sai o desenhista e o Whisper; os modelos de fala ficam."""
+        self._liberar_desenhista()
+        descarregar_modelos(self.cliente, manter=lambda nome: not _whisper(nome))
+
+    def _liberar_para_whisper(self) -> None:
+        """Antes de transcrever no Voicebox: sai o desenhista e os modelos de fala; o Whisper fica."""
+        self._liberar_desenhista()
+        descarregar_modelos(self.cliente, manter=_whisper)
 
     def processar(self, job: Job, progresso: Progresso) -> list[Path]:
         job.saida.mkdir(parents=True, exist_ok=True)
@@ -244,6 +291,7 @@ class MotorVoz(Motor):
                     cliente: str | None) -> list[Path]:
         assert self.desenhista is not None
         semente = 0 if semente is None else semente
+        self._liberar_voicebox()
         progresso(0.1, "gerando fala (OmniVoice)")
         wav = job.saida / "fala.wav"
         # identidade exata (grupo/slug) + cliente: o desenhista resolve essa pasta e confere o dono de novo
@@ -317,6 +365,7 @@ class MotorVoz(Motor):
         if instrucao:
             pedido["instruct"] = instrucao
 
+        self._liberar_para_fala()
         progresso(0.05, "enviando ao Voicebox")
         geracao = self._chamar(self.cliente.gerar, pedido)
         final = self._esperar_geracao(geracao["id"], progresso)
@@ -498,6 +547,7 @@ class MotorVoz(Motor):
 
         previas: list[dict[str, Any]] = []
         wavs: list[Path] = []
+        self._liberar_voicebox()
         for i in range(variacoes):
             s = semente + i
             progresso(0.1 + 0.6 * i / variacoes, f"desenhando a voz (semente {s})")
@@ -576,6 +626,7 @@ class MotorVoz(Motor):
     def _transcrever(self, amostra: Path, idioma: str, whisper: str | None, progresso: Progresso) -> str:
         limite = self._relogio() + self.timeout_s
         reparado = False
+        self._liberar_para_whisper()
         while True:
             try:
                 return self._chamar(self.cliente.transcrever, amostra, idioma, whisper)
@@ -660,8 +711,28 @@ class MotorVoz(Motor):
             raise ErroDeJob("FALHA_FERRAMENTA", f"Voicebox HTTP {erro.status}: {erro.detalhe}") from erro
 
 
-def descarregar_modelos(cliente: ClienteVoiceboxBase) -> list[str]:
-    """Pede ao Voicebox para descarregar todo modelo carregado. Devolve os nomes descarregados."""
+def _whisper(nome: str) -> bool:
+    return nome.startswith("whisper")
+
+
+def _sondar(saude: Callable[[float], dict[str, Any]], chave: str) -> Any:
+    try:
+        dados = saude(SONDA_VRAM_TIMEOUT_S)
+    except Exception as erro:  # noqa: BLE001 - serviço fora do ar conta 0 (a central fica mais cautelosa)
+        log.warning("sonda de VRAM sem resposta: %s", erro)
+        return None
+    return dados.get(chave) if isinstance(dados, dict) else None
+
+
+def _mb(valor: Any) -> int:
+    if isinstance(valor, bool) or not isinstance(valor, int | float) or not math.isfinite(valor) or valor < 0:
+        return 0
+    return int(valor)
+
+
+def descarregar_modelos(cliente: ClienteVoiceboxBase, manter: Callable[[str], bool] | None = None) -> list[str]:
+    """Pede ao Voicebox para descarregar todo modelo carregado (menos os que `manter` aceitar). Devolve os nomes
+    descarregados."""
     feitos = []
     try:
         modelos = cliente.modelos()
@@ -669,7 +740,7 @@ def descarregar_modelos(cliente: ClienteVoiceboxBase) -> list[str]:
         log.exception("falha ao consultar os modelos do Voicebox")
         return feitos
     for modelo in modelos:
-        if modelo.get("loaded"):
+        if modelo.get("loaded") and not (manter and manter(str(modelo.get("model_name", "")))):
             try:
                 cliente.descarregar_modelo(modelo["model_name"])
                 feitos.append(modelo["model_name"])
