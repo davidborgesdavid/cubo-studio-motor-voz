@@ -28,6 +28,7 @@ class ClienteDesenhistaBase(Protocol):
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
               destino: Path, voz_id: str | None = None, cliente: str | None = None) -> None: ...
     def descarregar(self) -> None: ...
+    def saude(self, timeout_s: float | None = None) -> dict[str, Any]: ...
 
 
 class ClienteDesenhista:
@@ -81,3 +82,8 @@ class ClienteDesenhista:
 
     def descarregar(self) -> None:
         self._pedir("POST", "/descarregar")
+
+    def saude(self, timeout_s: float | None = None) -> dict[str, Any]:
+        """GET /health. Traz `vram_mb`: a VRAM que o desenhista segura agora."""
+        extra = {"timeout": timeout_s} if timeout_s is not None else {}
+        return self._pedir("GET", "/health", **extra).json()

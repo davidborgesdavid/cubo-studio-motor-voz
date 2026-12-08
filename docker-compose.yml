@@ -75,8 +75,8 @@ services:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-      # sai da GPU sozinho depois disto sem uso (o motor também pede ao ficar ocioso)
-      - DESENHISTA_OCIOSO_S=${DESENHISTA_OCIOSO_S:-300}
+      # sai da GPU sozinho depois disto sem uso (o motor também pede ao ficar ocioso); o mesmo valor do motor
+      - VOZ_DESCARREGAR_APOS_S=${VOZ_DESCARREGAR_APOS_S:-600}
       - DESENHISTA_VOZES=/studio/vozes-omni
       - USE_HUB_KERNELS=0
     volumes:
@@ -110,7 +110,8 @@ services:
       - VOICEBOX_URL=http://voicebox:17493
       - DESENHISTA_URL=http://desenhista:8100
       - VOICEBOX_TIMEOUT_S=${VOICEBOX_TIMEOUT_S:-1800}
-      - VOICEBOX_OCIOSO_S=${VOICEBOX_OCIOSO_S:-600}
+      # vigia: descarrega os modelos do Voicebox parados há este tempo (0 desliga)
+      - VOZ_DESCARREGAR_APOS_S=${VOZ_DESCARREGAR_APOS_S:-600}
       - MOTOR_OCIOSO_S=${MOTOR_OCIOSO_S:-120}
       - MOTOR_MAX_SIMULTANEOS=1
     volumes:

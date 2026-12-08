@@ -59,6 +59,17 @@ class Motor(ABC):
     def descarregar(self) -> None:
         """Libera modelos e VRAM. Padrão: nada."""
 
+    def vram_residente_mb(self) -> dict[str, int]:
+        """VRAM (MB) que o motor já ocupa e que cada capacidade aproveita, ou libera antes de carregar o modelo dela.
+
+        Vai no /health; a central desconta do `vram_mb` da capacidade. Padrão: nada (a central exige o modelo
+        inteiro livre)."""
+        return {}
+
+    def vram_servicos_mb(self) -> dict[str, int]:
+        """VRAM (MB) por serviço do motor, só para diagnóstico no /health. Padrão: nada."""
+        return {}
+
     @abstractmethod
     def processar(self, job: Job, progresso: Progresso) -> list[Path]:
         """Executa o job e devolve os arquivos gerados (dentro de `job.saida`)."""

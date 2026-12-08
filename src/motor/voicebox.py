@@ -36,7 +36,7 @@ class ModeloBaixando(Exception):
 
 
 class ClienteVoiceboxBase(Protocol):
-    def saude(self) -> dict[str, Any]: ...
+    def saude(self, timeout_s: float | None = None) -> dict[str, Any]: ...
     def listar_perfis(self) -> list[dict[str, Any]]: ...
     def criar_perfil(self, dados: dict[str, Any]) -> dict[str, Any]: ...
     def apagar_perfil(self, perfil_id: str) -> None: ...
@@ -86,8 +86,10 @@ class ClienteVoicebox:
             raise ErroVoicebox(resposta.status_code, _detalhe(resposta))
         return resposta
 
-    def saude(self) -> dict[str, Any]:
-        return self._pedir("GET", "/health").json()
+    def saude(self, timeout_s: float | None = None) -> dict[str, Any]:
+        """GET /health. Traz `vram_used_mb` (torch.cuda.memory_allocated do Voicebox: os modelos carregados)."""
+        extra = {"timeout": timeout_s} if timeout_s is not None else {}
+        return self._pedir("GET", "/health", **extra).json()
 
     def listar_perfis(self) -> list[dict[str, Any]]:
         return self._pedir("GET", "/profiles").json()

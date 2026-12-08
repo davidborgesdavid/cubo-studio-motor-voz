@@ -5,6 +5,6 @@
 FROM ghcr.io/davidborgesdavid/cubo-studio-desenhista-base:omnivoice-0.2.1
 
 WORKDIR /desenhista
-COPY servidor.py vozes.py ./
+COPY servidor.py vozes.py ocioso.py ./
 EXPOSE 8100
 CMD ["python", "-m", "uvicorn", "servidor:app", "--host", "0.0.0.0", "--port", "8100"]

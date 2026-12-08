@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .app import criar_app
 from .desenhista import ClienteDesenhista
-from .vigia_voicebox import VigiaVoicebox
+from .vigia_voicebox import VigiaVoicebox, descarregar_apos_s
 from .voicebox import ClienteVoicebox
 from .voz import MotorVoz
 
@@ -23,7 +23,7 @@ app = criar_app(
     max_simultaneos=int(os.environ.get("MOTOR_MAX_SIMULTANEOS", "1")),
 )
 
-# Descarrega os modelos do Voicebox também quando ele é usado direto pela UI. 0 desliga.
-_ocioso_voicebox = float(os.environ.get("VOICEBOX_OCIOSO_S", "600"))
+# Descarrega os modelos do Voicebox também quando ele é usado direto pela UI (VOZ_DESCARREGAR_APOS_S). 0 desliga.
+_ocioso_voicebox = descarregar_apos_s(os.environ)
 if _ocioso_voicebox > 0:
     VigiaVoicebox(cliente, _ocioso_voicebox).iniciar()
