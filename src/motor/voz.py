@@ -391,8 +391,8 @@ class MotorVoz(Motor):
             "modelo": final.get("engine"),
             "tamanho_modelo": final.get("model_size"),
             "idioma": idioma,
-            "duracao_s": (final.get("duration") / vel) if vel and isinstance(final.get("duration"), int | float)
-                         else final.get("duration"),
+            # com atempo, a duração do Voicebox é a de antes do ajuste: mede o arquivo final (wav ou mp3)
+            "duracao_s": _duracao(audio) if vel is not None else final.get("duration"),
             "semente": final.get("seed"),
             "velocidade": vel,
             "caracteres": len(texto),
@@ -858,9 +858,12 @@ def _atempo(wav: Path, velocidade: float) -> None:
     if ffmpeg is None:
         raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para ajustar a velocidade")
     tmp = wav.with_name(wav.stem + ".vel.wav")
-    proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-filter:a",
-                           f"atempo={velocidade:.4f}", str(tmp)], capture_output=True, text=True)
-    if proc.returncode != 0:
-        tmp.unlink(missing_ok=True)
-        raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg falhou: {proc.stderr.strip()[-500:]}")
-    tmp.replace(wav)
+    try:
+        proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-filter:a",
+                               f"atempo={velocidade:.4f}", "-c:a", "pcm_s16le", str(tmp)],
+                              capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg falhou: {proc.stderr.strip()[-500:]}")
+        tmp.replace(wav)
+    finally:
+        tmp.unlink(missing_ok=True)  # depois do replace o tmp já não existe: não faz nada

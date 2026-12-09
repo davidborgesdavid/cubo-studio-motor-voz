@@ -182,6 +182,41 @@ def test_falar_voicebox_velocidade_1_nao_chama_o_ffmpeg(motor, tmp_path, monkeyp
     assert json.loads(saidas[1].read_text(encoding="utf-8"))["velocidade"] is None
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="sem ffmpeg/ffprobe")
+def test_falar_voicebox_velocidade_duracao_e_a_do_arquivo_final(motor, cliente_falso, tmp_path, monkeypatch):
+    gerar = cliente_falso.gerar
+
+    def gerar_com_duracao_errada(pedido):
+        g = gerar(pedido)
+        cliente_falso.geracoes[g["id"]]["duration"] = 9.9  # o Voicebox mede antes do atempo
+        return g
+
+    monkeypatch.setattr(cliente_falso, "gerar", gerar_com_duracao_errada)
+    job = _job(tmp_path, "falar", {"voz": "David", "texto": "Oi", "velocidade": 1.25, "formato": "mp3"})
+    saidas = motor.processar(job, _progresso)
+    assert saidas[0].name == "fala.mp3"
+    duracao = json.loads(saidas[1].read_text(encoding="utf-8"))["duracao_s"]
+    assert abs(duracao - 0.3 / 1.25) < 0.06  # medida do mp3 final, não 9.9 / 1.25
+
+
+def test_atempo_nao_deixa_temporario_se_o_ffmpeg_nao_rodar(tmp_path, monkeypatch):
+    import motor.voz as modulo
+    wav = tmp_path / "fala.wav"
+    escrever_wav(wav)
+    tmp = tmp_path / "fala.vel.wav"
+
+    def run_quebrado(cmd, **kw):
+        tmp.write_bytes(b"meio arquivo")
+        raise OSError("sem permissão")
+
+    monkeypatch.setattr(modulo.shutil, "which", lambda nome: "ffmpeg")
+    monkeypatch.setattr(modulo.subprocess, "run", run_quebrado)
+    with pytest.raises(OSError):
+        modulo._atempo(wav, 1.25)
+    assert not tmp.exists()
+    assert wav.exists()
+
+
 @pytest.mark.parametrize("parametros", [
     {"texto": "Oi"},                                    # sem voz
     {"voz": "David"},                                   # sem texto nem .txt
