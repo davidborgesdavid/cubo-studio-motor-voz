@@ -201,6 +201,12 @@ UFS = {
 }
 # UFs que também são palavras ("se", "to", "pa", "ma", "es", "am", "pi", "al"): só com contexto de lugar
 _UFS_AMBIGUAS = {"SE", "TO", "PA", "MA", "ES", "AM", "PI", "AL"}
+# sem contexto de lugar só estas viram estado; as outras também são sigla comum (GO, PR, AC, AP, PE, CE...)
+_UFS_SEM_CONTEXTO = {"SP", "RJ", "MG", "RS", "SC", "DF", "BA"}
+# "AP 32", "SP-330": antes de número não é estado
+_UF_ANTES_DE_NUMERO = re.compile(rf"(?<![\w])({'|'.join(UFS)})\s*-?\s*(?=\d)")
+# continuação de lista de UFs: "SP, RJ e PR"
+_LISTA_DE_UFS = re.compile(rf"(?<![\w])(?:{'|'.join(UFS)})\s*(?:,|\se)\s*$")
 
 LETRAS = {
     "a": "á", "b": "bê", "c": "cê", "d": "dê", "e": "é", "f": "éfe", "g": "gê", "h": "agá", "i": "í", "j": "jota",
@@ -352,6 +358,7 @@ class _Normalizador:
         texto = self.trocar(_HASHTAG, texto, self.hashtag)
         if self.dicionario is not None:
             texto = self.aplicar_dicionario(texto)
+        texto = self.trocar(_UF_ANTES_DE_NUMERO, texto, self.sigla_seguida_de_numero, proteger=True)
         texto = self.numeros(texto)
         texto = self.siglas_e_lugares(texto)
         texto = self.simbolos(texto)
@@ -622,7 +629,8 @@ class _Normalizador:
     def siglas_e_lugares(self, texto: str) -> str:
         ufs = "|".join(UFS)
         t = self.trocar(re.compile(rf"(?<=[^\W\d_])\s*[/–-]\s*({ufs})(?![\w])"), texto,
-                        lambda m, _t: ", " + UFS[m.group(1)])
+                        lambda m, t_: ", " + UFS[m.group(1)] if _nome_proprio(self.palavra_anterior(t_, m.start()))
+                        else None)
         t = self.trocar(re.compile(rf"(?<![\w])({ufs})(?![\w])"), t, self.uf)
         t = self.trocar(re.compile(r"(?<![\w])(séculos?)\s+([IVXLC]+)(?![\w])", re.IGNORECASE), t,
                         lambda m, _t: f"{m.group(1)} {cardinal(n)}" if (n := _romano(m.group(2))) else None)
@@ -633,17 +641,31 @@ class _Normalizador:
         return t
 
     def uf(self, m: re.Match[str], texto: str) -> str | None:
+        """UF vira o estado só com contexto de lugar ("em SP", "Goiânia, GO", "SC e PR"); sem contexto, só as que
+        não são palavra nem sigla comum (SP, RJ, MG...). "Pokémon GO", "assessoria de PR", "com AC" ficam siglas."""
         uf = m.group(1)
         antes = texto[:m.start()]
-        contexto = (re.search(r"(?:^|[\s(])(?:em|no|na|de|do|da|para|pra|pro|e|até|ao|à|o|a)\s+$", antes,
+        contexto = (re.search(r"(?:^|[\s(])(?:em|no|na|nos|nas|para|pra|pro|até|ao|à)\s+(?:(?:o|a)\s+)?$", antes,
                               re.IGNORECASE) is not None
-                    or re.search(r"[^\W\d_],\s*$", antes) is not None)
+                    or re.search(r"[A-ZÀ-Ý][^\W\d_]*,\s*$", antes) is not None
+                    or _LISTA_DE_UFS.search(antes) is not None)
         if uf in _UFS_AMBIGUAS:
             ok = contexto and re.search(r"[A-ZÀ-Ý][a-zà-ÿ]+,\s*$", antes) is not None \
                 or (contexto and re.match(r"\s*(?:[.,;!?]|$|e\s)", texto[m.end():]) is not None)
         else:
-            ok = contexto or not self.gritando
+            ok = contexto or (uf in _UFS_SEM_CONTEXTO and not self.gritando)
         return UFS[uf] if ok else None
+
+    def sigla_seguida_de_numero(self, m: re.Match[str], texto: str) -> str:
+        """'AP 32', 'SP-330': sigla antes de número não é estado (apartamento, rodovia); lê como sigla."""
+        return self.sigla_lida(m.group(1), self.inicio_de_frase(texto, m.start())) + " "
+
+    def sigla_lida(self, token: str, inicio: bool) -> str:
+        if not token.isascii() or self.gritando and re.search(r"[AEIOUY]", token) \
+                or not _soletrar_sigla(token):
+            falado = token.lower()
+            return falado.capitalize() if inicio else falado
+        return soletrar(token)
 
     def sigla(self, m: re.Match[str], texto: str) -> str | None:
         token, plural = m.group(1), m.group(2)
@@ -655,11 +677,7 @@ class _Normalizador:
             if not token.isascii() or not _soletrar_sigla(token):
                 return None
             return soletrar(token) + "s"
-        if not token.isascii() or self.gritando and re.search(r"[AEIOUY]", token) \
-                or not _soletrar_sigla(token):
-            falado = token.lower()
-            return falado.capitalize() if inicio else falado
-        return soletrar(token)
+        return self.sigla_lida(token, inicio)
 
     # -- símbolos e pausas --
 
@@ -712,9 +730,15 @@ def _soletrar_sigla(sigla: str) -> bool:
     return len(s) <= 4 and not _PRONUNCIAVEL.fullmatch(s)
 
 
+def _nome_proprio(palavra: str | None) -> bool:
+    """'Campinas', 'Expo': maiúscula inicial e alguma minúscula depois (não 'AC', não 'assessoria')."""
+    return bool(palavra) and palavra[0].isupper() and any(c.islower() for c in palavra[1:])
+
+
 def _gritando(texto: str) -> bool:
     """O texto está quase todo em maiúsculas (aí maiúscula não indica sigla)."""
-    palavras = re.findall(r"[^\W\d_]{2,}", texto)
+    # palavras de 2 letras não contam: "De SP, RJ e MG" não é texto gritado
+    palavras = re.findall(r"[^\W\d_]{3,}", texto)
     if len(palavras) < 3:
         return False
     maiusculas = sum(1 for p in palavras if p.isupper())
