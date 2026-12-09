@@ -159,6 +159,29 @@ def test_falar_mp3(motor, tmp_path):
     assert not (job.saida / "fala.wav").exists()
 
 
+def _duracao(wav_path):
+    with wave.open(str(wav_path), "rb") as w:
+        return w.getnframes() / w.getframerate()
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="sem ffmpeg")
+def test_falar_voicebox_com_velocidade_acelera_o_audio(motor, tmp_path):
+    base = _job(tmp_path / "a", "falar", {"voz": "David", "texto": "Oi"})
+    normal = _duracao(motor.processar(base, _progresso)[0])
+    job = _job(tmp_path / "b", "falar", {"voz": "David", "texto": "Oi", "velocidade": 1.25})
+    saidas = motor.processar(job, _progresso)
+    assert abs(_duracao(saidas[0]) - normal / 1.25) < 0.03
+    assert json.loads(saidas[1].read_text(encoding="utf-8"))["velocidade"] == 1.25
+
+
+def test_falar_voicebox_velocidade_1_nao_chama_o_ffmpeg(motor, tmp_path, monkeypatch):
+    import motor.voz as modulo
+    monkeypatch.setattr(modulo, "_atempo", lambda *a: pytest.fail("não devia chamar o atempo"))
+    job = _job(tmp_path, "falar", {"voz": "David", "texto": "Oi", "velocidade": 1.0})
+    saidas = motor.processar(job, _progresso)
+    assert json.loads(saidas[1].read_text(encoding="utf-8"))["velocidade"] is None
+
+
 @pytest.mark.parametrize("parametros", [
     {"texto": "Oi"},                                    # sem voz
     {"voz": "David"},                                   # sem texto nem .txt

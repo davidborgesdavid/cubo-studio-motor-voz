@@ -98,7 +98,8 @@ PARAMETROS_FALAR = _esquema({
     "semente": {"type": "integer", "minimum": 0},
     "instrucao": {"type": "string", "maxLength": 500, "description": "instrução de estilo (motores que aceitam)"},
     "velocidade": {"type": "number", "minimum": 0.5, "maximum": 2.0,
-                   "description": "só vozes OmniVoice: >1 mais rápido, <1 mais devagar (padrão: natural)"},
+                   "description": ">1 mais rápido, <1 mais devagar (padrão: natural). OmniVoice gera na velocidade; "
+                                  "nas outras vozes o áudio é ajustado depois, sem mudar o tom"},
     "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
                 "description": "aceita as vozes deste cliente e as compartilhadas; sem ele, só as compartilhadas"},
 }, ["voz"])
@@ -373,6 +374,10 @@ class MotorVoz(Motor):
         progresso(0.9, "baixando áudio")
         wav = job.saida / "fala.wav"
         self._chamar(self.cliente.baixar_audio, final["id"], wav)
+        vel = None if velocidade is None or abs(float(velocidade) - 1.0) < 1e-3 else float(velocidade)
+        if vel is not None:
+            progresso(0.95, "ajustando a velocidade")
+            _atempo(wav, vel)
         audio = wav
         if formato == "mp3":
             audio = job.saida / "fala.mp3"
@@ -386,8 +391,10 @@ class MotorVoz(Motor):
             "modelo": final.get("engine"),
             "tamanho_modelo": final.get("model_size"),
             "idioma": idioma,
-            "duracao_s": final.get("duration"),
+            "duracao_s": (final.get("duration") / vel) if vel and isinstance(final.get("duration"), int | float)
+                         else final.get("duration"),
             "semente": final.get("seed"),
+            "velocidade": vel,
             "caracteres": len(texto),
             "arquivo": audio.name,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -843,3 +850,17 @@ def _converter_mp3(origem: Path, destino: Path) -> None:
                            "-q:a", "2", str(destino)], capture_output=True, text=True)
     if proc.returncode != 0:
         raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg falhou: {proc.stderr.strip()[-500:]}")
+
+
+def _atempo(wav: Path, velocidade: float) -> None:
+    """Acelera ou desacelera a fala sem mudar o tom (atempo aceita 0.5–2.0 num filtro só). Troca o arquivo no lugar."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para ajustar a velocidade")
+    tmp = wav.with_name(wav.stem + ".vel.wav")
+    proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-filter:a",
+                           f"atempo={velocidade:.4f}", str(tmp)], capture_output=True, text=True)
+    if proc.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg falhou: {proc.stderr.strip()[-500:]}")
+    tmp.replace(wav)
