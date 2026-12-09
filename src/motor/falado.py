@@ -254,6 +254,9 @@ _UNIDADES_MEDIDA = {
     "min": ("minuto", "minutos"), "seg": ("segundo", "segundos"), "ha": ("hectare", "hectares"),
 }
 
+# peso e medida comuns em que ",5" se fala "e meio" ("1,5 kg" -> "um quilo e meio"); todas masculinas
+_UNIDADES_E_MEIO = {"kg", "g", "mg", "km", "m", "cm", "mm", "L", "ml", "mL"}
+
 # escala depois do número: "10 mil", "10k", "14,5 mi", "5M", "1MM" (sensível a maiúsculas: "mm" é milímetro)
 _ESCALA_SUFIXO = {
     "mil": ("mil", "mil", 1000), "k": ("mil", "mil", 1000), "K": ("mil", "mil", 1000),
@@ -975,6 +978,12 @@ class _Normalizador:
         if unidade == "m" and not negativo and fracao and len(fracao) == 2 and _valor(inteiro) < 10:
             metros = _valor(inteiro)  # "1,65 m" -> "um metro e sessenta e cinco"
             return f"{cardinal(metros)} {singular if metros == 1 else plural} e {cardinal(int(fracao))}"
+        if fracao == "5" and not negativo and unidade in _UNIDADES_E_MEIO:
+            base = _valor(inteiro)  # "1,5 kg" -> "um quilo e meio"; "0,5 kg" -> "meio quilo"
+            if base == 0:
+                return f"meio {singular}"
+            if base < 10 ** 15:
+                return f"{cardinal(base)} {singular if base == 1 else plural} e meio"
         um = not fracao and _valor(inteiro) == 1
         return f"{'menos ' if negativo else ''}{_decimal(inteiro, fracao)} {singular if um else plural}"
 
