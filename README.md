@@ -14,9 +14,10 @@ motor-voz pela central.
 
 | Capacidade | Faixa | Entradas | Parâmetros | Saídas |
 |---|---|---|---|---|
-| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao`, `velocidade` (0.5–2.0, só vozes OmniVoice). Voz OmniVoice (tipo `omnivoice` no `listar-vozes`) vai para o `desenhista`, a menos que `modelo` peça um motor do Voicebox | `fala.wav` ou `fala.mp3`, `fala.json` |
+| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao`, `velocidade` (0.5–2.0), `cliente`, `normalizar` (padrão `true`: escreve o texto como se fala, ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)). Voz OmniVoice (tipo `omnivoice` no `listar-vozes`) vai para o `desenhista`, a menos que `modelo` peça um motor do Voicebox | `fala.wav` ou `fala.mp3`, `fala.json` (com `texto_falado` e `substituicoes`) |
 | `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao` (`omnivoice` = salva no desenhista, sotaque brasileiro, amostra de 3 a 15 s; os outros criam perfil no Voicebox), `descricao`, `adicionar` (acrescenta a amostra a um perfil existente) | `voz.json` |
 | `listar-vozes` | leve, sem GPU | nenhuma | nenhum | `vozes.json` |
+| `pronuncia` | leve, sem GPU | nenhuma | `acao` (`listar`, `adicionar`, `remover`, `proibir`, `testar`), `cliente`, `termo`, `falar_como`, `texto` (ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)) | `pronuncia.json` |
 | `desenhar-voz` | pesada, GPU (serviço `desenhista`, OmniVoice BR-PT 0.6B), `vram_mb` 4000 | nenhuma | `descricao` (obrigatório: atributos separados por vírgula, ex. `feminina, jovem, agudo`), `nome` (sem ele: só prévias; com ele: salva a voz OmniVoice), `semente` (0), `variacoes` (1–4, só sem nome), `texto_referencia`, `idioma` (`pt`), `formato` (`mp3`) | `previa-s<semente>.mp3`, `desenho.json` |
 
 Para pt-BR, os dois candidatos são `modelo: "qwen"` (Qwen3-TTS) e `modelo: "chatterbox"` (Chatterbox Multilingual).
@@ -31,7 +32,7 @@ O Voicebox só tem o código `pt` (não distingue pt-BR de pt-PT); o sotaque vem
 | `VOZ_NAO_ENCONTRADA` | `voz` não existe (veja `listar-vozes`) |
 | `VOZ_JA_EXISTE` | `clonar-voz` com nome já usado e sem `adicionar: true` |
 | `VOICEBOX_INDISPONIVEL` | o serviço `voicebox` não responde |
-| `FALHA_FERRAMENTA` | o Voicebox falhou (HTTP 5xx, geração `failed`, ex.: CUDA sem memória) ou o ffmpeg falhou no MP3 |
+| `FALHA_FERRAMENTA` | o Voicebox falhou (HTTP 5xx, geração `failed`, ex.: CUDA sem memória), o ffmpeg falhou ou passou de 300 s (MP3, amostra, velocidade), ou o dicionário de pronúncia do cliente está ilegível |
 | `NAO_ENCONTRADO` | o Voicebox respondeu 404 a outra coisa (ex.: áudio da geração sumiu) |
 | `TEMPO_ESGOTADO` | geração passou de `VOICEBOX_TIMEOUT_S` (a geração é cancelada no Voicebox) |
 
@@ -93,6 +94,91 @@ O serviço `desenhista` roda o **OmniVoice BR-PT** (`edwixx/omnivoice-brpt-v15`,
   `qwen-tts` do Voicebox. `USE_HUB_KERNELS=0` e sem o pacote `kernels`: os kernels do Hub compilam com Triton e
   pedem um compilador C que a imagem não tem.
 
+## Pronúncia pt-BR (o texto como se fala, não como se escreve)
+
+Antes de gerar, o `falar` reescreve o texto do jeito que um locutor brasileiro lê: `R$ 1.500` vira "mil e
+quinhentos reais", `SP` vira "São Paulo", `lead` vira "lide", `CNPJ` vira "cê ene pê jota". Vale para **todas as
+vozes** (OmniVoice e Voicebox) quando `idioma` é `pt` (o padrão) e `normalizar` não é `false`. Quem chama (Claude
+web, Hermes) manda o texto escrito normal, o mesmo da legenda; o motor cuida da fala.
+
+O `fala.json` mostra o que aconteceu:
+
+```json
+{
+  "normalizado": true,
+  "texto_falado": "Gere lides em São Paulo por mil e quinhentos reais.",
+  "substituicoes": [{"termo": "leads", "falado": "lides"}, {"termo": "SP", "falado": "São Paulo"},
+                    {"termo": "R$ 1.500", "falado": "mil e quinhentos reais"}]
+}
+```
+
+### Camadas (a de cima vence)
+
+1. **Dicionário do cliente**: `<PRONUNCIA_DIR>/<cliente>.json` (no servidor,
+   `/data/david/cubo-studio/pronuncia/<cliente>.json`), escolhido pelo `cliente` do pedido. Criado sob demanda pela
+   capacidade `pronuncia`. Formato: `{"termos": {"Ornamentare": "ornamentári"}, "proibidas": ["Ornamentari"]}`.
+2. **Dicionário global**: `src/motor/dicionario/global.json`, versionado no repo (siglas, anglicismos de
+   marketing, abreviações). Mudou? É commit + deploy.
+3. **Regras** (`src/motor/falado.py`): números, moeda, datas, horas, porcentagem, ordinais, unidades, intervalos,
+   telefone/CEP/CPF/CNPJ, UFs, siglas desconhecidas, @perfil, URLs, e-mails, hashtags, emojis, símbolos e listas.
+
+Casamento dos termos: palavra inteira e sem diferenciar maiúsculas ("Lead", "LEAD", "lead"); a primeira letra
+maiúscula do original é mantida. Exceção: sigla toda em maiúsculas **com vogal** (`ROI`, `IA`, `TI`) só casa em
+maiúsculas, porque em minúsculas é palavra do português ("roi", "ia", "ti"); sigla sem vogal (`CNPJ`) casa também
+em minúsculas. Termo de uma palavra ganha o plural sozinho (`lead` -> `lide` também faz `leads` -> `lides`). Termo
+do cliente tira do caminho o global igual e os globais que o contêm (se o cliente define `Ads`, o global `Meta Ads`
+não se aplica).
+
+**Proibidas**: palavras que nunca podem sair faladas para aquele cliente (ex.: a grafia errada da marca). Se o texto
+falado contiver uma, o `falar` recusa o job com `ENTRADA_INVALIDA` explicando qual, antes de usar a GPU.
+
+### Como adicionar um termo do cliente
+
+Capacidade `pronuncia` (leve, sem GPU, não gera áudio):
+
+| `acao` | Parâmetros | Devolve (`pronuncia.json`) |
+|---|---|---|
+| `listar` | `cliente` (opcional) | `global` (todos os termos do global) e `dicionario` do cliente |
+| `adicionar` | `cliente`, `termo` (até 60), `falar_como` (até 120) | o `dicionario` do cliente atualizado |
+| `remover` | `cliente`, `termo` | `removido` e o `dicionario` (tira de termos e de proibidas) |
+| `proibir` | `cliente`, `termo` | o `dicionario` com a proibida |
+| `testar` | `texto` (até 5 000), `cliente` (opcional) | `texto_falado`, `substituicoes`, `proibidas_encontradas` |
+
+Até 500 termos e 100 proibidas por cliente; a escrita é atômica (arquivo temporário + rename). O fluxo bom: escreva
+`falar_como` como a palavra seria lida em português (acento na sílaba forte), rode `testar` com uma frase real,
+gere uma fala curta e ouça. Exemplos:
+
+```json
+{"acao": "adicionar", "cliente": "ornamentare", "termo": "Ornamentare", "falar_como": "ornamentári"}
+{"acao": "adicionar", "cliente": "cubo", "termo": "Cubo Suite", "falar_como": "cubo suíti"}
+{"acao": "proibir", "cliente": "ornamentare", "termo": "Ornamentari"}
+{"acao": "testar", "cliente": "cubo", "texto": "A Cubo Suite gera 3x mais leads em SP."}
+```
+
+### O que as regras fazem (exemplos)
+
+| Escrito | Falado |
+|---|---|
+| `R$ 14,5 mi` · `R$ 1.500,50` · `R$ 0,99` | catorze vírgula cinco milhões de reais · mil e quinhentos reais e cinquenta centavos · noventa e nove centavos |
+| `2 unidades` · `200 vagas` · `2.000.000 pessoas` | duas unidades · duzentas vagas · dois milhões de pessoas (gênero pela palavra seguinte) |
+| `07/12` · `15/12/2026` · `1/10` | sete de dezembro · quinze de dezembro de dois mil e vinte e seis · primeiro de outubro |
+| `15h` · `15h30` · `21h` | quinze horas · quinze e trinta · vinte e uma horas |
+| `15%` · `1º` · `2ª` · `3x` · `3x4` | quinze por cento · primeiro · segunda · três vezes · três por quatro |
+| `5 km` · `500g` · `120 m²` · `10k` · `5M` | cinco quilômetros · quinhentos gramas · cento e vinte metros quadrados · dez mil · cinco milhões |
+| `10-20 dias` · `entre 10-20%` · `2020-2025` | de dez a vinte dias · entre dez e vinte por cento · de dois mil e vinte a dois mil e vinte e cinco |
+| `(11) 99876-5432` | onze, nove nove oito sete meia, cinco quatro três dois (6 = "meia" em telefone) |
+| `ABF` · `FGTS` · `ONU` · `SEBRAE` · `KPIs` | á bê éfe · éfe gê tê ésse · onu · sebrae · cá pê ís |
+| `em SP` · `Campinas/SP` · `Aracaju, SE` | em São Paulo · Campinas, São Paulo · Aracaju, Sergipe |
+| `@CuboSuite` · `#reels` · `prospecta.digital` | arroba cubo suite · réxitégui rius · prospecta ponto digital |
+| `Sr.` · `vc` · `c/` · `etc.` · `nº` | Senhor · você · com · et cétera · número |
+| emojis, `**markdown**`, marcadores de lista, `—` | some · some · pausa (ponto no fim da linha) · vírgula |
+
+Sigla desconhecida em maiúsculas: sem vogal, soletra; até 4 letras e impronunciável (`ABF`, `INSS`), soletra; senão
+lê como palavra (`ONU`, `PIX`, `SEBRAE`). Texto quase todo em MAIÚSCULAS (grito de anúncio) não soletra palavras
+com vogal. UFs que também são palavras (`SE`, `TO`, `PA`, `MA`, `ES`, `AM`, `PI`, `AL`) só viram estado com
+contexto de lugar ("Aracaju, SE", "em SE."). `normalizar: false` manda o texto como veio (as proibidas continuam
+valendo).
+
 ## Voicebox: fatos verificados
 
 Verificados lendo o código da tag `v0.5.0` (commit `2bcb98d1a8b6fe05e15fbc1559e3085669e4035d`) e a documentação
@@ -137,6 +223,8 @@ Voicebox pelo nome do serviço (`http://voicebox:17493`) sem depender do UUID de
 
 1. No servidor, crie as pastas com dono `david` (UID 1001):
    `/data/david/cubo-studio/voicebox` e `/data/david/cubo-studio/modelos` (esta já existe se o motor-transcricao subiu).
+   Também `/data/david/cubo-studio/pronuncia` (dicionários de pronúncia por cliente; montar pasta inexistente a
+   criaria como root).
 2. Novo recurso → repositório `cubo-studio-motor-voz` (deploy key) → build pack **Docker Compose**.
 3. Ligue **Connect to Predefined Network** e **Consistent Container Names**. A central fala com o adaptador em
    `motor-<uuid do app>:8000`.
@@ -166,6 +254,7 @@ mundo, inclusive `POST /shutdown` e `POST /models/migrate`.
 | `STUDIO_ROOT` | `/studio` | raiz compartilhada com a central |
 | `MOTOR_OCIOSO_S` | `120` | segundos sem job até o executor chamar `descarregar()` |
 | `MOTOR_MAX_SIMULTANEOS` | `1` | jobs simultâneos |
+| `PRONUNCIA_DIR` | `$STUDIO_ROOT/pronuncia` | dicionários de pronúncia por cliente (`<cliente>.json`) |
 
 ## Limitações
 
