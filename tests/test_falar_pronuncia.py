@@ -35,7 +35,9 @@ def test_falar_voicebox_manda_o_texto_falado(motor_p, cliente_falso, tmp_path):
     assert cliente_falso.pedidos[0]["text"] == "Gere lides em São Paulo por mil e quinhentos reais."
     meta = _meta(job)
     assert meta["normalizado"] is True
+    assert meta["texto"] == "Gere leads em SP por R$ 1.500."
     assert meta["texto_falado"] == "Gere lides em São Paulo por mil e quinhentos reais."
+    assert meta["avisos"] == []
     assert {"termo": "leads", "falado": "lides"} in meta["substituicoes"]
 
 
@@ -187,6 +189,25 @@ def test_pasta_de_pronuncia_padrao_fica_no_volume_de_trabalho(tmp_path):
     from motor.pronuncia import pasta_pronuncia
     assert pasta_pronuncia({"STUDIO_ROOT": str(tmp_path)}) == tmp_path / "trabalho" / "pronuncia"
     assert pasta_pronuncia({"STUDIO_ROOT": str(tmp_path), "PRONUNCIA_DIR": "/x"}) == Path("/x")
+
+
+def test_falar_com_dicionario_do_cliente_corrompido_usa_o_global_e_avisa(motor_p, desenhista_falso, tmp_path):
+    pasta = tmp_path / "pronuncia"
+    pasta.mkdir(parents=True)
+    (pasta / "acme.json").write_text("{quebrado", encoding="utf-8")
+    job = _job(tmp_path, "falar", {"voz": "Cubo Doce 1", "texto": "Gere leads.", "pronuncia_cliente": "acme"})
+    motor_p.processar(job, _progresso)
+    meta = _meta(job)
+    assert desenhista_falso.falas[0]["texto"] == "Gere lides."
+    assert any("acme" in a for a in meta["avisos"])
+
+
+def test_fala_json_traz_as_sobras_como_aviso(motor_p, desenhista_falso, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "Cubo Doce 1", "texto": "Pré- e pós-venda."})
+    motor_p.processar(job, _progresso)
+    meta = _meta(job)
+    assert meta["texto_falado"] == "Pré e pós-venda."
+    assert any('"-"' in a for a in meta["avisos"])
 
 
 def test_dicionario_cria_a_pasta_sob_demanda(cliente_falso, desenhista_falso, tmp_path):

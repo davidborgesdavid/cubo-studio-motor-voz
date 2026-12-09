@@ -115,7 +115,7 @@ PARAMETROS_FALAR = _esquema({
     "normalizar": {"type": "boolean", "default": True,
                    "description": "em pt, escreve o texto como se fala antes de gerar (R$ 1.500 -> mil e quinhentos "
                                   "reais, SP -> São Paulo, lead -> lide, CNPJ -> cê ene pê jota), com o dicionário "
-                                  "global e o do cliente. O fala.json traz texto_falado e substituicoes"},
+                                  "global e o do cliente. O fala.json traz texto, texto_falado, substituicoes e avisos"},
 }, ["voz"])
 
 PARAMETROS_CLONAR = _esquema({
@@ -303,10 +303,11 @@ class MotorVoz(Motor):
             texto = p.get("texto")
             if not isinstance(texto, str) or not texto.strip() or len(texto) > MAX_TEXTO_TESTE:
                 raise ErroDeJob("ENTRADA_INVALIDA", f"testar precisa de texto (1 a {MAX_TEXTO_TESTE} caracteres)")
-            dicionario, proibidas = self.pronuncias.dicionario(cliente)
+            dicionario, proibidas, avisos = self.pronuncias.dicionario_com_avisos(cliente)
             falado = normalizar_texto(texto.strip(), dicionario)
             resultado.update(texto_falado=falado.texto, substituicoes=falado.substituicoes,
-                             proibidas_encontradas=proibidas_no_texto(falado.texto, proibidas))
+                             proibidas_encontradas=proibidas_no_texto(falado.texto, proibidas),
+                             avisos=avisos + falado.avisos)
         destino = job.saida / "pronuncia.json"
         destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, acao)
@@ -707,11 +708,13 @@ class MotorVoz(Motor):
         normalizar = p.get("normalizar", True)
         if not isinstance(normalizar, bool):
             raise ErroDeJob("ENTRADA_INVALIDA", "normalizar precisa ser true ou false")
-        dicionario, proibidas = self.pronuncias.dicionario(cliente)
+        # dicionário do cliente corrompido não derruba a fala: vale o global e o aviso vai para o fala.json
+        dicionario, proibidas, avisos = self.pronuncias.dicionario_com_avisos(cliente)
         normalizou = normalizar and idioma == "pt"
         if normalizou:
             resultado = normalizar_texto(texto, dicionario)
             falado, substituicoes = resultado.texto, resultado.substituicoes
+            avisos = avisos + resultado.avisos
         else:
             falado, substituicoes = texto, []
         if not falado.strip():
@@ -722,7 +725,8 @@ class MotorVoz(Motor):
             raise ErroDeJob("ENTRADA_INVALIDA",
                             f"o texto falado tem palavra proibida para o cliente {cliente}: {', '.join(achadas)}. "
                             "Corrija o texto ou cadastre a pronúncia certa (capacidade pronuncia, acao adicionar)")
-        return falado, {"normalizado": normalizou, "texto_falado": falado, "substituicoes": substituicoes}
+        return falado, {"normalizado": normalizou, "texto": texto, "texto_falado": falado,
+                        "substituicoes": substituicoes, "avisos": avisos}
 
     def _achar_perfil(self, voz: str) -> dict[str, Any] | None:
         perfis = self._chamar(self.cliente.listar_perfis)

@@ -14,6 +14,7 @@ quando nem o termo nem a pronúncia terminam em s, x ou z.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import tempfile
@@ -31,6 +32,14 @@ MAX_TERMO = 60
 MAX_FALAR_COMO = 120
 MAX_TERMOS = 500
 MAX_PROIBIDAS = 100
+# palavras comuns que nunca são termo de pronúncia: trocariam o texto inteiro (ou bloqueariam toda fala, se proibidas)
+PALAVRAS_COMUNS = {
+    "a", "e", "o", "as", "os", "de", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos", "um", "uma", "uns",
+    "umas", "se", "que", "é", "à", "às", "ao", "aos", "por", "para", "pra", "com", "sem", "ou", "mas", "não", "eu",
+    "me", "te", "lhe", "seu", "sua", "meu", "minha", "isso", "isto", "este", "esta", "esse", "essa", "foi", "ser",
+    "são", "tem", "mais", "muito", "já", "só", "como", "quando", "onde", "pelo", "pela", "num", "numa",
+}
+log = logging.getLogger(__name__)
 _VOGAIS = set("AEIOUÁÉÍÓÚÂÊÔÃÕÀ")
 
 
@@ -165,7 +174,9 @@ def validar_cliente(cliente: Any) -> str:
     return cliente
 
 
-def validar_termo(termo: Any) -> str:
+def validar_termo(termo: Any, novo: bool = True) -> str:
+    """novo=True (adicionar, proibir) recusa termo de 1 caractere e palavra comum ("de", "que"): casariam em todo
+    texto. remover aceita (para limpar um termo antigo que hoje seria recusado)."""
     if not isinstance(termo, str) or not termo.strip():
         raise ErroDeJob("ENTRADA_INVALIDA", "termo precisa ser texto")
     if not _sem_controle(termo):
@@ -173,6 +184,8 @@ def validar_termo(termo: Any) -> str:
     termo = _chave(termo)
     if len(termo) > MAX_TERMO or not any(c.isalnum() for c in termo):
         raise ErroDeJob("ENTRADA_INVALIDA", f"termo precisa ter de 1 a {MAX_TERMO} caracteres, com letra ou número")
+    if novo and (len(termo) < 2 or termo.casefold() in PALAVRAS_COMUNS):
+        raise ErroDeJob("ENTRADA_INVALIDA", f"termo '{termo}' é curto ou comum demais (trocaria palavras normais)")
     return termo
 
 
@@ -201,6 +214,8 @@ class Pronuncias:
 
     def __init__(self, pasta: Path | None):
         self.pasta = Path(pasta) if pasta is not None else None
+        # o lock vale só dentro deste processo (em memória): basta porque o motor roda com max_simultaneos=1 e um
+        # processo só; dois processos escrevendo a mesma pasta precisariam de trava de arquivo
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, Dicionario, list[str]]] = {}
 
@@ -270,7 +285,7 @@ class Pronuncias:
             return dados
 
     def remover(self, cliente: str, termo: str) -> tuple[dict[str, Any], bool]:
-        termo = validar_termo(termo)
+        termo = validar_termo(termo, novo=False)
         with self._lock:
             dados = self.ler(cliente)
             termos = {t: f for t, f in dados["termos"].items() if t.casefold() != termo.casefold()}
@@ -283,20 +298,32 @@ class Pronuncias:
 
     def dicionario(self, cliente: str | None) -> tuple[Dicionario, list[str]]:
         """Dicionário combinado (cliente > global) e as proibidas do cliente."""
+        dic, proibidas, _avisos = self.dicionario_com_avisos(cliente)
+        return dic, proibidas
+
+    def dicionario_com_avisos(self, cliente: str | None) -> tuple[Dicionario, list[str], list[str]]:
+        """Como `dicionario`, mais os avisos. Dicionário do cliente ilegível ou fora do formato não derruba a fala:
+        cai no global (sem as proibidas do cliente) e o aviso vai para o fala.json. Quem grava (adicionar, proibir,
+        remover) continua recebendo erro, para não sobrescrever o arquivo do cliente."""
         if cliente is None or self.pasta is None:
-            return dicionario_global(), []
+            return dicionario_global(), [], []
         arquivo = self._arquivo(cliente)
         try:
             marca = arquivo.stat().st_mtime_ns
         except FileNotFoundError:
-            return dicionario_global(), []
+            return dicionario_global(), [], []
         em_cache = self._cache.get(cliente)
         if em_cache is not None and em_cache[0] == marca:
-            return em_cache[1], list(em_cache[2])
-        dados = self.ler(cliente)
+            return em_cache[1], list(em_cache[2]), []
+        try:
+            dados = self.ler(cliente)
+        except ErroDeJob as erro:
+            aviso = f"{erro.mensagem}; usei só o dicionário global (corrija ou recrie o arquivo do cliente)"
+            log.warning(aviso)
+            return dicionario_global(), [], [aviso]
         if not dados["termos"]:
             dic = dicionario_global()
         else:
             dic = Dicionario(combinar(termos_globais(), dados["termos"]))
         self._cache[cliente] = (marca, dic, list(dados["proibidas"]))
-        return dic, list(dados["proibidas"])
+        return dic, list(dados["proibidas"]), []

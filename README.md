@@ -14,7 +14,7 @@ motor-voz pela central.
 
 | Capacidade | Faixa | Entradas | Parâmetros | Saídas |
 |---|---|---|---|---|
-| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao`, `velocidade` (0.5–2.0), `cliente`, `normalizar` (padrão `true`: escreve o texto como se fala, ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)). Voz OmniVoice (tipo `omnivoice` no `listar-vozes`) vai para o `desenhista`, a menos que `modelo` peça um motor do Voicebox | `fala.wav` ou `fala.mp3`, `fala.json` (com `texto_falado` e `substituicoes`) |
+| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao`, `velocidade` (0.5–2.0), `cliente`, `normalizar` (padrão `true`: escreve o texto como se fala, ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)). Voz OmniVoice (tipo `omnivoice` no `listar-vozes`) vai para o `desenhista`, a menos que `modelo` peça um motor do Voicebox | `fala.wav` ou `fala.mp3`, `fala.json` (com `texto`, `texto_falado`, `substituicoes` e `avisos`) |
 | `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao` (`omnivoice` = salva no desenhista, sotaque brasileiro, amostra de 3 a 15 s; os outros criam perfil no Voicebox), `descricao`, `adicionar` (acrescenta a amostra a um perfil existente) | `voz.json` |
 | `listar-vozes` | leve, sem GPU | nenhuma | nenhum | `vozes.json` |
 | `pronuncia` | leve, sem GPU | nenhuma | `acao` (`listar`, `adicionar`, `remover`, `proibir`, `testar`), `cliente`, `termo`, `falar_como`, `texto` (ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)) | `pronuncia.json` |
@@ -106,11 +106,24 @@ O `fala.json` mostra o que aconteceu:
 ```json
 {
   "normalizado": true,
+  "texto": "Gere leads em SP por R$ 1.500.",
   "texto_falado": "Gere lides em São Paulo por mil e quinhentos reais.",
   "substituicoes": [{"termo": "leads", "falado": "lides"}, {"termo": "SP", "falado": "São Paulo"},
-                    {"termo": "R$ 1.500", "falado": "mil e quinhentos reais"}]
+                    {"termo": "R$ 1.500", "falado": "mil e quinhentos reais"}],
+  "avisos": []
 }
 ```
+
+`avisos` lista o que merece revisão sem derrubar a fala: dicionário do cliente ilegível ou fora do formato (aí vale
+só o global, sem as proibidas do cliente, até o arquivo ser corrigido) e sobras que o normalizador tirou do texto
+falado em vez de mandar para a voz (hífen solto ou grudado em número por extenso, `+`, caracteres invisíveis).
+
+Princípio das regras: **estragar uma palavra normal é pior que deixar de trocar**; na dúvida, o normalizador não
+troca. Por isso UF só vira estado com contexto de lugar ("em SP", "Goiânia, GO", "SC e PR"; sem contexto só SP, RJ,
+MG, RS, SC, DF e BA), sigla antes de número fica sigla ("AP 32", "SP-330"), "x" só é "versus" entre dois nomes com
+maiúscula ("Brasil x Argentina", não "raio X"), "°" é ordinal antes de substantivo ("5° andar") e grau no resto, e
+em texto todo em maiúsculas "IA", "IR", "TI"... só viram sigla depois de determinante ("O IR", "A IA"). O corpus de
+regressão com frases reais fica em `tests/test_falado_corpus.py` (listas "deve virar" e "não pode mudar").
 
 ### Camadas (a de cima vence)
 
@@ -126,7 +139,10 @@ O `fala.json` mostra o que aconteceu:
 Casamento dos termos: palavra inteira e sem diferenciar maiúsculas ("Lead", "LEAD", "lead"); a primeira letra
 maiúscula do original é mantida. Exceção: sigla toda em maiúsculas **com vogal** (`ROI`, `IA`, `TI`) só casa em
 maiúsculas, porque em minúsculas é palavra do português ("roi", "ia", "ti"); sigla sem vogal (`CNPJ`) casa também
-em minúsculas. Termo de uma palavra ganha o plural sozinho (`lead` -> `lide` também faz `leads` -> `lides`). Termo
+em minúsculas; abreviação minúscula sem vogal (`tb`, `vc`) não casa toda em maiúsculas (`TB` é terabyte). Alguns
+termos só valem com contexto: unidade logo depois de número fica para as regras de número ("5 TB"), `case` só com
+determinante antes ("nosso case", não "case com ela") e `ex.` só como "por ex.", "ex.:" ou "(ex.". Termo de uma
+palavra ganha o plural sozinho (`lead` -> `lide` também faz `leads` -> `lides`). Termo
 do cliente tira do caminho o global igual e os globais que o contêm (se o cliente define `Ads`, o global `Meta Ads`
 não se aplica).
 
@@ -143,9 +159,11 @@ Capacidade `pronuncia` (leve, sem GPU, não gera áudio):
 | `adicionar` | `cliente`, `termo` (até 60), `falar_como` (até 120) | o `dicionario` do cliente atualizado |
 | `remover` | `cliente`, `termo` | `removido` e o `dicionario` (tira de termos e de proibidas) |
 | `proibir` | `cliente`, `termo` | o `dicionario` com a proibida |
-| `testar` | `texto` (até 5 000), `cliente` (opcional) | `texto_falado`, `substituicoes`, `proibidas_encontradas` |
+| `testar` | `texto` (até 5 000), `cliente` (opcional) | `texto_falado`, `substituicoes`, `proibidas_encontradas`, `avisos` |
 
-Até 500 termos e 100 proibidas por cliente; a escrita é atômica (arquivo temporário + rename). O fluxo bom: escreva
+Até 500 termos e 100 proibidas por cliente; termo de 1 caractere ou palavra comum ("de", "que", "em") é recusado
+em `adicionar` e `proibir` (casaria em todo texto), mas `remover` aceita, para limpar termo antigo. A escrita é
+atômica (arquivo temporário + rename); a trava é só em memória, o que basta com um processo e `max_simultaneos=1`. O fluxo bom: escreva
 `falar_como` como a palavra seria lida em português (acento na sílaba forte), rode `testar` com uma frase real,
 gere uma fala curta e ouça. Exemplos:
 

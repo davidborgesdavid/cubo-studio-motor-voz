@@ -121,12 +121,32 @@ def test_escrita_atomica_sem_sobras(pron):
     assert [p.name for p in pron.pasta.iterdir()] == ["cubo.json"]
 
 
-def test_arquivo_corrompido_vira_erro_claro(pron):
+def test_arquivo_corrompido_cai_no_global_com_aviso(pron):
     pron.pasta.mkdir(parents=True)
     (pron.pasta / "cubo.json").write_text("{", encoding="utf-8")
+    dic, proibidas, avisos = pron.dicionario_com_avisos("cubo")
+    assert dic is dicionario_global() and proibidas == []
+    assert len(avisos) == 1 and "cubo" in avisos[0] and "global" in avisos[0]
+    assert pron.dicionario("cubo") == (dicionario_global(), [])
+    # mexer no arquivo corrompido continua sendo erro claro (não sobrescreve o que o cliente tinha)
     with pytest.raises(ErroDeJob) as erro:
-        pron.dicionario("cubo")
+        pron.adicionar("cubo", "Cubo", "cúbo")
     assert erro.value.codigo == "FALHA_FERRAMENTA" and "cubo" in erro.value.mensagem
+
+
+@pytest.mark.parametrize("termo", ["x", "a", "de", "Que", "EM"])
+def test_termo_de_uma_letra_ou_palavra_comum_e_recusado(pron, termo):
+    for acao in (lambda: pron.adicionar("cubo", termo, "algo"), lambda: pron.proibir("cubo", termo)):
+        with pytest.raises(ErroDeJob) as erro:
+            acao()
+        assert erro.value.codigo == "ENTRADA_INVALIDA"
+
+
+def test_remover_aceita_termo_antigo_que_hoje_seria_recusado(pron):
+    pron.pasta.mkdir(parents=True)
+    (pron.pasta / "cubo.json").write_text(json.dumps({"termos": {"de": "dê"}, "proibidas": []}), encoding="utf-8")
+    dados, removido = pron.remover("cubo", "de")
+    assert removido and dados["termos"] == {}
 
 
 def test_proibidas(pron):
@@ -144,5 +164,5 @@ def test_sem_pasta_so_global():
     pron = Pronuncias(None)
     assert pron.dicionario("cubo")[0] is dicionario_global()
     with pytest.raises(ErroDeJob) as erro:
-        pron.adicionar("cubo", "a", "b")
+        pron.adicionar("cubo", "Cubo", "cúbo")
     assert erro.value.codigo == "FALHA_FERRAMENTA"
