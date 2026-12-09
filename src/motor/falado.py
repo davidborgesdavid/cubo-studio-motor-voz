@@ -733,10 +733,15 @@ class _Normalizador:
         t = self.trocar(re.compile(rf"(?<![\w])({ufs})(?![\w])"), t, self.uf)
         t = self.trocar(re.compile(r"(?<![\w])(séculos?)\s+([IVXLC]+)(?![\w])", re.IGNORECASE), t,
                         lambda m, _t: f"{m.group(1)} {cardinal(n)}" if (n := _romano(m.group(2))) else None)
+        # "Rua XV de Novembro", "VII de Setembro": romano + de + mês é a data, cardinal
+        t = self.trocar(re.compile(rf"(?<![\w])([IVXL]{{2,6}})(?=\s+de\s+(?i:{'|'.join(_MESES)})(?![\w]))"), t,
+                        lambda m, _t: cardinal(n).capitalize() if (n := _romano(m.group(1))) else None)
         t = self.trocar(re.compile(r"(?<![\w])([A-ZÀ-Ý][a-zà-ÿ]+ )([IVX]{2,4})(?![\w])"), t,
                         lambda m, _t: m.group(1) + ordinal(n)
                         if (n := _romano(m.group(2))) and m.group(2) != "VI" else None)
         t = self.trocar(re.compile(r"(?<![\w])([A-ZÀ-Ý]{2,})(s?)(?![\w])"), t, self.sigla)
+        if self.gritando:  # "PARA O SUCESSO", "É A HORA": letra solta é palavra (a maiúscula da frase volta no fim)
+            t = re.sub(r"(?<![\w])([AEOÀÁÉÓ])(?![\w])", lambda m: m.group(1).lower(), t)
         return t
 
     def uf(self, m: re.Match[str], texto: str) -> str | None:
@@ -822,11 +827,15 @@ _PRONUNCIAVEL = re.compile(
 
 
 def _soletrar_sigla(sigla: str) -> bool:
-    """Sigla em maiúsculas desconhecida: soletra se não tem vogal ou se (até 4 letras) não dá para ler como palavra."""
+    """Sigla em maiúsculas desconhecida: soletra se não tem vogal ou se não dá para ler como palavra, em qualquer
+    tamanho ("BNDES" soletra; "SEBRAE", "ANVISA" leem). Com 5 letras ou mais, aceita uma consoante qualquer no fim
+    ("FIESP", "UNICEF" leem como palavra)."""
     s = sigla.lower()
     if not re.search(r"[aeiouy]", s):
         return True
-    return len(s) <= 4 and not _PRONUNCIAVEL.fullmatch(s)
+    if _PRONUNCIAVEL.fullmatch(s):
+        return False
+    return not (len(s) >= 5 and _PRONUNCIAVEL.fullmatch(s[:-1]) and s[-1] not in "aeiouy")
 
 
 def _dia(abreviado: str) -> str:

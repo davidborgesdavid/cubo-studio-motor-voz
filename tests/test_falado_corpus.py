@@ -111,6 +111,8 @@ NAO_PODE_MUDAR = [
     "O plano A é o melhor.",
     "A UNICEF ajuda.",
     "A FIESP apoia o evento.",
+    "Segundo o SENAC a franquia cresce.",
+    "A ABRASEL apoia.",
     "Seja bem-vindo à nossa rede.",
     "Pague com cartão ou boleto.",
 ]
