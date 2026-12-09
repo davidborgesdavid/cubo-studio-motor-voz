@@ -40,6 +40,10 @@ MODELOS = ["qwen", "chatterbox", "qwen_custom_voice", "chatterbox_turbo", "luxtt
 TAMANHOS = ["1.7B", "0.6B", "1B", "3B"]
 EXTENSOES_AUDIO = {".wav", ".mp3", ".m4a", ".ogg", ".flac", ".aac", ".webm", ".opus"}
 MAX_CARACTERES = 50000  # limite de GenerationRequest.text
+# ffmpeg/ffprobe travados não podem segurar o job (e a fila) para sempre. 50 000 caracteres dão ~1 h de fala: o
+# MP3 disso leva dezenas de segundos com a CPU limitada do adaptador (0,5); 5 min sobra. ffprobe só lê o cabeçalho.
+FFMPEG_TIMEOUT_S = 300.0
+FFPROBE_TIMEOUT_S = 30.0
 
 # VRAM estimada no Voicebox (não é deste processo). Qwen3-TTS 1.7B ~3,5 GB (docs do Voicebox);
 # Chatterbox Multilingual sem número oficial, estimado em ~4 GB; margem para ativações.
@@ -911,12 +915,25 @@ def _enum_param(p: dict[str, Any], nome: str, opcoes: list[str], padrao: str | N
     return valor
 
 
+def _ffmpeg(cmd: list[str], oque: str) -> subprocess.CompletedProcess[str]:
+    """Roda o ffmpeg com tempo limite: travado (arquivo estranho, disco lento) vira erro claro, não um job eterno."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=FFMPEG_TIMEOUT_S)
+    except subprocess.TimeoutExpired as erro:
+        raise ErroDeJob("FALHA_FERRAMENTA",
+                        f"ffmpeg passou do tempo limite ({FFMPEG_TIMEOUT_S:.0f} s) ao {oque}") from erro
+
+
 def _duracao(audio: Path) -> float | None:
     ffprobe = shutil.which("ffprobe")
     if ffprobe is None:
         return None
-    proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
-                           str(audio)], capture_output=True, text=True)
+    try:
+        proc = subprocess.run([ffprobe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+                               str(audio)], capture_output=True, text=True, timeout=FFPROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        log.warning("ffprobe passou de %s s medindo %s (duração fica sem valor)", FFPROBE_TIMEOUT_S, audio.name)
+        return None
     try:
         return round(float(proc.stdout.strip()), 2)
     except ValueError:
@@ -928,8 +945,8 @@ def _converter_wav(origem: Path, destino: Path) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para converter a amostra")
-    proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(origem), "-ac", "1", "-ar", "24000",
-                           "-c:a", "pcm_s16le", str(destino)], capture_output=True, text=True)
+    proc = _ffmpeg([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(origem), "-ac", "1", "-ar", "24000",
+                    "-c:a", "pcm_s16le", str(destino)], "converter a amostra")
     if proc.returncode != 0:
         raise ErroDeJob("ENTRADA_INVALIDA", f"amostra ilegível: {proc.stderr.strip()[-500:]}")
 
@@ -938,8 +955,8 @@ def _converter_mp3(origem: Path, destino: Path) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para gerar MP3")
-    proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(origem), "-codec:a", "libmp3lame",
-                           "-q:a", "2", str(destino)], capture_output=True, text=True)
+    proc = _ffmpeg([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(origem), "-codec:a", "libmp3lame",
+                    "-q:a", "2", str(destino)], "gerar o MP3")
     if proc.returncode != 0:
         raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg falhou: {proc.stderr.strip()[-500:]}")
 
@@ -951,9 +968,8 @@ def _atempo(wav: Path, velocidade: float) -> None:
         raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para ajustar a velocidade")
     tmp = wav.with_name(wav.stem + ".vel.wav")
     try:
-        proc = subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-filter:a",
-                               f"atempo={velocidade:.4f}", "-c:a", "pcm_s16le", str(tmp)],
-                              capture_output=True, text=True)
+        proc = _ffmpeg([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-filter:a",
+                        f"atempo={velocidade:.4f}", "-c:a", "pcm_s16le", str(tmp)], "ajustar a velocidade")
         if proc.returncode != 0:
             raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg falhou: {proc.stderr.strip()[-500:]}")
         tmp.replace(wav)
