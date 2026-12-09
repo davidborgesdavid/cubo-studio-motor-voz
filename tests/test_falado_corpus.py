@@ -125,6 +125,12 @@ DEVE_VIRAR = [
     ("Mande um e-mail hoje.", "Mande um imêil hoje."),
     ("O Wi-Fi é grátis.", "O uái fái é grátis."),
     ("O post e a live.", "O pôusti e a laive."),
+    # texto gritado curto: caixa alta dos vizinhos indica palavra, não sigla
+    ("VOU IR LÁ AMANHÃ.", "Vou ir lá amanhã."),
+    ("AI MEU DEUS.", "Ai meu deus."),
+    ("FRETE GRÁTIS PARA SP E RJ", "Frete grátis para São Paulo e Rio de Janeiro."),
+    ("O ROI foi alto.", "O rói foi alto."),
+    ("ROI e CAC importam.", "Rói e cáqui importam."),
 ]
 
 NAO_PODE_MUDAR = [

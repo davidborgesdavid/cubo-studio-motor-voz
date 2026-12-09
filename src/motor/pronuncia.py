@@ -112,6 +112,10 @@ class Dicionario:
         pecas = ([rf"(?<![\w])(?<![^\W\d_]-)(?:{'|'.join(com_palavra)})"] if com_palavra else []) + sem_palavra
         return re.compile("|".join(pecas)) if pecas else None
 
+    def sigla_conhecida(self, palavra: str) -> bool:
+        """Sigla do dicionário escrita em maiúsculas ("ROI", "CAC"): não indica texto gritado."""
+        return palavra in self._sensiveis or (palavra.isupper() and palavra.casefold() in self._insensiveis)
+
     def procurar(self, texto: str) -> str | None:
         chave = _chave(texto)
         if chave in self._sensiveis:

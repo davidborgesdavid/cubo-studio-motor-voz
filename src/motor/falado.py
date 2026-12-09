@@ -224,7 +224,7 @@ _UFS_SEM_CONTEXTO = {"SP", "RJ", "MG", "RS", "SC", "DF", "BA"}
 # "AP 32", "SP-330": antes de número não é estado
 _UF_ANTES_DE_NUMERO = re.compile(rf"(?<![\w])({'|'.join(UFS)})\s*-?\s*(?=\d)")
 # continuação de lista de UFs: "SP, RJ e PR"
-_LISTA_DE_UFS = re.compile(rf"(?<![\w])(?:{'|'.join(UFS)})\s*(?:,|\se)\s*$")
+_LISTA_DE_UFS = re.compile(rf"(?<![\w])(?:{'|'.join(UFS)})\s*(?:,|\s(?i:e))\s*$")
 
 LETRAS = {
     "a": "á", "b": "bê", "c": "cê", "d": "dê", "e": "é", "f": "éfe", "g": "gê", "h": "agá", "i": "í", "j": "jota",
@@ -311,6 +311,9 @@ _ANTES_DE_DATA = {"dia", "dias", "até", "em", "de", "desde", "no", "na", "parti
                   "depois", "válido", "válida", "vence", "prazo"}
 _DEPOIS_DE_DATA = re.compile(r"[ \t]*(?:[.,;:!?)\n–—-]|$|(?i:às|as|a|até|e)(?![\w]))")
 _ANTES_DE_NOTA = {"nota", "placar", "avaliação", "score", "pontuação", "avaliado", "avaliada"}
+# vizinhos na mesma linha (só espaço, vírgula ou aspas no meio), com 2 letras ou mais
+_PALAVRA_ANTES = re.compile(r"([^\W\d_]{2,})[ \t,\"'“”]*$")
+_PALAVRA_DEPOIS = re.compile(r"[ \t,\"'“”]*([^\W\d_]{2,})")
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U0001F1E6-\U0001F1FF"
                     "︎️‍⃣\U000E0020-\U000E007F⌀-⏿™®©]")
 _SETAS = re.compile(r"\s*(?:->|=>|[←-⇿])\s*")
@@ -440,7 +443,7 @@ class _Normalizador:
         texto = _INVISIVEIS.sub("", texto)  # hífen suave, espaço de largura zero, BOM
         texto = texto.replace("\r\n", "\n").replace("\r", "\n")
         texto = self.limpar(texto)
-        self.gritando = _gritando(texto)
+        self.gritando = _gritando(texto, self.dicionario)
         texto = self.trocar(_EMAIL, texto, lambda m, _t: self.email(m.group(0)), proteger=True, por_token=True)
         texto = self.trocar(_URL, texto, lambda m, _t: self.url(m.group(0)), proteger=True, por_token=True)
         texto = self.trocar(_ARROBA, texto, lambda m, _t: "arroba " + _quebrar(m.group(1), SUBLINHADO))
@@ -543,14 +546,30 @@ class _Normalizador:
         # "5 TB", "10 min": número + unidade fica para as regras de número
         if original in _UNIDADES_MEDIDA and re.search(r"\d\s?$", texto[:m.start()]):
             return False
-        # texto gritado: "VAMOS IR", "VOCÊ IA" são verbos; sigla só com determinante antes ("O IR", "A IA")
-        if self.gritando and original.isupper() and chave in _SIGLAS_QUE_SAO_PALAVRAS:
+        # texto gritado: "VAMOS IR", "VOCÊ IA" são verbos; sigla só com determinante antes ("O IR", "A IA"). Vale
+        # também em trecho curto gritado no meio de texto normal ("VOU IR LÁ AMANHÃ.", "AI MEU DEUS.")
+        if original.isupper() and chave in _SIGLAS_QUE_SAO_PALAVRAS                 and (self.gritando or self.caixa_alta_em_volta(texto, m.start(), m.end())):
             return anterior in _DETERMINANTES
         if chave == "case":  # "nosso case" (anglicismo) x "case com ela" (verbo casar)
             return anterior in _DETERMINANTES_MASCULINOS
         if chave == "ex.":  # "por ex.", "ex.: a loja", "(ex." x "meu ex. Ele mudou"
             return anterior == "por" or texto[m.end():m.end() + 1] == ":" or texto[:m.start()].endswith("(")
         return True
+
+    def caixa_alta_em_volta(self, texto: str, inicio: int, fim: int) -> bool:
+        """Os vizinhos (palavras de 2 letras ou mais, na mesma linha) estão em maiúsculas e não são siglas
+        conhecidas: "VOU [IR] LÁ" sim; "Use [IA] no", "[ROI] e CAC", "O [ROI] é" não."""
+        vizinhos = []
+        antes = _PALAVRA_ANTES.search(texto, max(0, inicio - JANELA), inicio)
+        if antes:
+            vizinhos.append(antes.group(1))
+        depois = _PALAVRA_DEPOIS.match(texto, fim)
+        if depois:
+            vizinhos.append(depois.group(1))
+        if not vizinhos or any(not v.isupper() for v in vizinhos):
+            return False
+        return any(re.search(r"[AEIOUÁÉÍÓÚÂÊÔÃÕÀ]", v) and not (self.dicionario and self.dicionario.sigla_conhecida(v))
+                   for v in vizinhos)
 
     # -- números --
 
@@ -939,10 +958,11 @@ def _nome_proprio(palavra: str | None) -> bool:
     return bool(palavra) and palavra[0].isupper() and any(c.islower() for c in palavra[1:])
 
 
-def _gritando(texto: str) -> bool:
+def _gritando(texto: str, dicionario: Dicionario | None = None) -> bool:
     """O texto está quase todo em maiúsculas (aí maiúscula não indica sigla)."""
-    # palavras de 2 letras não contam: "De SP, RJ e MG" não é texto gritado
-    palavras = re.findall(r"[^\W\d_]{3,}", texto)
+    # palavras de 2 letras e siglas conhecidas não contam: "De SP, RJ e MG", "ROI e CAC importam" não são gritados
+    palavras = [p for p in re.findall(r"[^\W\d_]{3,}", texto)
+                if dicionario is None or not dicionario.sigla_conhecida(p)]
     if len(palavras) < 3:
         return False
     maiusculas = sum(1 for p in palavras if p.isupper())
