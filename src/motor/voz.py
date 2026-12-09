@@ -108,7 +108,10 @@ PARAMETROS_FALAR = _esquema({
                                   "nas outras vozes o áudio é ajustado depois, sem mudar o tom"},
     "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
                 "description": "aceita as vozes deste cliente e as compartilhadas; sem ele, só as compartilhadas. "
-                               "Também escolhe o dicionário de pronúncia do cliente"},
+                               "Também escolhe o dicionário de pronúncia, se pronuncia_cliente não vier"},
+    "pronuncia_cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
+                          "description": "dono do dicionário de pronúncia (a marca do texto), quando difere do "
+                                         "dono das vozes em `cliente`"},
     "normalizar": {"type": "boolean", "default": True,
                    "description": "em pt, escreve o texto como se fala antes de gerar (R$ 1.500 -> mil e quinhentos "
                                   "reais, SP -> São Paulo, lead -> lide, CNPJ -> cê ene pê jota), com o dicionário "
@@ -206,6 +209,10 @@ class MotorVoz(Motor):
 
     def carregar(self) -> None:
         self._chamar(self.cliente.saude)
+
+    def precisa_modelo(self, capacidade: str) -> bool:
+        """pronuncia só mexe nos dicionários: roda com o Voicebox fora do ar."""
+        return capacidade != "pronuncia"
 
     def descarregar(self) -> None:
         descarregar_modelos(self.cliente)
@@ -405,7 +412,9 @@ class MotorVoz(Motor):
         if velocidade is not None and (isinstance(velocidade, bool) or not isinstance(velocidade, int | float)
                                        or not 0.5 <= velocidade <= 2.0):
             raise ErroDeJob("ENTRADA_INVALIDA", "velocidade precisa ser número entre 0.5 e 2.0")
-        texto, pronuncia = self._texto_falado(p, texto, idioma, cliente)
+        # o dicionário é o da marca (pronuncia_cliente); sem ela, o do dono das vozes
+        dono_dicionario = _cliente_param(p, "pronuncia_cliente") or cliente
+        texto, pronuncia = self._texto_falado(p, texto, idioma, dono_dicionario)
 
         # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox.
         if modelo is None:
@@ -852,12 +861,12 @@ def descarregar_modelos(cliente: ClienteVoiceboxBase, manter: Callable[[str], bo
     return feitos
 
 
-def _cliente_param(p: dict[str, Any]) -> str | None:
-    cliente = p.get("cliente")
+def _cliente_param(p: dict[str, Any], campo: str = "cliente") -> str | None:
+    cliente = p.get(campo)
     if cliente is None:
         return None
     if not isinstance(cliente, str) or not CLIENTE_RE.fullmatch(cliente):
-        raise ErroDeJob("ENTRADA_INVALIDA", "cliente precisa ser o id da pasta do cliente (minúsculas, números e hífen)")
+        raise ErroDeJob("ENTRADA_INVALIDA", f"{campo} precisa ser o id da pasta do cliente (minúsculas, números e hífen)")
     return cliente
 
 

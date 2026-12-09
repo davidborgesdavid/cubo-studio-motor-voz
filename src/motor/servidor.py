@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .app import criar_app
 from .desenhista import ClienteDesenhista
+from .pronuncia import pasta_pronuncia
 from .vigia_voicebox import VigiaVoicebox, descarregar_apos_s
 from .voicebox import ClienteVoicebox
 from .voz import MotorVoz
@@ -17,8 +18,8 @@ _url_desenhista = os.environ.get("DESENHISTA_URL", "")
 desenhista = ClienteDesenhista(_url_desenhista) if _url_desenhista else None
 
 _raiz = Path(os.environ.get("STUDIO_ROOT", "/studio"))
-# dicionários de pronúncia por cliente (capacidade pronuncia); o global vem no código
-_pronuncia_dir = Path(os.environ.get("PRONUNCIA_DIR") or _raiz / "pronuncia")
+# dicionários de pronúncia por cliente (capacidade pronuncia), em trabalho/pronuncia; o global vem no código
+_pronuncia_dir = pasta_pronuncia(dict(os.environ))
 
 app = criar_app(
     MotorVoz(cliente, timeout_s=float(os.environ.get("VOICEBOX_TIMEOUT_S", "1800")), desenhista=desenhista,

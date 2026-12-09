@@ -167,6 +167,15 @@ def validar_falar_como(falar_como: Any) -> str:
     return falar_como
 
 
+
+def pasta_pronuncia(ambiente: dict[str, str]) -> Path:
+    """Pasta dos dicionários por cliente: PRONUNCIA_DIR ou <STUDIO_ROOT>/trabalho/pronuncia. Fica dentro do volume de
+    trabalho, que o container já monta com escrita: nenhuma pasta nova no host; a subpasta nasce no 1º adicionar."""
+    if ambiente.get("PRONUNCIA_DIR"):
+        return Path(ambiente["PRONUNCIA_DIR"])
+    return Path(ambiente.get("STUDIO_ROOT") or "/studio") / "trabalho" / "pronuncia"
+
+
 class Pronuncias:
     """Dicionários por cliente numa pasta (um JSON por cliente). Sem pasta: só o global."""
 

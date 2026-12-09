@@ -156,3 +156,42 @@ def test_pronuncia_parametros_invalidos(motor_p, tmp_path, parametros):
     with pytest.raises(ErroDeJob) as erro:
         motor_p.processar(_job(tmp_path, "pronuncia", parametros), _progresso)
     assert erro.value.codigo == "ENTRADA_INVALIDA"
+
+
+# ---- integração 09/12: dicionário da marca, sem depender do Voicebox -----------------------------------------
+
+def test_falar_usa_o_dicionario_de_pronuncia_cliente(motor_p, desenhista_falso, tmp_path):
+    """O MCP manda o dono das vozes em `cliente` e a marca em `pronuncia_cliente`: o dicionário é o da marca."""
+    motor_p.pronuncias.adicionar("ornamentare", "Ornamentare", "ornamentári")
+    job = _job(tmp_path, "falar", {"voz": "David", "texto": "Bem-vindo à Ornamentare.", "cliente": "prospecta",
+                                   "pronuncia_cliente": "ornamentare"})
+    motor_p.processar(job, _progresso)
+    assert _meta(job)["texto_falado"] == "Bem-vindo à Ornamentári."
+
+
+def test_falar_pronuncia_cliente_invalido_e_recusado(motor_p, tmp_path):
+    job = _job(tmp_path, "falar", {"voz": "David", "texto": "Oi.", "pronuncia_cliente": "../x"})
+    with pytest.raises(ErroDeJob) as erro:
+        motor_p.processar(job, _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA"
+
+
+def test_pronuncia_nao_precisa_do_voicebox(motor_p):
+    assert motor_p.precisa_modelo("pronuncia") is False
+    assert motor_p.precisa_modelo("falar") is True and motor_p.precisa_modelo("listar-vozes") is True
+
+
+def test_pasta_de_pronuncia_padrao_fica_no_volume_de_trabalho(tmp_path):
+    from pathlib import Path
+
+    from motor.pronuncia import pasta_pronuncia
+    assert pasta_pronuncia({"STUDIO_ROOT": str(tmp_path)}) == tmp_path / "trabalho" / "pronuncia"
+    assert pasta_pronuncia({"STUDIO_ROOT": str(tmp_path), "PRONUNCIA_DIR": "/x"}) == Path("/x")
+
+
+def test_dicionario_cria_a_pasta_sob_demanda(cliente_falso, desenhista_falso, tmp_path):
+    pasta = tmp_path / "trabalho" / "pronuncia"
+    motor = MotorVoz(cliente_falso, timeout_s=30, intervalo_s=0.01, desenhista=desenhista_falso, pronuncia_dir=pasta)
+    assert not pasta.exists()
+    motor.pronuncias.adicionar("acme", "Acme", "ácme")
+    assert (pasta / "acme.json").is_file()
