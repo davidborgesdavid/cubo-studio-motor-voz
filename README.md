@@ -122,7 +122,12 @@ Princípio das regras: **estragar uma palavra normal é pior que deixar de troca
 troca. Por isso UF só vira estado com contexto de lugar ("em SP", "Goiânia, GO", "SC e PR"; sem contexto só SP, RJ,
 MG, RS, SC, DF e BA), sigla antes de número fica sigla ("AP 32", "SP-330"), "x" só é "versus" entre dois nomes com
 maiúscula ("Brasil x Argentina", não "raio X"), "°" é ordinal antes de substantivo ("5° andar") e grau no resto, e
-em texto todo em maiúsculas "IA", "IR", "TI"... só viram sigla depois de determinante ("O IR", "A IA"). O corpus de
+em texto todo em maiúsculas "IA", "IR", "TI"... só viram sigla depois de determinante ("O IR", "A IA"). Data com
+mês de 1 algarismo ("5/3") só vira data com contexto forte ("dia 5/3", "até 10/5", "5/3 às 19h", "de 1/4 a 30/4");
+sem ele é fração ("1/4 da pizza"). "+500" colado é "mais de"; "+ 2" com espaço é soma. Hífen com espaço antes de
+número separa ("Al. Santos, 1000 - 3º andar"); "menos" só com o hífen colado ("-5°C"). Romano depois de nome
+desconhecido ("Rocky II") fica como está: sem lista de nomes, "Nome II" é ambíguo (nome, sigla, letra) e a regra
+erraria mais do que acertaria; para um caso recorrente, ponha o termo no dicionário do cliente. O corpus de
 regressão com frases reais fica em `tests/test_falado_corpus.py` (listas "deve virar" e "não pode mudar").
 
 ### Camadas (a de cima vence)
@@ -242,8 +247,8 @@ Voicebox pelo nome do serviço (`http://voicebox:17493`) sem depender do UUID de
 
 1. No servidor, crie as pastas com dono `david` (UID 1001):
    `/data/david/cubo-studio/voicebox` e `/data/david/cubo-studio/modelos` (esta já existe se o motor-transcricao subiu).
-   Também `/data/david/cubo-studio/pronuncia` (dicionários de pronúncia por cliente; montar pasta inexistente a
-   criaria como root).
+   Os dicionários de pronúncia não precisam de pasta nova: usam `trabalho/pronuncia` no volume de trabalho já
+   montado (a subpasta nasce no primeiro `adicionar`).
 2. Novo recurso → repositório `cubo-studio-motor-voz` (deploy key) → build pack **Docker Compose**.
 3. Ligue **Connect to Predefined Network** e **Consistent Container Names**. A central fala com o adaptador em
    `motor-<uuid do app>:8000`.
