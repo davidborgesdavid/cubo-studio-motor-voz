@@ -1223,7 +1223,8 @@ def _sem_residuos(texto: str) -> tuple[str, list[str]]:
 
 _ABREVIACOES = {"ex", "nº", "n°", "n", "sr", "sra", "srta", "dr", "dra", "prof", "profa", "av", "tel", "obs", "pág",
                 "p", "vol", "cap", "art", "aprox", "cia", "ltda", "km", "min", "seg", "máx", "mín", "dept", "depto"}
-_COMECO_DE_FRASE = re.compile(r"(^|([^\W\d_]*)([.!?…])\s+)([a-zà-ÿ])")
+# a palavra antes do ponto começa numa fronteira: sem isso o regex recomeça em cada letra (quadrático em "aaaa...")
+_COMECO_DE_FRASE = re.compile(r"(^|(?<![^\W\d_])([^\W\d_]*)([.!?…])\s+)([a-zà-ÿ])")
 
 
 def _maiuscula_no_comeco(m: re.Match[str]) -> str:

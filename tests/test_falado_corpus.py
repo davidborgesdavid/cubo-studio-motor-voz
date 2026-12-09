@@ -262,7 +262,7 @@ def test_residuos_viram_aviso_e_nao_vao_para_a_voz():
 @pytest.mark.parametrize("texto", [
     "\n" * 50000, " " * 50000, "\t" * 50000, " \n" * 25000, "SP, " * 12500, "em SP e " * 6000, "o lead " * 7000,
     "por ex. " * 6000, "5° andar " * 5000, "1° de " * 8000, "a & b " * 8000, "a + b = c " * 5000,
-    "Fase II, " * 5000, "VOU IR " * 7000,
+    "Fase II, " * 5000, "VOU IR " * 7000, "a" * 50000, "A" * 50000, "Rei XIV " * 6000,
 ], ids=lambda t: repr(t[:8]))
 def test_texto_longo_repetitivo_e_rapido(texto):
     inicio = time.perf_counter()
