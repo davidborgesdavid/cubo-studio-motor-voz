@@ -1,0 +1,137 @@
+"""Corpus de regressão do normalizador com frases reais de franquia e marketing.
+
+Duas listas: o que DEVE virar outra coisa e o que NÃO pode mudar. Princípio: estragar uma palavra normal (falso
+positivo) é pior que deixar de trocar (falso negativo); na dúvida, o normalizador não troca. "Não pode mudar"
+compara sem diferenciar maiúsculas (a voz não lê caixa) e aceita só o ponto final que a pausa acrescenta.
+"""
+import time
+
+import pytest
+
+from motor.falado import normalizar
+from motor.pronuncia import dicionario_global
+
+
+def falado(texto: str) -> str:
+    return normalizar(texto, dicionario_global()).texto
+
+
+DEVE_VIRAR = [
+    # "x" entre dois nomes próprios é "versus"
+    ("Brasil x Argentina hoje.", "Brasil versus Argentina hoje."),
+    # UFs: só com contexto de lugar; sigla seguida de número não é UF
+    ("Assessoria de PR para franquias.", "Assessoria de pê érre para franquias."),
+    ("AP 32 com vista para o mar.", "Á pê trinta e dois com vista para o mar."),
+    ("Carro com AC e direção.", "Carro com á cê e direção."),
+    ("Unidades em SP e RJ.", "Unidades em São Paulo e Rio de Janeiro."),
+    ("Loja em Goiânia, GO.", "Loja em Goiânia, Goiás."),
+    ("Lojas em SC e PR.", "Lojas em Santa Catarina e Paraná."),
+    ("Rodovia SP-330.", "Rodovia ésse pê trezentos e trinta."),
+    # siglas do dicionário em texto gritado: só com determinante antes
+    ("VAMOS IR JUNTOS NESSA.", "Vamos ir juntos nessa."),
+    ("VOCÊ IA GOSTAR DISSO.", "Você ia gostar disso."),
+    ("DECLARE O IR ATÉ ABRIL.", "Declare o í érre até abril."),
+    ("A IA VAI MUDAR SUA FRANQUIA.", "A i á vai mudar sua franquia."),
+    ("Use IA no seu negócio.", "Use i á no seu negócio."),
+    # número + unidade antes do dicionário; tb só em minúsculas
+    ("Disco de 5 TB.", "Disco de cinco teras."),
+    ("Eu tb quero.", "Eu também quero."),
+    # ° ordinal x grau, pela palavra seguinte
+    ("Moramos no 5° andar.", "Moramos no quinto andar."),
+    ("Ficamos em 4° lugar.", "Ficamos em quarto lugar."),
+    ("Na 5° série.", "Na quinta série."),
+    ("Hoje faz 30°C.", "Hoje faz trinta graus Celsius."),
+    ("Hoje faz 30° de temperatura.", "Hoje faz trinta graus de temperatura."),
+    ("Fez 35° hoje.", "Fez trinta e cinco graus hoje."),
+    # 0800 e 4004 em grupos de algarismos
+    ("Ligue 0800 777 1234.", "Ligue zero oito zero zero, sete sete sete, um dois três quatro."),
+    ("Ligue 0800-123-4567.", "Ligue zero oito zero zero, um dois três, quatro cinco meia sete."),
+    ("Ligue 4004-1234.", "Ligue quatro zero zero quatro, um dois três quatro."),
+    # sinal negativo antes de moeda e unidade
+    ("Prejuízo de -R$ 2.000 no mês.", "Prejuízo de menos dois mil reais no mês."),
+    ("Fez -5°C ontem.", "Fez menos cinco graus Celsius ontem."),
+    # intervalos
+    ("Retorno em 12-18 meses.", "Retorno em doze a dezoito meses."),
+    ("Retorno 12-18 meses.", "Retorno de doze a dezoito meses."),
+    ("Aberto das 9h-18h.", "Aberto das nove às dezoito horas."),
+    ("Aberto 9h-18h.", "Aberto das nove às dezoito horas."),
+    ("Das 8h30-18h.", "Das oito e trinta às dezoito horas."),
+    # romano + de + mês é cardinal
+    ("Rua XV de Novembro, 300.", "Rua Quinze de Novembro, trezentos."),
+    ("Avenida Sete de Setembro.", "Avenida Sete de Setembro."),
+    # moeda com ponto decimal, "3.000+", escala com decimal
+    ("R$ 1.50 a unidade.", "Um real e cinquenta centavos a unidade."),
+    ("3.000+ unidades vendidas.", "Mais de três mil unidades vendidas."),
+    ("50+ franqueados.", "Mais de cinquenta franqueados."),
+    ("Faturamos R$ 1,5 mi no ano.", "Faturamos um milhão e meio de reais no ano."),
+    ("Alcançamos 1,5 mi de pessoas.", "Alcançamos um milhão e meio de pessoas."),
+    ("Temos 1,2 mi seguidores.", "Temos um milhão e duzentos mil seguidores."),
+    ("Faturou R$ 1,2 mi.", "Faturou um milhão e duzentos mil reais."),
+    ("Captamos R$ 1,2 bi.", "Captamos um bilhão e duzentos milhões de reais."),
+    # siglas longas impronunciáveis são soletradas
+    ("O BNDES aprovou.", "O bê ene dê é ésse aprovou."),
+    # letras soltas em texto gritado
+    ("TUDO PARA O SUCESSO DA SUA FRANQUIA.", "Tudo para o sucesso da sua franquia."),
+    ("É A HORA DE INVESTIR AGORA.", "É a hora de investir agora."),
+    # a palavra seguinte não atravessa a quebra de linha
+    ("Linha 1\n\nLinha 2", "Linha um.\n\nLinha dois."),
+    # dicionário com contexto
+    ("Nosso case de sucesso.", "Nosso quêis de sucesso."),
+    ("Por ex.: a loja.", "Por exemplo: a loja."),
+    # dias da semana, km, medidas
+    ("Atendimento seg a sex.", "Atendimento segunda a sexta."),
+    ("Atendimento seg-sex.", "Atendimento segunda a sexta."),
+    ("Fica no km 23 da rodovia.", "Fica no quilômetro vinte e três da rodovia."),
+    ("Banner de 10 x 15 cm.", "Banner de dez por quinze centímetros."),
+    # lista numerada: minúscula depois da vírgula
+    ("1. Escolha a unidade\n2. Abra a loja", "Um, escolha a unidade.\nDois, abra a loja."),
+    # invisíveis somem
+    ("Fran­quia de su​cesso⁠ e‌ lucro﻿.", "Franquia de sucesso e lucro."),
+]
+
+NAO_PODE_MUDAR = [
+    "Fizemos um raio X completo da operação.",
+    "Geração X e geração Z.",
+    "O modelo X é ótimo.",
+    "Pokémon GO voltou.",
+    "Em caso de dúvida, case com ela.",
+    "Encontrei meu ex. Ele mudou muito.",
+    "Seja dono do seu negócio.",
+    "Vamos juntos nessa jornada.",
+    "A melhor franquia do Brasil.",
+    "Ele ia sair cedo.",
+    "Se você quer crescer, fale com a gente.",
+    "O plano A é o melhor.",
+    "A UNICEF ajuda.",
+    "A FIESP apoia o evento.",
+    "Seja bem-vindo à nossa rede.",
+    "Pague com cartão ou boleto.",
+]
+
+
+@pytest.mark.parametrize("texto,esperado", DEVE_VIRAR)
+def test_deve_virar(texto, esperado):
+    assert falado(texto) == esperado
+
+
+@pytest.mark.parametrize("texto", NAO_PODE_MUDAR)
+def test_nao_pode_mudar(texto):
+    assert falado(texto).casefold() == texto.casefold()
+
+
+@pytest.mark.parametrize("texto", ["1" * 5000, "R$ " + "9" * 5000, "Tem " + "7" * 20 + " lojas."])
+def test_numero_enorme_nao_quebra(texto):
+    saida = falado(texto)
+    assert saida and not any(c.isdigit() for c in saida)
+
+
+def test_token_enorme_sem_espaco_e_rapido():
+    inicio = time.perf_counter()
+    falado("-1" * 25000)
+    assert time.perf_counter() - inicio < 1.0
+
+
+def test_residuos_viram_aviso_e_nao_vao_para_a_voz():
+    r = normalizar("Pré- e pós-venda.", dicionario_global())
+    assert r.texto == "Pré e pós-venda."
+    assert r.avisos and "-" in r.avisos[0]
