@@ -682,7 +682,8 @@ class _Normalizador:
         t = self.trocar(re.compile(r"(?<![\w.,/-])()()()(9\d{4})-(\d{4})(?![\d-])"), t, self.telefone)
         # "3.000+ unidades" -> "+3.000 unidades" -> "mais de três mil unidades"
         t = re.sub(rf"{_ANTES}({_NUM}(?:,\d+)?)\+(?![\w+])", r"+\1", t)
-        t = self.trocar(re.compile(r"(?<![\w])\+\s?(?=\d)"), t, lambda m, _t: "mais de ")
+        # só colado: "+500 clientes"; com espaço é soma ("Kit + 2 brindes", "1 + 1"), lida no fim como "mais"
+        t = self.trocar(re.compile(r"(?<![\w])(?<!\d\s)\+(?=\d)"), t, lambda m, _t: "mais de ")
         t = self.trocar(_DATA, t, self.data)
         t = self.trocar(_DATA_COM_PONTOS, t, self.data)
         t = self.trocar(_VERSAO, t, self.versao)
