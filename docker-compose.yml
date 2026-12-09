@@ -120,6 +120,8 @@ services:
       - /data/david/cubo-studio/entrada:/studio/entrada
       - /data/david/cubo-studio/trabalho:/studio/trabalho
       - /data/david/cubo-studio/saida:/studio/saida
+      # dicionários de pronúncia por cliente (<cliente>.json); criar a pasta no host (dono david) antes do deploy
+      - /data/david/cubo-studio/pronuncia:/studio/pronuncia
     expose:
       - "8000"
     deploy:

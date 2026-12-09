@@ -16,9 +16,14 @@ cliente = ClienteVoicebox(os.environ.get("VOICEBOX_URL", "http://voicebox:17493"
 _url_desenhista = os.environ.get("DESENHISTA_URL", "")
 desenhista = ClienteDesenhista(_url_desenhista) if _url_desenhista else None
 
+_raiz = Path(os.environ.get("STUDIO_ROOT", "/studio"))
+# dicionários de pronúncia por cliente (capacidade pronuncia); o global vem no código
+_pronuncia_dir = Path(os.environ.get("PRONUNCIA_DIR") or _raiz / "pronuncia")
+
 app = criar_app(
-    MotorVoz(cliente, timeout_s=float(os.environ.get("VOICEBOX_TIMEOUT_S", "1800")), desenhista=desenhista),
-    Path(os.environ.get("STUDIO_ROOT", "/studio")),
+    MotorVoz(cliente, timeout_s=float(os.environ.get("VOICEBOX_TIMEOUT_S", "1800")), desenhista=desenhista,
+             pronuncia_dir=_pronuncia_dir),
+    _raiz,
     ocioso_s=float(os.environ.get("MOTOR_OCIOSO_S", "120")),
     max_simultaneos=int(os.environ.get("MOTOR_MAX_SIMULTANEOS", "1")),
 )

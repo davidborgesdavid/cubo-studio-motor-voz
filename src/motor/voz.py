@@ -27,6 +27,8 @@ from typing import Any
 from .base import ErroDeJob, Job, JobCancelado, Motor, Progresso
 from .contrato import Capacidade
 from .desenhista import ClienteDesenhistaBase, DesenhistaIndisponivel, ErroDesenhista
+from .falado import normalizar as normalizar_texto
+from .pronuncia import Pronuncias, proibidas_no_texto
 from .voicebox import ClienteVoiceboxBase, ErroVoicebox, ModeloBaixando, VoiceboxIndisponivel
 
 log = logging.getLogger(__name__)
@@ -101,7 +103,12 @@ PARAMETROS_FALAR = _esquema({
                    "description": ">1 mais rápido, <1 mais devagar (padrão: natural). OmniVoice gera na velocidade; "
                                   "nas outras vozes o áudio é ajustado depois, sem mudar o tom"},
     "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
-                "description": "aceita as vozes deste cliente e as compartilhadas; sem ele, só as compartilhadas"},
+                "description": "aceita as vozes deste cliente e as compartilhadas; sem ele, só as compartilhadas. "
+                               "Também escolhe o dicionário de pronúncia do cliente"},
+    "normalizar": {"type": "boolean", "default": True,
+                   "description": "em pt, escreve o texto como se fala antes de gerar (R$ 1.500 -> mil e quinhentos "
+                                  "reais, SP -> São Paulo, lead -> lide, CNPJ -> cê ene pê jota), com o dicionário "
+                                  "global e o do cliente. O fala.json traz texto_falado e substituicoes"},
 }, ["voz"])
 
 PARAMETROS_CLONAR = _esquema({
@@ -163,9 +170,11 @@ class MotorVoz(Motor):
 
     def __init__(self, cliente: ClienteVoiceboxBase, timeout_s: float = 1800.0, intervalo_s: float = 1.0,
                  dormir: Callable[[float], None] = time.sleep, relogio: Callable[[], float] = time.monotonic,
-                 desenhista: ClienteDesenhistaBase | None = None):
+                 desenhista: ClienteDesenhistaBase | None = None, pronuncia_dir: Path | None = None):
         self.cliente = cliente
         self.desenhista = desenhista
+        # dicionários de pronúncia por cliente (<pasta>/<cliente>.json); sem pasta, só o global do repo
+        self.pronuncias = Pronuncias(pronuncia_dir)
         self.timeout_s = timeout_s
         self.intervalo_s = intervalo_s
         self._dormir = dormir
@@ -289,7 +298,7 @@ class MotorVoz(Motor):
 
     def _falar_omni(self, job: Job, progresso: Progresso, voz: dict[str, Any], texto: str, idioma: str,
                     formato: str, semente: int | None, velocidade: float | None,
-                    cliente: str | None) -> list[Path]:
+                    cliente: str | None, pronuncia: dict[str, Any]) -> list[Path]:
         assert self.desenhista is not None
         semente = 0 if semente is None else semente
         self._liberar_voicebox()
@@ -313,6 +322,7 @@ class MotorVoz(Motor):
             "velocidade": velocidade,
             "caracteres": len(texto),
             "arquivo": audio.name,
+            **pronuncia,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, "concluído")
         return [audio, meta]
@@ -336,6 +346,7 @@ class MotorVoz(Motor):
         if velocidade is not None and (isinstance(velocidade, bool) or not isinstance(velocidade, int | float)
                                        or not 0.5 <= velocidade <= 2.0):
             raise ErroDeJob("ENTRADA_INVALIDA", "velocidade precisa ser número entre 0.5 e 2.0")
+        texto, pronuncia = self._texto_falado(p, texto, idioma, cliente)
 
         # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox.
         if modelo is None:
@@ -346,7 +357,7 @@ class MotorVoz(Motor):
                 if velocidade is None:
                     velocidade = _velocidade_padrao(omni)
                 return self._falar_omni(job, progresso, omni, texto, idioma, formato, semente,
-                                        None if velocidade is None else float(velocidade), cliente)
+                                        None if velocidade is None else float(velocidade), cliente, pronuncia)
 
         perfil = self._achar_perfil(voz)
         if perfil is None:
@@ -397,6 +408,7 @@ class MotorVoz(Motor):
             "velocidade": vel,
             "caracteres": len(texto),
             "arquivo": audio.name,
+            **pronuncia,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, "concluído")
         return [audio, meta]
@@ -618,6 +630,31 @@ class MotorVoz(Motor):
         if len(texto) > MAX_CARACTERES:
             raise ErroDeJob("ENTRADA_INVALIDA", f"texto com {len(texto)} caracteres (máximo {MAX_CARACTERES})")
         return texto
+
+    def _texto_falado(self, p: dict[str, Any], texto: str, idioma: str | None,
+                      cliente: str | None) -> tuple[str, dict[str, Any]]:
+        """O texto que vai para a voz (pt: normalizado com o dicionário do cliente) e os campos do fala.json.
+
+        As palavras proibidas do cliente são conferidas no texto falado, normalizado ou não."""
+        normalizar = p.get("normalizar", True)
+        if not isinstance(normalizar, bool):
+            raise ErroDeJob("ENTRADA_INVALIDA", "normalizar precisa ser true ou false")
+        dicionario, proibidas = self.pronuncias.dicionario(cliente)
+        normalizou = normalizar and idioma == "pt"
+        if normalizou:
+            resultado = normalizar_texto(texto, dicionario)
+            falado, substituicoes = resultado.texto, resultado.substituicoes
+        else:
+            falado, substituicoes = texto, []
+        if not falado.strip():
+            raise ErroDeJob("ENTRADA_INVALIDA", "texto sem nada para falar depois da normalização (só emojis/símbolos?)")
+        if len(falado) > MAX_CARACTERES:
+            raise ErroDeJob("ENTRADA_INVALIDA", f"texto falado com {len(falado)} caracteres (máximo {MAX_CARACTERES})")
+        if achadas := proibidas_no_texto(falado, proibidas):
+            raise ErroDeJob("ENTRADA_INVALIDA",
+                            f"o texto falado tem palavra proibida para o cliente {cliente}: {', '.join(achadas)}. "
+                            "Corrija o texto ou cadastre a pronúncia certa (capacidade pronuncia, acao adicionar)")
+        return falado, {"normalizado": normalizou, "texto_falado": falado, "substituicoes": substituicoes}
 
     def _achar_perfil(self, voz: str) -> dict[str, Any] | None:
         perfis = self._chamar(self.cliente.listar_perfis)
