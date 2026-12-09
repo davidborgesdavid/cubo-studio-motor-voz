@@ -327,6 +327,8 @@ _INTERVALO_DE_HORAS = re.compile(r"(?<![\w.,:])(\d{1,2})(?:[hH](\d{2})?|:(\d{2})
                                  r"(\d{1,2})(?:[hH](\d{2})?|:(\d{2}))(?![\w:])")
 _HORA_MINUTO = re.compile(r"(?<![\w.,:])(\d{1,2})([hH]|:)(\d{2})(?:\s?min)?(?![\w:])")
 _HORAS = re.compile(r"(?<![\w.,])(\d{1,4})\s?(?i:h|hrs?)(?![\w])")
+# "0h" é meia-noite; "às 0h" -> "à meia-noite", "das 0h" -> "da meia-noite"
+_MEIA_NOITE = re.compile(r"(?<![\w])(?:((?i:às|as|das|da|à))[ \t]+)?(?<![\w.,])0{1,2}[ \t]?[hH](?![\w])")
 # data sem ano só com contexto ("dia 13/06", "até 10/12", "13/06 às 19h", "abre 15/03."); senão é fração
 _ANTES_DE_DATA = {"dia", "dias", "até", "em", "de", "desde", "no", "na", "partir", "data", "hoje", "amanhã", "ontem",
                   "segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo", "entre", "após", "antes",
@@ -705,6 +707,8 @@ class _Normalizador:
         t = self.trocar(_FRACAO, t, self.fracao)
         t = self.trocar(_INTERVALO_DE_HORAS, t, self.intervalo_de_horas)
         t = self.trocar(_HORA_MINUTO, t, self.hora_minuto)
+        t = self.trocar(_MEIA_NOITE, t, lambda m, _t: {None: "", "das": "da ", "da": "da ", "as": "a "}.get(
+            (m.group(1) or "").casefold() or None, "à ") + "meia-noite")
         t = self.trocar(_HORAS, t, self.horas)
         t = self.trocar(_ZERO_KM, t, lambda m, _t: "zero quilômetro")
         # "km 23" (marco da rodovia)

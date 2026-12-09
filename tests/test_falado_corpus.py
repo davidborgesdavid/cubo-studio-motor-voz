@@ -160,7 +160,8 @@ DEVE_VIRAR = [
     ("O evento começa às 19h30.", "O evento começa às dezenove e trinta."),
     ("Ela tem 1,65 m de altura.", "Ela tem um metro e sessenta e cinco de altura."),
     ("Às 0h começa a promoção.", "À meia-noite começa a promoção."),
-    ("Delivery das 18h às 0h.", "Delivery das dezoito horas à meia-noite."),
+    ("Abre das 18h às 0h.", "Abre das dezoito horas à meia-noite."),
+    ("Promo até as 0h!", "Promo até a meia-noite!"),
     ("Até 0h de hoje.", "Até meia-noite de hoje."),
     # algarismo por algarismo depois de senha, ramal, código, protocolo; disque/ligue com 3 algarismos é cardinal
     ("Senha: 1234.", "Senha: um dois três quatro."),
