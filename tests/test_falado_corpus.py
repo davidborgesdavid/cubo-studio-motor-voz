@@ -94,6 +94,14 @@ DEVE_VIRAR = [
     ("1. Escolha a unidade\n2. Abra a loja", "Um, escolha a unidade.\nDois, abra a loja."),
     # invisíveis somem
     ("Fran­quia de su​cesso⁠ e‌ lucro﻿.", "Franquia de sucesso e lucro."),
+    # faixa de dinheiro com escala no fim: escala e moeda valem para os dois números
+    ("Retorno de R$ 8 a 12 mil por mês.", "Retorno de oito a doze mil reais por mês."),
+    ("Investimento de R$ 80 a 120 mil.", "Investimento de oitenta a cento e vinte mil reais."),
+    ("De R$ 1,5 a 2 milhões de faturamento.", "De um milhão e meio a dois milhões de reais de faturamento."),
+    ("Entre R$ 50 e 80 mil.", "Entre cinquenta e oitenta mil reais."),
+    ("Custo de R$ 500 a 2 mil.", "Custo de quinhentos a dois mil reais."),
+    ("Capital de giro: R$ 15 mil a R$ 25 mil.", "Capital de giro: quinze mil reais a vinte e cinco mil reais."),
+    ("Leve 3 por R$ 50 e 2 mil pontos.", "Leve três por cinquenta reais e dois mil pontos."),
 ]
 
 NAO_PODE_MUDAR = [

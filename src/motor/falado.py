@@ -278,6 +278,21 @@ _MENOS = r"(?:(?<![^\s(\[])([-−]\s?))?"  # sinal negativo no começo da palavr
 _ANTES = r"(?<![\w.,/])"  # o número começa aqui (não é pedaço de outro número ou palavra)
 _DEPOIS = r"(?![\w]|[.,]\d)"
 
+_SUFIXOS = "|".join(sorted(_ESCALA_SUFIXO, key=len, reverse=True))
+_UNIDADES_RE = "|".join(re.escape(u) for u in sorted(_UNIDADES_MEDIDA, key=len, reverse=True))
+_SIMBOLO_MOEDA = r"(R\$|US\$|U\$|€|£)"
+# "R$ 8 a 12 mil", "R$ 1,5 a 2 milhões", "entre R$ 50 e 80 mil": escala (e moeda) no fim valem para os dois
+_FAIXA_DE_MOEDA = re.compile(
+    rf"(?<![\w]){_SIMBOLO_MOEDA}\s?({_NUM})(?:,(\d+))?(\s?[-–]\s?|\s(?:a|até|e)\s)(?:{_SIMBOLO_MOEDA}\s?)?"
+    rf"({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w])")
+_MOEDA = re.compile(rf"{_MENOS}{_SIMBOLO_MOEDA}\s?(-\s?)?({_NUM})(?:,(\d+)|\.(\d{{2}})(?!\d))?"
+                    rf"(?:\s?({_SUFIXOS})(?![\w]))?")
+_INTERVALO = re.compile(rf"(?<![\w.,\-/])(\d{{1,4}})\s?[-–]\s?(\d{{1,4}})"
+                        rf"(?:\s?({_UNIDADES_RE})(?![\w²³])|(?![\w]|[.,]\d|[-–/]\d))")
+_DIMENSOES = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX]\s?({_NUM})(?:,(\d+))?"
+                        rf"(?:\s?({_UNIDADES_RE})(?![\w²³])|(?![\w]))")
+_ESCALA = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w])(?:\s+(de)(?=\s))?")
+_UNIDADE = re.compile(rf"{_MENOS}{_ANTES}({_NUM})(?:,(\d+))?\s?({_UNIDADES_RE})(?![\w²³])")
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U0001F1E6-\U0001F1FF"
                     "︎️‍⃣\U000E0020-\U000E007F⌀-⏿™®©]")
 _SETAS = re.compile(r"\s*(?:->|=>|[←-⇿])\s*")
@@ -322,8 +337,8 @@ class Falado:
 
 
 MAX_SUBSTITUICOES = 40
-MAX_TOKEN = 200
-JANELA = 200  # quanto do texto antes de uma posição as funções de contexto olham  # pedaço sem espaço maior que isso não é e-mail nem URL
+MAX_TOKEN = 200  # pedaço sem espaço maior que isso não é e-mail nem URL
+JANELA = 200  # quanto do texto antes de uma posição as funções de contexto olham
 
 
 class _Normalizador:
@@ -550,13 +565,9 @@ class _Normalizador:
         # "km 23" (marco da rodovia)
         t = self.trocar(re.compile(r"(?<![\w])(?<!\d\s)km\.?\s?(\d{1,4})(?![\w]|[.,]\d)"), t,
                         lambda m, _t: f"quilômetro {_numero(m.group(1))}")
-        sufixos = "|".join(sorted(_ESCALA_SUFIXO, key=len, reverse=True))
-        t = self.trocar(re.compile(
-            rf"{_MENOS}(R\$|US\$|U\$|€|£)\s?(-\s?)?({_NUM})(?:,(\d+)|\.(\d{{2}})(?!\d))?"
-            rf"(?:\s?({sufixos})(?![\w]))?"), t, self.moeda)
-        unidades = "|".join(re.escape(u) for u in sorted(_UNIDADES_MEDIDA, key=len, reverse=True))
-        t = self.trocar(re.compile(rf"(?<![\w.,\-/])(\d{{1,4}})\s?[-–]\s?(\d{{1,4}})"
-                                   rf"(?:\s?({unidades})(?![\w²³])|(?![\w]|[.,]\d|[-–/]\d))"), t, self.intervalo)
+        t = self.trocar(_FAIXA_DE_MOEDA, t, self.faixa_de_moeda)
+        t = self.trocar(_MOEDA, t, self.moeda)
+        t = self.trocar(_INTERVALO, t, self.intervalo)
         t = self.trocar(re.compile(r"(?<![\w.,/-])(\d{4})-(\d{4})(?![\d-])"), t,
                         lambda m, _t: f"{digitos(m.group(1), meia=True)}, {digitos(m.group(2), meia=True)}")
         t = self.trocar(re.compile(rf"{_ANTES}(-\s?)?({_NUM})(?:,(\d+))?\s?%"), t,
@@ -564,13 +575,10 @@ class _Normalizador:
                         + " por cento")
         t = self.trocar(re.compile(rf"{_MENOS}(?<![\w.,])(\d{{1,4}})\.?\s?([ºª]|°(?!\s?[CF]))"), t, self.ordinal)
         # "10 x 15 cm", "1920x1080"
-        t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX]\s?({_NUM})(?:,(\d+))?"
-                                   rf"(?:\s?({unidades})(?![\w²³])|(?![\w]))"), t, self.dimensoes)
+        t = self.trocar(_DIMENSOES, t, self.dimensoes)
         t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX](?![\w])"), t, self.vezes)
-        t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({sufixos})(?![\w])(?:\s+(de)(?=\s))?"), t,
-                        self.escala)
-        t = self.trocar(re.compile(rf"{_MENOS}{_ANTES}({_NUM})(?:,(\d+))?\s?({unidades})(?![\w²³])"), t,
-                        self.unidade)
+        t = self.trocar(_ESCALA, t, self.escala)
+        t = self.trocar(_UNIDADE, t, self.unidade)
         t = self.trocar(re.compile(r"(?<![\w.,])(\d{1,15})([A-Z]{1,3})(?![\w])"), t,
                         lambda m, _t: f"{_numero(m.group(1))} {soletrar(m.group(2))}")
         t = self.trocar(re.compile(r"(?<![\w.,])([A-Z]{1,3})(\d{1,15})(?![\w])"), t,
@@ -667,6 +675,33 @@ class _Normalizador:
         if centavos:
             partes.append(f"{cardinal(centavos)} {'centavo' if centavos == 1 else 'centavos'}")
         return menos + " e ".join(partes)
+
+    def faixa_de_moeda(self, m: re.Match[str], texto: str) -> str | None:
+        """'R$ 8 a 12 mil' -> 'oito a doze mil reais'; 'R$ 1,5 a 2 milhões' -> 'um milhão e meio a dois milhões de
+        reais'; 'R$ 500 a 2 mil' -> 'quinhentos a dois mil reais'. Sem escala no fim fica para a regra de moeda."""
+        simbolo, n1, f1, conector, simbolo2, n2, f2, sufixo = m.groups()
+        if simbolo2 and simbolo2 != simbolo or _valor(n1) >= 10 ** 15 or _valor(n2) >= 10 ** 15:
+            return None
+        conector = conector.strip()
+        anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
+        if conector == "e" and anterior != "entre":
+            return None  # "R$ 50 e 2 mil pontos" são duas coisas
+        _singular, plural, fem = _MOEDAS[simbolo]
+        fator = _ESCALA_SUFIXO[sufixo][2]
+        fem_mil = fem and fator == 1000  # "duas a três mil libras", mas "dois a três milhões de libras"
+        va, vb = Decimal(f"{_valor(n1)}.{f1 or 0}"), Decimal(f"{_valor(n2)}.{f2 or 0}")
+        if va < vb:  # a escala vale para os dois: "8 a 12 mil"
+            a = _com_escala(n1, f1, sufixo, fem_mil) if f1 else _numero(n1, fem_mil)
+        elif not f1 and va < vb * fator:  # "500 a 2 mil": o primeiro já está por inteiro
+            a = _numero(n1, fem)
+        else:
+            return None
+        b = _com_de(_com_escala(n2, f2, sufixo, fem_mil))
+        if conector in ("-", "–"):
+            conector = "a"
+            if anterior not in _PREPOSICOES:
+                a = "de " + a
+        return f"{a} {conector} {b} {plural}"
 
     def intervalo(self, m: re.Match[str], texto: str) -> str | None:
         a, b, unidade = m.groups()
