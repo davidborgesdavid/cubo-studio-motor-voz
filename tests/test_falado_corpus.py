@@ -102,6 +102,25 @@ DEVE_VIRAR = [
     ("Custo de R$ 500 a 2 mil.", "Custo de quinhentos a dois mil reais."),
     ("Capital de giro: R$ 15 mil a R$ 25 mil.", "Capital de giro: quinze mil reais a vinte e cinco mil reais."),
     ("Leve 3 por R$ 50 e 2 mil pontos.", "Leve três por cinquenta reais e dois mil pontos."),
+    # data sem ano só com contexto; antes de substantivo é fração
+    ("Aprovado por 9/10 clientes.", "Aprovado por nove em cada dez clientes."),
+    ("Nota 10/10.", "Nota dez de dez."),
+    ("Inscrições até 10/12.", "Inscrições até dez de dezembro."),
+    ("Dia 13/06 às 19h no Teatro.", "Dia treze de junho às dezenove horas no Teatro."),
+    ("Sábado, 13/06, às 19h.", "Sábado, treze de junho, às dezenove horas."),
+    ("Abre 15/03.", "Abre quinze de março."),
+    ("Venda 24/7 com a gente.", "Venda vinte e quatro por sete com a gente."),
+    # hora com H maiúsculo
+    ("LIVE HOJE ÀS 20H", "Laive hoje às vinte horas."),
+    ("Aberto das 9H às 18H.", "Aberto das nove horas às dezoito horas."),
+    # ponto entre números: versão e data
+    ("Versão 3.1.4 lançada.", "Versão três ponto um ponto quatro lançada."),
+    ("Em 13.06.2026.", "Em treze de junho de dois mil e vinte e seis."),
+    ("Foram 1.200.300 acessos.", "Foram um milhão duzentos mil e trezentos acessos."),
+    # barra em lista de números; encurtadores de URL
+    ("Prazo de 30/60/90 dias.", "Prazo de trinta, sessenta e noventa dias."),
+    ("Visite bit.ly/abc123", "Visite bit ponto lí barra abc cento e vinte e três."),
+    ("Links em linktr.ee/loja", "Linques em linktr ponto é é barra loja."),
 ]
 
 NAO_PODE_MUDAR = [

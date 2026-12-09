@@ -347,7 +347,7 @@ def test_exemplo_completo():
     ("Evento dia 15/03 às 19h30 no Expo Center Norte - SP.",
      "Evento dia quinze de março às dezenove e trinta no Expo Center Norte, São Paulo."),
     ("A COVID-19 mudou tudo.", "A covid dezenove mudou tudo."),
-    ("Nota 10/10!", "Nota dez por dez!"),
+    ("Nota 10/10!", "Nota dez de dez!"),
     ("A taxa é de 0,5% a.m.", "A taxa é de zero vírgula cinco por cento ao mês."),
     ("O preço subiu de R$10 para R$12,50.", "O preço subiu de dez reais para doze reais e cinquenta centavos."),
     ("Somos a 1ª rede com 1.200 lojas.", "Somos a primeira rede com mil e duzentas lojas."),

@@ -263,7 +263,8 @@ _MOEDAS = {"R$": ("real", "reais", False), "US$": ("dólar", "dólares", False),
            "€": ("euro", "euros", False), "£": ("libra", "libras", True)}
 
 _TLDS = {"br": "bê érre", "com": "com", "io": "í ó", "ai": "á í", "app": "épi", "dev": "dévi", "net": "néti",
-         "org": "órgui", "co": "cô", "me": "mi", "gov": "góvi", "edu": "édu", "tv": "tê vê", "xyz": "xis ípsilon zê"}
+         "org": "órgui", "co": "cô", "me": "mi", "gov": "góvi", "edu": "édu", "tv": "tê vê", "xyz": "xis ípsilon zê",
+         "ly": "lí", "ee": "é é", "gg": "gê gê"}
 
 _FRACOES = {(1, 2): "meio", (1, 3): "um terço", (2, 3): "dois terços", (1, 4): "um quarto", (3, 4): "três quartos"}
 
@@ -293,13 +294,30 @@ _DIMENSOES = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX]\s?({_NUM})(?:,(\d+
                         rf"(?:\s?({_UNIDADES_RE})(?![\w²³])|(?![\w]))")
 _ESCALA = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w])(?:\s+(de)(?=\s))?")
 _UNIDADE = re.compile(rf"{_MENOS}{_ANTES}({_NUM})(?:,(\d+))?\s?({_UNIDADES_RE})(?![\w²³])")
+_DATA = re.compile(r"(?<![\w.,/])(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?(?![\w/])")
+_DATA_COM_PONTOS = re.compile(r"(?<![\w.,/])(\d{1,2})\.(\d{1,2})\.(\d{4})(?![\w]|\.\d)")
+_VERSAO = re.compile(r"(?<![\w.,/])\d{1,4}(?:\.\d{1,4}){2,}(?![\w]|\.\d)")  # "3.1.4" (milhar fica: "1.200.300")
+_MILHAR = re.compile(r"\d{1,3}(?:\.\d{3})+")
+_LISTA_COM_BARRA = re.compile(r"(?<![\w.,/])\d{1,4}(?:/\d{1,4}){2,}(?![\w/])")  # "30/60/90" (não é data)
+_FRACAO = re.compile(r"(?<![\w.,/])(\d{1,9})/(\d{1,9})(?![\w/])")
+# "9h-18h", "8h30-18h", "9-18h": intervalo de horas (H maiúsculo vale: "20H" em texto gritado)
+_INTERVALO_DE_HORAS = re.compile(r"(?<![\w.,:])(\d{1,2})(?:[hH](\d{2})?|:(\d{2}))?\s?[-–]\s?"
+                                 r"(\d{1,2})(?:[hH](\d{2})?|:(\d{2}))(?![\w:])")
+_HORA_MINUTO = re.compile(r"(?<![\w.,:])(\d{1,2})([hH]|:)(\d{2})(?:\s?min)?(?![\w:])")
+_HORAS = re.compile(r"(?<![\w.,])(\d{1,4})\s?(?i:h|hrs?)(?![\w])")
+# data sem ano só com contexto ("dia 13/06", "até 10/12", "13/06 às 19h", "abre 15/03."); senão é fração
+_ANTES_DE_DATA = {"dia", "dias", "até", "em", "de", "desde", "no", "na", "partir", "data", "hoje", "amanhã", "ontem",
+                  "segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo", "entre", "após", "antes",
+                  "depois", "válido", "válida", "vence", "prazo"}
+_DEPOIS_DE_DATA = re.compile(r"[ \t]*(?:[.,;:!?)\n–—-]|$|(?i:às|as|a|até|e)(?![\w]))")
+_ANTES_DE_NOTA = {"nota", "placar", "avaliação", "score", "pontuação", "avaliado", "avaliada"}
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U0001F1E6-\U0001F1FF"
                     "︎️‍⃣\U000E0020-\U000E007F⌀-⏿™®©]")
 _SETAS = re.compile(r"\s*(?:->|=>|[←-⇿])\s*")
 _PROTEGIDO = re.compile("(.)")
 _URL = re.compile(
     r"(?<![\w@.])(?:(?:https?://)(?:www\.)?[\w-]+(?:\.[\w-]+)+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
-    r"\.(?:com|br|digital|net|org|io|ai|app|dev|co|me|gov|edu|info|site|online|store|shop|tv|xyz|link|bio|blog)"
+    r"\.(?:com|br|digital|net|org|io|ai|app|dev|co|me|gov|edu|info|site|online|store|shop|tv|xyz|link|bio|blog|ly|ee|gg)"
     r"(?:\.[a-z]{2})?)(?:/[^\s,;!?()\"']*)?(?<![.,:;])(?![\w@])", re.IGNORECASE)
 _EMAIL = re.compile(r"(?<![\w.@])[\w.+-]+@[\w-]+(?:\.[\w-]+)+(?<!\.)")
 _ARROBA = re.compile(r"(?<![\w@])@([A-Za-z0-9_](?:[A-Za-z0-9_.]*[A-Za-z0-9_])?)")
@@ -554,14 +572,14 @@ class _Normalizador:
         # "3.000+ unidades" -> "+3.000 unidades" -> "mais de três mil unidades"
         t = re.sub(rf"{_ANTES}({_NUM}(?:,\d+)?)\+(?![\w+])", r"+\1", t)
         t = self.trocar(re.compile(r"(?<![\w])\+\s?(?=\d)"), t, lambda m, _t: "mais de ")
-        t = self.trocar(re.compile(r"(?<![\w.,/])(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?(?![\w/])"), t, self.data)
-        t = self.trocar(re.compile(r"(?<![\w.,/])(\d{1,2})\.(\d{1,2})\.(\d{4})(?![\w.])"), t, self.data)
-        t = self.trocar(re.compile(r"(?<![\w.,/])(\d{1,9})/(\d{1,9})(?![\w/])"), t, self.fracao)
-        # "9h-18h", "8h30-18h", "9-18h": intervalo de horas
-        t = self.trocar(re.compile(r"(?<![\w.,:])(\d{1,2})(?:h(\d{2})?|:(\d{2}))?\s?[-–]\s?"
-                                   r"(\d{1,2})(?:h(\d{2})?|:(\d{2}))(?![\w:])"), t, self.intervalo_de_horas)
-        t = self.trocar(re.compile(r"(?<![\w.,:])(\d{1,2})(?:h|:)(\d{2})(?:\s?min)?(?![\w:])"), t, self.hora_minuto)
-        t = self.trocar(re.compile(r"(?<![\w.,])(\d{1,4})\s?(?:h|hrs?)(?![\w])"), t, self.horas)
+        t = self.trocar(_DATA, t, self.data)
+        t = self.trocar(_DATA_COM_PONTOS, t, self.data)
+        t = self.trocar(_VERSAO, t, self.versao)
+        t = self.trocar(_LISTA_COM_BARRA, t, self.lista_com_barra)
+        t = self.trocar(_FRACAO, t, self.fracao)
+        t = self.trocar(_INTERVALO_DE_HORAS, t, self.intervalo_de_horas)
+        t = self.trocar(_HORA_MINUTO, t, self.hora_minuto)
+        t = self.trocar(_HORAS, t, self.horas)
         # "km 23" (marco da rodovia)
         t = self.trocar(re.compile(r"(?<![\w])(?<!\d\s)km\.?\s?(\d{1,4})(?![\w]|[.,]\d)"), t,
                         lambda m, _t: f"quilômetro {_numero(m.group(1))}")
@@ -608,8 +626,12 @@ class _Normalizador:
         d, mm = int(dia), int(mes)
         if not (1 <= d <= 31 and 1 <= mm <= 12) or (ano is None and len(mes) < 2):
             return None
-        if ano is None and (self.palavra_anterior(texto, m.start()) or "").casefold() in ("nota", "placar"):
-            return None  # "nota 10/10" não é data
+        if ano is None:  # sem ano: só com contexto de data ("9/10 clientes", "nota 10/10" são frações)
+            anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
+            if anterior in _ANTES_DE_NOTA:
+                return None
+            if anterior not in _ANTES_DE_DATA and not _DEPOIS_DE_DATA.match(texto, m.end()):
+                return None
         falado = f"{'primeiro' if d == 1 else cardinal(d)} de {_MESES[mm - 1]}"
         if ano:
             a = int(ano)
@@ -618,9 +640,29 @@ class _Normalizador:
             falado += f" de {cardinal(a)}"
         return falado
 
-    def fracao(self, m: re.Match[str], _texto: str) -> str:
+    def fracao(self, m: re.Match[str], texto: str) -> str:
+        """'nota 10/10' -> 'dez de dez'; '9/10 clientes' -> 'nove em cada dez clientes'; '1/3' -> 'um terço';
+        '24/7' -> 'vinte e quatro por sete'."""
         a, b = int(m.group(1)), int(m.group(2))
+        if (self.palavra_anterior(texto, m.start()) or "").casefold() in _ANTES_DE_NOTA:
+            return f"{_numero(m.group(1))} de {_numero(m.group(2))}"
+        prox = self.proxima_palavra(texto, m.end())
+        if 0 < a < b and prox and prox[0].isalpha() and prox.casefold() not in _PALAVRAS_DE_LIGACAO:
+            fem = _eh_feminina(prox)
+            return f"{_numero(m.group(1), fem)} em cada {_numero(m.group(2), fem)}"
         return _FRACOES.get((a, b)) or f"{_numero(m.group(1))} por {_numero(m.group(2))}"
+
+    def versao(self, m: re.Match[str], _texto: str) -> str | None:
+        """'3.1.4' -> 'três ponto um ponto quatro'; milhar ('1.200.300') fica para o cardinal."""
+        if _MILHAR.fullmatch(m.group(0)):
+            return None
+        return " ponto ".join(_numero(p) for p in m.group(0).split("."))
+
+    def lista_com_barra(self, m: re.Match[str], texto: str) -> str:
+        """'30/60/90 dias' -> 'trinta, sessenta e noventa dias'."""
+        fem = _eh_feminina(self.proxima_palavra(texto, m.end()))
+        partes = [_numero(p, fem) for p in m.group(0).split("/")]
+        return ", ".join(partes[:-1]) + " e " + partes[-1]
 
     def intervalo_de_horas(self, m: re.Match[str], texto: str) -> str | None:
         """'9h-18h' -> 'das nove às dezoito horas'; depois de 'das'/'de', sem repetir; 'entre' -> 'e'."""
@@ -644,7 +686,7 @@ class _Normalizador:
         return f"{'da' if ha == 1 else 'das'} {meio}"
 
     def hora_minuto(self, m: re.Match[str], _texto: str) -> str | None:
-        h, mi = int(m.group(1)), int(m.group(2))
+        h, mi = int(m.group(1)), int(m.group(3))
         if h > 24 or mi > 59:
             return None
         if mi == 0:
