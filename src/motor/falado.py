@@ -314,6 +314,26 @@ _ANTES_DE_NOTA = {"nota", "placar", "avaliação", "score", "pontuação", "aval
 # vizinhos na mesma linha (só espaço, vírgula ou aspas no meio), com 2 letras ou mais
 _PALAVRA_ANTES = re.compile(r"([^\W\d_]{2,})[ \t,\"'“”]*$")
 _PALAVRA_DEPOIS = re.compile(r"[ \t,\"'“”]*([^\W\d_]{2,})")
+# romanos: ordinal só depois de nome de pessoa ou título ("Dom Pedro II", "Henrique VIII"), até X
+_NOMES_FEMININOS_COM_ROMANO = {"rainha", "imperatriz", "princesa", "duquesa", "condessa", "dona", "elizabeth",
+                               "isabel", "elisabete", "maria", "catarina", "ana", "vitória", "carlota", "leopoldina"}
+_NOMES_COM_ROMANO = _NOMES_FEMININOS_COM_ROMANO | {
+    "rei", "papa", "imperador", "príncipe", "czar", "kaiser", "duque", "conde", "dom", "faraó", "pedro", "luís", "luiz",
+    "henrique", "joão", "bento", "carlos", "jorge", "eduardo", "felipe", "filipe", "fernando", "afonso", "manuel",
+    "paulo", "pio", "leão", "gregório", "clemente", "inocêncio", "ricardo", "guilherme", "frederico", "alexandre",
+    "napoleão", "constantino", "sancho", "jaime", "francisco", "gustavo", "ramsés", "leopoldo", "william", "george",
+    "edward", "charles", "henry", "louis", "john", "elizabeth", "nicolau", "ivan", "sebastião", "miguel", "josé"}
+_ROMANO_DE_PESSOA = re.compile(r"(?<![\w])([^\W\d_]+)\s+([IVXL]+)(?![\w])")
+# depois de substantivo comum, cardinal ("Fase II", "Capítulo IV", "Praça XV", "Nível I, II e III")
+_LOGRADOUROS = {"praça", "rua", "avenida", "travessa", "largo", "alameda", "vila", "parque", "jardim", "conjunto"}
+_SUBSTANTIVOS_COM_ROMANO = _LOGRADOUROS | {
+    "fase", "fases", "etapa", "etapas", "nível", "níveis", "capítulo", "capítulos", "parte", "partes", "volume",
+    "volumes", "temporada", "temporadas", "rodada", "rodadas", "livro", "ato", "cena", "título", "artigo", "seção",
+    "anexo", "tomo", "módulo", "módulos", "unidade", "lote", "bloco", "turma", "edição", "copa", "torneio", "encontro",
+    "congresso", "fórum", "festival", "semana", "jornada", "simpósio", "inciso", "estágio"}
+_ROM = r"[IVXL]+"
+_ROMANO_DE_SUBSTANTIVO = re.compile(
+    rf"(?<![\w])([^\W\d_]+)\s+({_ROM}(?:\s*,\s*{_ROM})*(?:\s+(?i:e)\s+{_ROM})?)(?![\w])")
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U0001F1E6-\U0001F1FF"
                     "︎️‍⃣\U000E0020-\U000E007F⌀-⏿™®©]")
 _SETAS = re.compile(r"\s*(?:->|=>|[←-⇿])\s*")
@@ -846,13 +866,45 @@ class _Normalizador:
         # "Rua XV de Novembro", "VII de Setembro": romano + de + mês é a data, cardinal
         t = self.trocar(re.compile(rf"(?<![\w])([IVXL]{{2,6}})(?=\s+de\s+(?i:{'|'.join(_MESES)})(?![\w]))"), t,
                         lambda m, _t: cardinal(n).capitalize() if (n := _romano(m.group(1))) else None)
-        t = self.trocar(re.compile(r"(?<![\w])([A-ZÀ-Ý][a-zà-ÿ]+ )([IVX]{2,4})(?![\w])"), t,
-                        lambda m, _t: m.group(1) + ordinal(n)
-                        if (n := _romano(m.group(2))) and m.group(2) != "VI" else None)
+        t = self.trocar(_ROMANO_DE_PESSOA, t, self.romano_de_pessoa)
+        t = self.trocar(_ROMANO_DE_SUBSTANTIVO, t, self.romano_de_substantivo)
         t = self.trocar(re.compile(r"(?<![\w])([A-ZÀ-Ý]{2,})(s?)(?![\w])"), t, self.sigla)
         if self.gritando:  # "PARA O SUCESSO", "É A HORA": letra solta é palavra (a maiúscula da frase volta no fim)
             t = re.sub(r"(?<![\w])([AEOÀÁÉÓ])(?![\w])", lambda m: m.group(1).lower(), t)
         return t
+
+    @staticmethod
+    def romano_de_pessoa(m: re.Match[str], _texto: str) -> str | None:
+        """'Dom Pedro II' -> 'segundo', 'Elizabeth II' -> 'segunda' (até X); 'Luís XIV' -> 'catorze'."""
+        nome, romano = m.group(1), m.group(2)
+        chave = nome.casefold()
+        n = _romano(romano)
+        if chave not in _NOMES_COM_ROMANO or not n:
+            return None
+        if n > 10:
+            return f"{nome} {cardinal(n)}"
+        return f"{nome} {ordinal(n, feminino=chave in _NOMES_FEMININOS_COM_ROMANO)}"
+
+    @staticmethod
+    def romano_de_substantivo(m: re.Match[str], _texto: str) -> str | None:
+        """'Fase II' -> 'Fase dois', 'Nível I, II e III' -> 'um, dois e três'; logradouro com maiúscula ('Praça
+        Quinze')."""
+        nome, lista = m.group(1), m.group(2)
+        chave = nome.casefold()
+        if chave not in _SUBSTANTIVOS_COM_ROMANO:
+            return None
+        partes = re.split(r"(\s*,\s*|\s+(?i:e)\s+)", lista)
+        saida = []
+        for i, p in enumerate(partes):
+            if i % 2:
+                saida.append(", " if "," in p else " e ")
+                continue
+            n = _romano(p)
+            if not n:
+                return None
+            falado = cardinal(n)
+            saida.append(falado.capitalize() if chave in _LOGRADOUROS else falado)
+        return f"{nome} {''.join(saida)}"
 
     def uf(self, m: re.Match[str], texto: str) -> str | None:
         """UF vira o estado só com contexto de lugar ("em SP", "Goiânia, GO", "SC e PR"); sem contexto, só as que
@@ -883,6 +935,8 @@ class _Normalizador:
 
     def sigla(self, m: re.Match[str], texto: str) -> str | None:
         token, plural = m.group(1), m.group(2)
+        if not plural and token not in ("VI", "XI") and re.fullmatch(r"[IVX]+", token) and _romano(token):
+            return None  # romano fora de contexto ("Rocky II"): não vira "ii"; na dúvida, fica
         inicio = self.inicio_de_frase(texto, m.start())
         if plural:  # "KPIs", "CEOs": a sigla no plural
             achado = self.dicionario.procurar(token) if self.dicionario is not None else None

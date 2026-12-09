@@ -131,6 +131,19 @@ DEVE_VIRAR = [
     ("FRETE GRÁTIS PARA SP E RJ", "Frete grátis para São Paulo e Rio de Janeiro."),
     ("O ROI foi alto.", "O rói foi alto."),
     ("ROI e CAC importam.", "Rói e cáqui importam."),
+    # romanos: ordinal só depois de nome de pessoa ou título, e só até X; depois de substantivo comum, cardinal
+    ("Dom Pedro II foi imperador.", "Dom Pedro segundo foi imperador."),
+    ("Dom Pedro I.", "Dom Pedro primeiro."),
+    ("Henrique VIII teve seis esposas.", "Henrique oitavo teve seis esposas."),
+    ("Rei Luís XIV.", "Rei Luís catorze."),
+    ("Papa Bento XVI.", "Papa Bento dezesseis."),
+    ("Rainha Elizabeth II.", "Rainha Elizabeth segunda."),
+    ("Fase II do projeto.", "Fase dois do projeto."),
+    ("Praça XV.", "Praça Quinze."),
+    ("Capítulo IV.", "Capítulo quatro."),
+    ("Nível I, II e III.", "Nível um, dois e três."),
+    ("FASE III CONCLUÍDA", "Fase três concluída."),
+    ("No século XXI tudo mudou.", "No século vinte e um tudo mudou."),
 ]
 
 NAO_PODE_MUDAR = [
@@ -160,6 +173,12 @@ NAO_PODE_MUDAR = [
     "Fazer um link-building.",
     "Site-oficial da marca.",
     "Pré-live e pós-post.",
+    # romano fora de contexto não vira sigla-palavra nem ordinal; letra que não é romano fica
+    "Assisti Rocky II ontem.",
+    "Classe A e B.",
+    "Vi e falei com ela.",
+    "VI E FALEI COM ELA.",
+    "Copa do Mundo.",
 ]
 
 
