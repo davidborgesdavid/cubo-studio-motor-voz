@@ -59,6 +59,11 @@ class Motor(ABC):
     def descarregar(self) -> None:
         """Libera modelos e VRAM. Padrão: nada."""
 
+    def precisa_modelo(self, capacidade: str) -> bool:
+        """Se o job desta capacidade precisa de `carregar` antes. Padrão: sim. Capacidade que só mexe em arquivos
+        (ex.: pronuncia) responde False e roda mesmo com o serviço do modelo fora do ar."""
+        return True
+
     def vram_residente_mb(self) -> dict[str, int]:
         """VRAM (MB) que o motor já ocupa e que cada capacidade aproveita, ou libera antes de carregar o modelo dela.
 

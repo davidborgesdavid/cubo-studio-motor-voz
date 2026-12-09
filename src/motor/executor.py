@@ -143,9 +143,12 @@ class Executor:
                 parametros=dados.get("parametros", {}),
                 pasta=pasta,
             )
-            self._status(pasta, status="rodando", progresso=0.0, etapa="carregando modelo")
-            self._garantir_carregado()
-            self._status(pasta, etapa="processando")
+            if self.motor.precisa_modelo(job.capacidade):
+                self._status(pasta, status="rodando", progresso=0.0, etapa="carregando modelo")
+                self._garantir_carregado()
+                self._status(pasta, etapa="processando")
+            else:  # só arquivos (ex.: pronuncia): não depende do serviço do modelo estar no ar
+                self._status(pasta, status="rodando", progresso=0.0, etapa="processando")
 
             def progresso(fracao: float, etapa: str = "") -> None:
                 if self._ja_finalizado(pasta):

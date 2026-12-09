@@ -425,3 +425,23 @@ def test_entrada_fora_da_raiz_e_recusada(raiz):
     status = esperar_fim(raiz, job_id)
     assert status["status"] == "erro"
     assert status["erro"]["codigo"] == "ENTRADA_INVALIDA"
+
+
+def test_capacidade_que_nao_precisa_do_modelo_nao_carrega(raiz):
+    class MotorLeve(MotorLento):
+        capacidades = [Capacidade(nome="esperar", pesada=True), Capacidade(nome="leve", pesada=False)]
+
+        def precisa_modelo(self, capacidade):
+            return capacidade != "leve"
+
+        def carregar(self):
+            raise RuntimeError("serviço do modelo fora do ar")
+
+    motor = MotorLeve()
+    motor.liberar.set()
+    executor = Executor(motor, raiz)
+    job_id = preparar_job(raiz, "leve", "motor-lento", [], {})
+    executor.iniciar(job_id)
+    status = esperar_fim(raiz, job_id)
+    assert status["status"] == "concluido"
+    assert executor.carregado is False
