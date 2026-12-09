@@ -251,10 +251,11 @@ _UNIDADES_MEDIDA = {
     "min": ("minuto", "minutos"), "seg": ("segundo", "segundos"), "ha": ("hectare", "hectares"),
 }
 
-# escala depois do número: "10 mil", "10k", "14,5 mi", "5M"
+# escala depois do número: "10 mil", "10k", "14,5 mi", "5M", "1MM" (sensível a maiúsculas: "mm" é milímetro)
 _ESCALA_SUFIXO = {
     "mil": ("mil", "mil", 1000), "k": ("mil", "mil", 1000), "K": ("mil", "mil", 1000),
     "mi": ("milhão", "milhões", 10 ** 6), "M": ("milhão", "milhões", 10 ** 6),
+    "MM": ("milhão", "milhões", 10 ** 6),
     "milhão": ("milhão", "milhões", 10 ** 6), "milhões": ("milhão", "milhões", 10 ** 6),
     "milhao": ("milhão", "milhões", 10 ** 6), "milhoes": ("milhão", "milhões", 10 ** 6),
     "bi": ("bilhão", "bilhões", 10 ** 9), "bilhão": ("bilhão", "bilhões", 10 ** 9),
@@ -292,7 +293,7 @@ _FAIXA_DE_MOEDA = re.compile(
     rf"(?<![\w]){_SIMBOLO_MOEDA}\s?({_NUM})(?:,(\d+))?(\s?[-–]\s?|\s(?:a|até|e)\s)(?:{_SIMBOLO_MOEDA}\s?)?"
     rf"({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w]){_NOME_DA_MOEDA}")
 _MOEDA = re.compile(rf"{_MENOS}{_SIMBOLO_MOEDA}\s?(-\s?)?({_NUM})(?:,(\d+)|\.(\d{{2}})(?!\d))?"
-                    rf"(?:\s?({_SUFIXOS})(?![\w]))?{_NOME_DA_MOEDA}")
+                    rf"(?:\s?({_SUFIXOS})(?![\w])|(?![\w])){_NOME_DA_MOEDA}")  # "R$ 1XY" não vira "um realXY"
 _INTERVALO = re.compile(rf"(?<![\w.,\-/])(\d{{1,4}})\s?[-–]\s?(\d{{1,4}})"
                         rf"(?:\s?({_UNIDADES_RE})(?![\w²³])|(?![\w]|[.,]\d|[-–/]\d))")
 _DIMENSOES = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX]\s?({_NUM})(?:,(\d+))?"
