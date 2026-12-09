@@ -17,6 +17,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from decimal import Decimal
+from functools import lru_cache
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -80,6 +81,7 @@ def digitos(texto: str, meia: bool = False) -> str:
     return " ".join(nomes)
 
 
+@lru_cache(maxsize=4096)  # puro; texto longo repete muito número
 def cardinal(n: int, feminino: bool = False) -> str:
     """Número inteiro por extenso, no uso brasileiro ("mil e quinhentos", "um milhão e duzentos mil")."""
     if n < 0:
@@ -292,6 +294,7 @@ _LINHA_LISTA = re.compile(r"^[ \t]*[-•*▪►‣◦–—][ \t]+", re.MULTILIN
 _VERSUS = re.compile(r"(?<![\w])([A-ZÀ-Ý][^\W\d_]+) x ([A-ZÀ-Ý][^\W\d_]+)(?![\w])")
 _ANTES_DE_X = {"raio", "raios", "geração", "modelo", "plano", "tipo", "fator", "versão", "série", "classe", "projeto",
                "efeito", "linha", "item", "ponto"}
+_PROXIMA = re.compile(r"[ \t]*(?:(.)|([^\W\d_]+))")
 _LINHA_NUMERADA = re.compile(r"^[ \t]*(\d{1,2})[.)][ \t]+(?:([A-ZÀ-Ý])(?=[a-zà-ÿ]))?", re.MULTILINE)
 _INVISIVEIS = re.compile("[­​‌⁠﻿]")
 # "5° andar" é ordinal; "30°", "30° de temperatura" são graus
@@ -315,9 +318,12 @@ _PREPOSICOES = {"em", "por", "com", "para", "pra", "a", "até", "sem", "após", 
 class Falado:
     texto: str
     substituicoes: list[dict[str, str]] = field(default_factory=list)
+    avisos: list[str] = field(default_factory=list)  # sobras tiradas do texto falado (para revisar o roteiro)
 
 
 MAX_SUBSTITUICOES = 40
+MAX_TOKEN = 200
+JANELA = 200  # quanto do texto antes de uma posição as funções de contexto olham  # pedaço sem espaço maior que isso não é e-mail nem URL
 
 
 class _Normalizador:
@@ -341,13 +347,15 @@ class _Normalizador:
         return texto
 
     def anotar(self, original: str, falado: str) -> None:
+        if len(self.trocas) >= MAX_SUBSTITUICOES:
+            return  # a lista que sai é curta: não gasta tempo restaurando o resto
         original = self.restaurar(original).strip()
         falado = self.restaurar(falado).strip()
-        if original and original.casefold() != falado.casefold():
+        if original and original.casefold() != falado.casefold() and (original, falado) not in self.trocas:
             self.trocas.append((original, falado))
 
     def proxima_palavra(self, texto: str, pos: int) -> str | None:
-        m = re.match(r"[ \t]*(?:(.)|([^\W\d_]+))", texto[pos:])
+        m = _PROXIMA.match(texto, pos)  # sem fatiar o texto (seria quadrático em texto longo)
         if not m:
             return None
         if m.group(1):
@@ -357,26 +365,39 @@ class _Normalizador:
 
     @staticmethod
     def palavra_anterior(texto: str, pos: int) -> str | None:
-        m = re.search(r"([^\W\d_]+)\s*$", texto[:pos])
+        m = re.search(r"([^\W\d_]+)\s*$", texto[max(0, pos - JANELA):pos])  # janela: sem custo quadrático
         return m.group(1) if m else None
 
     @staticmethod
     def inicio_de_frase(texto: str, pos: int) -> bool:
-        antes = texto[:pos].rstrip(" \t\"'“”‘’(«")
+        antes = texto[max(0, pos - JANELA):pos].rstrip(" \t\"'“”‘’(«")
+        if not antes and pos > JANELA:  # só espaço e aspas na janela: olha o texto todo (raro)
+            antes = texto[:pos].rstrip(" \t\"'“”‘’(«")
         return not antes or antes[-1] in ".!?\n…"
 
     def trocar(self, padrao: re.Pattern[str], texto: str, funcao: Callable[[re.Match[str], str], str | None],
-               proteger: bool = False) -> str:
-        """Aplica `funcao` (match, texto inteiro) -> falado ou None (deixa como está), anotando a troca."""
-        def substituir(m: re.Match[str]) -> str:
-            falado = funcao(m, texto)
+               proteger: bool = False, por_token: bool = False) -> str:
+        """Aplica `funcao` (match, texto inteiro) -> falado ou None (deixa como está), anotando a troca.
+
+        por_token=True: o padrão roda dentro de cada pedaço sem espaço de até MAX_TOKEN caracteres (e-mail e URL não
+        têm espaço; o regex deles é quadrático num pedaço enorme como "-1-1-1..."). Aí `funcao` recebe o pedaço."""
+        def substituir(m: re.Match[str], base: int = 0, contexto: str = texto) -> str:
+            falado = funcao(m, contexto)
             if falado is None:
                 return m.group(0)
             self.anotar(m.group(0), falado)
-            if falado[:1].islower() and self.inicio_de_frase(texto, m.start()):
+            if falado[:1].islower() and self.inicio_de_frase(texto, base + m.start()):
                 falado = falado[0].upper() + falado[1:]
             return self.proteger(falado) if proteger else falado
-        return padrao.sub(substituir, texto)
+        if not por_token:
+            return padrao.sub(substituir, texto)
+
+        def no_token(tok: re.Match[str]) -> str:
+            pedaco = tok.group(0)
+            if len(pedaco) > MAX_TOKEN:
+                return pedaco
+            return padrao.sub(lambda m: substituir(m, tok.start(), pedaco), pedaco)
+        return re.sub(r"\S+", no_token, texto)
 
     # -- pipeline --
 
@@ -387,8 +408,8 @@ class _Normalizador:
         texto = texto.replace("\r\n", "\n").replace("\r", "\n")
         texto = self.limpar(texto)
         self.gritando = _gritando(texto)
-        texto = self.trocar(_EMAIL, texto, lambda m, _t: self.email(m.group(0)), proteger=True)
-        texto = self.trocar(_URL, texto, lambda m, _t: self.url(m.group(0)), proteger=True)
+        texto = self.trocar(_EMAIL, texto, lambda m, _t: self.email(m.group(0)), proteger=True, por_token=True)
+        texto = self.trocar(_URL, texto, lambda m, _t: self.url(m.group(0)), proteger=True, por_token=True)
         texto = self.trocar(_ARROBA, texto, lambda m, _t: "arroba " + _quebrar(m.group(1), SUBLINHADO))
         texto = self.trocar(_HASHTAG, texto, self.hashtag)
         texto = self.trocar(_DIAS, texto, lambda m, _t: f"{_dia(m.group(1))} {m.group(2) or 'a'} {_dia(m.group(3))}",
@@ -400,17 +421,10 @@ class _Normalizador:
         texto = self.siglas_e_lugares(texto)
         texto = self.simbolos(texto)
         texto = self.restaurar(texto)
+        texto, avisos = _sem_residuos(texto)
         texto = _pontuar(texto)
-        vistos: set[tuple[str, str]] = set()
-        substituicoes = []
-        for termo, falado in self.trocas:
-            if (termo, falado) in vistos:
-                continue
-            vistos.add((termo, falado))
-            substituicoes.append({"termo": termo, "falado": falado})
-            if len(substituicoes) >= MAX_SUBSTITUICOES:
-                break
-        return Falado(texto=texto, substituicoes=substituicoes)
+        substituicoes = [{"termo": termo, "falado": falado} for termo, falado in self.trocas]
+        return Falado(texto=texto, substituicoes=substituicoes, avisos=avisos)
 
     def limpar(self, texto: str) -> str:
         texto = _SETAS.sub(", ", texto)
@@ -930,6 +944,41 @@ def _capitalizar_como(original: str, falado: str, inicio: bool) -> str:
     if primeira.isupper() and (not sigla or inicio):
         return falado[0].upper() + falado[1:]
     return falado
+
+
+_PALAVRAS_DE_NUMERO = sorted({p for p in _UNIDADES + _DEZENAS + _CENTENAS if p}
+                              | {"cem", "mil", "milhão", "milhões", "bilhão", "bilhões", "trilhão", "trilhões"},
+                              key=len, reverse=True)  # sem "meia"/"meio": "meio-dia", "meia-noite" ficam
+_NUMERO_POR_EXTENSO = "|".join(_PALAVRAS_DE_NUMERO)
+_RESIDUOS = [
+    # caractere invisível ou marcador interno que sobrou
+    (re.compile("[\u00ad\u200b-\u200d\u2060\ufeff\ue000-\uf8ff]"), "", "caractere invisível"),
+    (re.compile(r"\s*\+\s*"), " ", "+"),
+    # hífen grudado num número por extenso ("um-um", "zero-cento", "lote-cinco")
+    (re.compile(rf"(?<=[^\W\d_])-(?=(?:{_NUMERO_POR_EXTENSO})(?![\w]))"), " ", "-"),
+    # hífen solto no começo ou no fim da palavra ("pré- e pós-venda", "-algo")
+    (re.compile(r"(?<=[^\W\d_])-(?![\w])|(?<![\w-])-(?=[^\W\d_])"), " ", "-"),
+]
+
+
+def _sem_residuos(texto: str) -> tuple[str, list[str]]:
+    """Última varredura: o que não devia chegar à voz (hífen solto ou grudado em número, "+", invisíveis) sai do
+    texto falado e vira aviso, em vez de a voz ler "hífen" ou engasgar."""
+    contagem: dict[str, int] = {}
+
+    def tirar(troca: str, nome: str) -> Callable[[re.Match[str]], str]:
+        def funcao(_m: re.Match[str]) -> str:
+            contagem[nome] = contagem.get(nome, 0) + 1
+            return troca
+        return funcao
+
+    # "um-um-um": hífen depois de número por extenso (o regex do outro lado não pega a sequência toda)
+    texto = re.sub(rf"(?<![^\W\d_])((?:{_NUMERO_POR_EXTENSO}))-(?=[^\W\d_])",
+                   lambda m: tirar(m.group(1) + " ", "-")(m), texto)
+    for padrao, troca, nome in _RESIDUOS:
+        texto = padrao.sub(tirar(troca, nome), texto)
+    avisos = [f'sobra "{nome}" tirada do texto falado ({n}x); confira o roteiro' for nome, n in contagem.items()]
+    return texto, avisos
 
 
 def _pontuar(texto: str) -> str:
