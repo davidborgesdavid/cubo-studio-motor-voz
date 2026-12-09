@@ -385,6 +385,13 @@ _DIAS_DA_SEMANA = {"seg": "segunda", "ter": "terça", "qua": "quarta", "qui": "q
                    "sáb": "sábado", "sab": "sábado", "dom": "domingo"}
 _DIA = r"(seg|ter|qua|qui|sex|s[áa]b|dom)"
 _DIAS = re.compile(rf"(?<![\w]){_DIA}\.?(?:\s*[-–]\s*|\s+(a|à|até)\s+){_DIA}\.?(?![\w])", re.IGNORECASE)
+# dia abreviado solto: só com maiúscula, e com ponto ("Sáb. aberto") ou em lista ("Seg, Qua e Sex", "Ter. e Qui.");
+# "ter" (verbo) e "dom" (palavra) em minúsculas ficam
+_DIA_MAIUSCULO = r"(?:Seg|Ter|Qua|Qui|Sex|S[áa]b|Dom|SEG|TER|QUA|QUI|SEX|S[ÁA]B|DOM)"
+_LISTA_DE_DIAS = re.compile(
+    rf"(?<![\w]){_DIA_MAIUSCULO}\.?(?:[ \t]*,[ \t]*{_DIA_MAIUSCULO}\.?)*[ \t]+(?i:e)[ \t]+{_DIA_MAIUSCULO}\.?(?![\w])")
+_DIA_COM_PONTO = re.compile(rf"(?<![\w]){_DIA_MAIUSCULO}\.(?![\w])")
+_MAIUSCULA_DEPOIS = re.compile(r"[ \t]+[A-ZÀ-Ý]")
 _PREPOSICOES = {"em", "por", "com", "para", "pra", "a", "até", "sem", "após", "desde", "durante", "cerca", "há",
                 "de", "do", "da", "dos", "das", "no", "na", "nos", "nas", "ao", "aos", "pelo", "pela", "entre"}
 
@@ -489,6 +496,8 @@ class _Normalizador:
         texto = self.trocar(_HASHTAG, texto, self.hashtag)
         texto = self.trocar(_DIAS, texto, lambda m, _t: f"{_dia(m.group(1))} {m.group(2) or 'a'} {_dia(m.group(3))}",
                             proteger=True)
+        texto = self.trocar(_LISTA_DE_DIAS, texto, self.dias_abreviados, proteger=True)
+        texto = self.trocar(_DIA_COM_PONTO, texto, self.dias_abreviados, proteger=True)
         if self.dicionario is not None:
             texto = self.aplicar_dicionario(texto)
         texto = self.trocar(_UF_ANTES_DE_NUMERO, texto, self.sigla_seguida_de_numero, proteger=True)
@@ -563,10 +572,39 @@ class _Normalizador:
         return " ".join(_numero(p) if p.isdigit() else p for p in partes if p)
 
     def hashtag(self, m: re.Match[str], _texto: str) -> str:
+        """'#marketingdigital' -> 'réxitégui márquetin digital' (termo do dicionário no começo ou no fim, com 5
+        letras ou mais dos dois lados); '#MarketingDigital' -> cada palavra passa pelo dicionário."""
         corpo = m.group(1)
         if corpo.isdigit():
             return "número " + _numero(corpo)
-        return f"{HASHTAG} {_quebrar(corpo, ' ')}"
+        palavras = _quebrar(corpo, " ").split()
+        if len(palavras) == 1 and re.fullmatch(r"[a-zà-ÿ]+", corpo):
+            palavras = self.separar_hashtag(corpo)
+        return f"{HASHTAG} {' '.join(self.termo_da_hashtag(p) for p in palavras)}"
+
+    def termo_da_hashtag(self, palavra: str) -> str:
+        if self.dicionario is None or not palavra.isalpha():
+            return palavra
+        return self.dicionario.procurar(palavra.lower()) or palavra  # em minúsculas: sigla ("IA") não casa
+
+    def separar_hashtag(self, corpo: str) -> list[str]:
+        if self.dicionario is None:
+            return [corpo]
+        for corte in range(len(corpo) - 5, 4, -1):  # o termo mais longo primeiro
+            inicio, fim = corpo[:corte], corpo[corte:]
+            if self.dicionario.procurar(inicio) is not None or self.dicionario.procurar(fim) is not None:
+                return [inicio, fim]
+        return [corpo]
+
+    @staticmethod
+    def dias_abreviados(m: re.Match[str], texto: str) -> str:
+        """'Ter. e Qui.' -> 'terça e quinta'; o ponto final some, a não ser que a frase seguinte comece ali."""
+        partes = re.split(r"(\s*,\s*|\s+(?i:e)\s+)", m.group(0))
+        falado = "".join((", " if "," in p else " e ") if i % 2 else _dia(p.rstrip("."))
+                         for i, p in enumerate(partes))
+        if m.group(0).endswith(".") and _MAIUSCULA_DEPOIS.match(texto, m.end()):
+            falado += "."
+        return falado
 
     def aplicar_dicionario(self, texto: str) -> str:
         assert self.dicionario is not None
@@ -990,6 +1028,14 @@ class _Normalizador:
             if not token.isascii() or not _soletrar_sigla(token):
                 return None
             return soletrar(token) + "s"
+        if len(token) == 2 and token.isascii() and re.search(r"[AEIOU]", token) and not self.gritando \
+                and token.casefold() not in _SIGLAS_QUE_SAO_PALAVRAS \
+                and not self.caixa_alta_em_volta(texto, m.start(), m.end()):
+            # "O PE na estrada", "CE é o Ceará": com determinante antes ou "é" depois é sigla, soletrada
+            anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
+            prox = (self.proxima_palavra(texto, m.end()) or "").casefold()
+            if anterior in _DETERMINANTES or prox == "é":
+                return soletrar(token)
         return self.sigla_lida(token, inicio)
 
     # -- símbolos e pausas --
@@ -1175,6 +1221,18 @@ def _sem_residuos(texto: str) -> tuple[str, list[str]]:
     return texto, avisos
 
 
+_ABREVIACOES = {"ex", "nº", "n°", "n", "sr", "sra", "srta", "dr", "dra", "prof", "profa", "av", "tel", "obs", "pág",
+                "p", "vol", "cap", "art", "aprox", "cia", "ltda", "km", "min", "seg", "máx", "mín", "dept", "depto"}
+_COMECO_DE_FRASE = re.compile(r"(^|([^\W\d_]*)([.!?…])\s+)([a-zà-ÿ])")
+
+
+def _maiuscula_no_comeco(m: re.Match[str]) -> str:
+    """Maiúscula no começo da frase, mas não depois do ponto de abreviação ("Meu ex. disse", "Nº. 45")."""
+    if m.group(3) == "." and m.group(2).casefold() in _ABREVIACOES:
+        return m.group(0)
+    return m.group(1) + m.group(4).upper()
+
+
 def _pontuar(texto: str) -> str:
     """Espaços e pontuação: cada linha termina com pontuação (pausa para a voz)."""
     linhas = []
@@ -1187,7 +1245,7 @@ def _pontuar(texto: str) -> str:
         linha = re.sub(r"\(\s*\)", "", linha).strip()
         if linha and linha[-1] not in ".!?…:;,\"'”)":
             linha += "."
-        linha = re.sub(r"(^|[.!?…]\s+)([a-zà-ÿ])", lambda m: m.group(1) + m.group(2).upper(), linha)
+        linha = _COMECO_DE_FRASE.sub(_maiuscula_no_comeco, linha)
         linhas.append(linha)
     texto = "\n".join(linhas)
     return re.sub(r"\n{3,}", "\n\n", texto).strip()

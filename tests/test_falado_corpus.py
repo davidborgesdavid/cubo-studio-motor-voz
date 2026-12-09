@@ -170,6 +170,23 @@ DEVE_VIRAR = [
     ("Custa R$ 1 real.", "Custa um real."),
     ("Custa R$ 50 reais.", "Custa cinquenta reais."),
     ("Faturou R$ 2 milhões de reais.", "Faturou dois milhões de reais."),
+    # dia abreviado solto: com ponto e maiúscula, ou em lista de dias
+    ("Sáb. aberto.", "Sábado aberto."),
+    ("Ter. e Qui. tem aula.", "Terça e quinta tem aula."),
+    ("Sáb. 9h-13h", "Sábado das nove às treze horas."),
+    ("Aberto até Sáb.", "Aberto até sábado."),
+    ("Abrimos Seg, Qua e Sex. Venha!", "Abrimos segunda, quarta e sexta. Venha!"),
+    # ponto de abreviação não abre frase
+    ("Meu ex. disse isso.", "Meu ex. disse isso."),
+    ("Nº. 45.", "Número quarenta e cinco."),
+    # sigla de 2 letras com vogal, claramente sigla (determinante antes ou "é" depois), é soletrada
+    ("O PE na estrada.", "O pê é na estrada."),
+    ("CE é o Ceará.", "Cê é é o Ceará."),
+    ("Recife, PE.", "Recife, Pernambuco."),
+    # hashtag passa pelo dicionário
+    ("Siga #marketingdigital agora.", "Siga réxitégui márquetin digital agora."),
+    ("Use #MarketingDigital.", "Use réxitégui márquetin digital."),
+    ("Siga #postagem e #empreendedorismo.", "Siga réxitégui postagem e réxitégui empreendedorismo."),
 ]
 
 NAO_PODE_MUDAR = [
@@ -205,6 +222,11 @@ NAO_PODE_MUDAR = [
     "Vi e falei com ela.",
     "VI E FALEI COM ELA.",
     "Copa do Mundo.",
+    # "ter" verbo e "dom" palavra não são dia da semana
+    "Ele vai ter. E depois?",
+    "Quero ter e qui sabe mais.",
+    "Ela tem o dom de vender.",
+    "Pokémon GO voltou.",
 ]
 
 
