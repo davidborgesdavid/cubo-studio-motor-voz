@@ -94,3 +94,65 @@ def test_falar_normalizar_invalido(motor_p, cliente_falso, tmp_path, parametros)
 def test_manifest_anuncia_normalizar(motor_p):
     falar = next(c for c in motor_p.capacidades if c.nome == "falar")
     assert falar.parametros["properties"]["normalizar"]["default"] is True
+
+
+# ---- capacidade pronuncia ------------------------------------------------------------------------------------
+
+def _pronuncia(motor, tmp_path, parametros):
+    job = _job(tmp_path, "pronuncia", parametros)
+    saidas = motor.processar(job, _progresso)
+    assert saidas == [job.saida / "pronuncia.json"]
+    return json.loads(saidas[0].read_text(encoding="utf-8"))
+
+
+def test_capacidade_pronuncia_leve(motor_p):
+    cap = next(c for c in motor_p.capacidades if c.nome == "pronuncia")
+    assert not cap.pesada and cap.vram_mb == 0 and cap.parametros["required"] == ["acao"]
+
+
+def test_pronuncia_adicionar_listar_remover(motor_p, tmp_path):
+    r = _pronuncia(motor_p, tmp_path, {"acao": "adicionar", "cliente": "cubo", "termo": "Cubo Suite",
+                                       "falar_como": "cubo suíti"})
+    assert r["dicionario"] == {"termos": {"Cubo Suite": "cubo suíti"}, "proibidas": []}
+    r = _pronuncia(motor_p, tmp_path, {"acao": "listar", "cliente": "cubo"})
+    assert r["global"]["lead"] == "lide" and r["dicionario"]["termos"] == {"Cubo Suite": "cubo suíti"}
+    r = _pronuncia(motor_p, tmp_path, {"acao": "remover", "cliente": "cubo", "termo": "cubo suite"})
+    assert r["removido"] is True and r["dicionario"]["termos"] == {}
+
+
+def test_pronuncia_listar_sem_cliente(motor_p, tmp_path):
+    r = _pronuncia(motor_p, tmp_path, {"acao": "listar"})
+    assert r["global"]["CNPJ"] == "cê ene pê jota" and r["dicionario"] == {"termos": {}, "proibidas": []}
+
+
+def test_pronuncia_testar_nao_gera_audio(motor_p, cliente_falso, desenhista_falso, tmp_path):
+    motor_p.pronuncias.adicionar("cubo", "Cubo Suite", "cubo suíti")
+    motor_p.pronuncias.proibir("cubo", "Cubosuite")
+    r = _pronuncia(motor_p, tmp_path, {"acao": "testar", "cliente": "cubo",
+                                       "texto": "A Cubo Suite gera 3x mais leads. Cubosuite!"})
+    assert r["texto_falado"] == "A Cubo suíti gera três vezes mais lides. Cubosuite!"
+    assert {"termo": "Cubo Suite", "falado": "Cubo suíti"} in r["substituicoes"]
+    assert r["proibidas_encontradas"] == ["Cubosuite"]
+    assert cliente_falso.pedidos == [] and desenhista_falso.falas == []
+
+
+def test_pronuncia_proibir(motor_p, tmp_path):
+    r = _pronuncia(motor_p, tmp_path, {"acao": "proibir", "cliente": "cubo", "termo": "Cubosuite"})
+    assert r["dicionario"]["proibidas"] == ["Cubosuite"]
+
+
+@pytest.mark.parametrize("parametros", [
+    {},
+    {"acao": "apagar"},
+    {"acao": "adicionar", "termo": "a", "falar_como": "b"},              # sem cliente
+    {"acao": "adicionar", "cliente": "cubo", "termo": "a"},              # sem falar_como
+    {"acao": "adicionar", "cliente": "../etc", "termo": "a", "falar_como": "b"},
+    {"acao": "remover", "cliente": "cubo"},                              # sem termo
+    {"acao": "proibir", "cliente": "cubo", "termo": 3},
+    {"acao": "testar"},
+    {"acao": "testar", "texto": "x" * 5001},
+])
+def test_pronuncia_parametros_invalidos(motor_p, tmp_path, parametros):
+    with pytest.raises(ErroDeJob) as erro:
+        motor_p.processar(_job(tmp_path, "pronuncia", parametros), _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA"

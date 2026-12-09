@@ -28,7 +28,7 @@ from .base import ErroDeJob, Job, JobCancelado, Motor, Progresso
 from .contrato import Capacidade
 from .desenhista import ClienteDesenhistaBase, DesenhistaIndisponivel, ErroDesenhista
 from .falado import normalizar as normalizar_texto
-from .pronuncia import Pronuncias, proibidas_no_texto
+from .pronuncia import Pronuncias, proibidas_no_texto, termos_globais
 from .voicebox import ClienteVoiceboxBase, ErroVoicebox, ModeloBaixando, VoiceboxIndisponivel
 
 log = logging.getLogger(__name__)
@@ -157,6 +157,22 @@ PARAMETROS_LISTAR = _esquema({
                 "description": "as vozes deste cliente e as compartilhadas; sem ele, só as compartilhadas"},
 })
 
+ACOES_PRONUNCIA = ["listar", "adicionar", "remover", "testar", "proibir"]
+MAX_TEXTO_TESTE = 5000
+PARAMETROS_PRONUNCIA = _esquema({
+    "acao": {"type": "string", "enum": ACOES_PRONUNCIA,
+             "description": "listar (dicionário global e o do cliente), adicionar (termo + falar_como), remover "
+                            "(termo, também de proibidas), testar (texto -> como a voz vai falar, sem gerar áudio), "
+                            "proibir (termo que nunca pode ir falado, ex.: grafia errada da marca)"},
+    "cliente": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}$",
+                "description": "dono do dicionário (obrigatório em adicionar/remover/proibir); em listar/testar, "
+                               "sem ele vale só o global"},
+    "termo": {"type": "string", "minLength": 1, "maxLength": 60, "description": "como está escrito (ex.: lead)"},
+    "falar_como": {"type": "string", "minLength": 1, "maxLength": 120,
+                   "description": "como a voz deve dizer, escrito do jeito que se lê em português (ex.: lide)"},
+    "texto": {"type": "string", "minLength": 1, "maxLength": MAX_TEXTO_TESTE, "description": "só em testar"},
+}, ["acao"])
+
 
 class MotorVoz(Motor):
     nome = "motor-voz"
@@ -166,6 +182,7 @@ class MotorVoz(Motor):
         Capacidade(nome="clonar-voz", pesada=True, vram_mb=VRAM_CLONAR_MB, parametros=PARAMETROS_CLONAR),
         Capacidade(nome="listar-vozes", pesada=False, vram_mb=0, parametros=PARAMETROS_LISTAR),
         Capacidade(nome="desenhar-voz", pesada=True, vram_mb=VRAM_DESENHAR_MB, parametros=PARAMETROS_DESENHAR),
+        Capacidade(nome="pronuncia", pesada=False, vram_mb=0, parametros=PARAMETROS_PRONUNCIA),
     ]
 
     def __init__(self, cliente: ClienteVoiceboxBase, timeout_s: float = 1800.0, intervalo_s: float = 1.0,
@@ -242,9 +259,47 @@ class MotorVoz(Motor):
             return self._listar(job, progresso)
         if job.capacidade == "desenhar-voz":
             return self._desenhar(job, progresso)
+        if job.capacidade == "pronuncia":
+            return self._pronuncia(job, progresso)
         raise ErroDeJob("ENTRADA_INVALIDA", f"capacidade desconhecida: {job.capacidade}")
 
     # ---- capacidades ---------------------------------------------------------------------------------------
+
+    def _pronuncia(self, job: Job, progresso: Progresso) -> list[Path]:
+        """Dicionário de pronúncia: listar, adicionar, remover, proibir, testar (sem GPU, sem áudio)."""
+        p = job.parametros
+        acao = _enum_param(p, "acao", ACOES_PRONUNCIA, None)
+        if acao is None:
+            raise ErroDeJob("ENTRADA_INVALIDA", f"parâmetro obrigatório: acao ({', '.join(ACOES_PRONUNCIA)})")
+        cliente = _cliente_param(p)
+        if acao in ("adicionar", "remover", "proibir") and cliente is None:
+            raise ErroDeJob("ENTRADA_INVALIDA", f"{acao} precisa de cliente (o dicionário é por cliente)")
+        resultado: dict[str, Any] = {"acao": acao, "cliente": cliente}
+        if acao == "listar":
+            resultado["global"] = termos_globais()
+            resultado["dicionario"] = (self.pronuncias.ler(cliente) if cliente and self.pronuncias.pasta
+                                       else {"termos": {}, "proibidas": []})
+        elif acao == "adicionar":
+            dados = self.pronuncias.adicionar(cliente, p.get("termo"), p.get("falar_como"))
+            resultado.update(termo=p["termo"].strip(), falar_como=p["falar_como"].strip(), dicionario=dados)
+        elif acao == "proibir":
+            dados = self.pronuncias.proibir(cliente, p.get("termo"))
+            resultado.update(termo=p["termo"].strip(), dicionario=dados)
+        elif acao == "remover":
+            dados, removido = self.pronuncias.remover(cliente, p.get("termo"))
+            resultado.update(termo=p["termo"].strip(), removido=removido, dicionario=dados)
+        else:
+            texto = p.get("texto")
+            if not isinstance(texto, str) or not texto.strip() or len(texto) > MAX_TEXTO_TESTE:
+                raise ErroDeJob("ENTRADA_INVALIDA", f"testar precisa de texto (1 a {MAX_TEXTO_TESTE} caracteres)")
+            dicionario, proibidas = self.pronuncias.dicionario(cliente)
+            falado = normalizar_texto(texto.strip(), dicionario)
+            resultado.update(texto_falado=falado.texto, substituicoes=falado.substituicoes,
+                             proibidas_encontradas=proibidas_no_texto(falado.texto, proibidas))
+        destino = job.saida / "pronuncia.json"
+        destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
+        progresso(1.0, acao)
+        return [destino]
 
     def _listar(self, job: Job, progresso: Progresso) -> list[Path]:
         cliente = _cliente_param(job.parametros)

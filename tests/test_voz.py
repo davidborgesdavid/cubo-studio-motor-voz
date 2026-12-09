@@ -33,7 +33,7 @@ def _codigo(motor, job):
 
 def test_capacidades_e_faixas(motor):
     caps = {c.nome: c for c in motor.capacidades}
-    assert set(caps) == {"falar", "clonar-voz", "listar-vozes", "desenhar-voz"}
+    assert set(caps) == {"falar", "clonar-voz", "listar-vozes", "desenhar-voz", "pronuncia"}
     assert caps["desenhar-voz"].pesada and caps["desenhar-voz"].parametros["required"] == ["descricao"]
     assert caps["falar"].pesada and caps["falar"].vram_mb > 0
     assert caps["clonar-voz"].pesada and caps["clonar-voz"].vram_mb > 0
