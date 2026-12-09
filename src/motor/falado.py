@@ -326,6 +326,15 @@ _ANTES_DE_DATA = {"dia", "dias", "até", "em", "de", "desde", "no", "na", "parti
                   "segunda", "terça", "quarta", "quinta", "sexta", "sábado", "domingo", "entre", "após", "antes",
                   "depois", "válido", "válida", "vence", "prazo"}
 _DEPOIS_DE_DATA = re.compile(r"[ \t]*(?:[.,;:!?)\n–—-]|$|(?i:às|as|a|até|e)(?![\w]))")
+# mês de 1 algarismo ("5/3") parece fração: só vira data com contexto forte ("dia 5/3", "até 10/5", "a partir de
+# 5/3", "5/3 às 19h", "de 1/4 a 30/4"); fração comum ("1/3", "3/4") depois de "até"/"desde" continua fração
+_ANTES_DE_DATA_FORTE = {"dia", "data", "válido", "válida", "vence", "prazo"}
+_ANTES_DE_DATA_FRACA = {"até", "desde"}
+_A_PARTIR_DE = re.compile(r"(?i:a\s+partir\s+de)[ \t]*$")
+_DEPOIS_DE_DATA_FORTE = re.compile(r"[ \t]*,?[ \t]*(?i:às|as)[ \t]+\d")
+_DATA_DO_PAR_ANTES = re.compile(r"(?<![\w.,/])(\d{1,2})/(\d{1,2})[ \t]+(?:a|até|e)[ \t]+$")
+_DATA_DO_PAR_DEPOIS = re.compile(r"[ \t]+(?:a|até|e)[ \t]+(\d{1,2})/(\d{1,2})(?![\w/])")
+_PARTITIVO = {"do", "da", "dos", "das"}
 _ANTES_DE_NOTA = {"nota", "placar", "avaliação", "score", "pontuação", "avaliado", "avaliada"}
 # vizinhos na mesma linha (só espaço, vírgula ou aspas no meio), com 2 letras ou mais
 _PALAVRA_ANTES = re.compile(r"([^\W\d_]{2,})[ \t,\"'“”]*$")
@@ -727,7 +736,9 @@ class _Normalizador:
     def data(self, m: re.Match[str], texto: str) -> str | None:
         dia, mes, ano = m.group(1), m.group(2), m.group(3)
         d, mm = int(dia), int(mes)
-        if not (1 <= d <= 31 and 1 <= mm <= 12) or (ano is None and len(mes) < 2):
+        if not (1 <= d <= 31 and 1 <= mm <= 12):
+            return None
+        if ano is None and len(mes) < 2 and not self.data_curta(m, texto):
             return None
         if ano is None:  # sem ano: só com contexto de data ("9/10 clientes", "nota 10/10" são frações)
             anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
@@ -742,6 +753,26 @@ class _Normalizador:
                 a += 2000 if a < 70 else 1900
             falado += f" de {cardinal(a)}"
         return falado
+
+    def data_curta(self, m: re.Match[str], texto: str) -> bool:
+        """'5/3' é data só com contexto forte; 'Comprou 1/4 da pizza', 'até 1/3 do consumo' são frações."""
+        d, mm = int(m.group(1)), int(m.group(2))
+        prox = (self.proxima_palavra(texto, m.end()) or "").casefold()
+        if prox in _PARTITIVO:
+            return False
+        if _DEPOIS_DE_DATA_FORTE.match(texto, m.end()):
+            return True
+        # par "de 1/4 a 30/4": vale se algum dos dois não parece fração própria (dia >= mês)
+        par = _DATA_DO_PAR_DEPOIS.match(texto, m.end())
+        if par and (self.proxima_palavra(texto, par.end()) or "").casefold() in _PARTITIVO:
+            return False
+        par = par or _DATA_DO_PAR_ANTES.search(texto, max(0, m.start() - 20), m.start())
+        if par and 1 <= int(par.group(1)) <= 31 and 1 <= int(par.group(2)) <= 12                 and (d >= mm or int(par.group(1)) >= int(par.group(2))):
+            return True
+        anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
+        if anterior in _ANTES_DE_DATA_FORTE or _A_PARTIR_DE.search(texto, max(0, m.start() - 20), m.start()):
+            return True
+        return anterior in _ANTES_DE_DATA_FRACA and (d, mm) not in _FRACOES
 
     def fracao(self, m: re.Match[str], texto: str) -> str:
         """'nota 10/10' -> 'dez de dez'; '9/10 clientes' -> 'nove em cada dez clientes'; '1/3' -> 'um terço';
