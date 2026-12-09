@@ -303,11 +303,12 @@ _ESCALA = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w])"
                      rf"(?:\s?({_UNIDADES_RE})(?![\w²³]))?(?:\s+(de)(?=\s))?")
 # "zero km", "0km": carro novo
 _ZERO_KM = re.compile(r"(?<![\w.,])(?:[Zz]ero|ZERO|0)\s?(?:km|KM|Km)(?![\w²/])")
-# algarismo por algarismo: senha, ramal, código, protocolo ("Senha: 1234"); disque/ligue com até 3 ("Ligue 190")
+# algarismo por algarismo: senha, ramal, código, protocolo ("Senha: 1234"); disque/ligue com 4 a 8 ("Disque 1234").
+# Número de serviço com até 3 algarismos é cardinal, como se fala: "Disque 100" -> "disque cem", "Ligue 190"
 _CODIGO = re.compile(r"(?<![\w])((?i:senha|ramal|c[óo]digo|c[óo]d\.|protocolo|pin|token)[ \t]*(?:n[º°]\.?[ \t]*)?"
                      r":?[ \t]*)(\d{1,20})(?![\w]|[.,]\d)")
-_DISQUE = re.compile(r"(?<![\w])((?i:disque|ligue|ligar\s+para|ligue\s+para|disk)[ \t]*:?[ \t]*)(\d{2,3})"
-                     r"(?![\w]|[.,\-]\d)")
+_DISQUE = re.compile(r"(?<![\w])((?i:disque|ligue|ligar\s+para|ligue\s+para|disk)[ \t]*:?[ \t]*)(\d{4,8})"
+                     r"(?![\w]|[.,\-]\d|[ \t]\d)")  # "Ligue 0800 777 1234" fica para a regra do 0800
 # hora com "h" é duração ("1h30 de aula" -> "uma hora e trinta"); depois destas palavras é horário ("às 19h30")
 _ANTES_DE_HORARIO = {"às", "as", "das", "da", "à", "até", "pelas", "após", "entre", "partir", "antes", "depois",
                      "desde", "e"}
@@ -840,7 +841,7 @@ class _Normalizador:
         return f"{_numero(m.group(1), feminino=True)} {'hora' if n in (0, 1) else 'horas'}"
 
     def disque(self, m: re.Match[str], texto: str) -> str | None:
-        """'Ligue 190' -> 'um nove zero'; 'Ligue 10 vezes' fica para o cardinal (contagem)."""
+        """'Disque 1234' -> 'um dois três quatro'; 'Ligue 1000 vezes' fica para o cardinal (contagem)."""
         prox = self.proxima_palavra(texto, m.end())
         if prox and prox[:1].isalpha() and prox.islower() and prox.endswith("s"):
             return None
