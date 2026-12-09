@@ -100,10 +100,16 @@ class Dicionario:
         todos = [(t, True) for t in self._sensiveis] + [(t, False) for t in self._insensiveis]
         for termo, sensivel in sorted(todos, key=lambda x: (-len(x[0]), x[0])):
             corpo = r"\s+".join(re.escape(p) for p in termo.split(" "))
-            depois = r"(?![\w])" if re.search(r"\w$", termo) else ""
+            # "Post-it", "top-down", "lead-time": termo sem hífen colado a hífen + letra é outra palavra
+            if not re.search(r"\w$", termo):
+                depois = ""
+            elif "-" in termo:
+                depois = r"(?![\w])"
+            else:
+                depois = r"(?![\w]|-[^\W\d_])"
             peca = f"{corpo if sensivel else f'(?i:{corpo})'}{depois}"
             (com_palavra if re.match(r"\w", termo) else sem_palavra).append(peca)
-        pecas = ([rf"(?<![\w])(?:{'|'.join(com_palavra)})"] if com_palavra else []) + sem_palavra
+        pecas = ([rf"(?<![\w])(?<![^\W\d_]-)(?:{'|'.join(com_palavra)})"] if com_palavra else []) + sem_palavra
         return re.compile("|".join(pecas)) if pecas else None
 
     def procurar(self, texto: str) -> str | None:

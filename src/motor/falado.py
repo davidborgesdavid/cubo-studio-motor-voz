@@ -1012,13 +1012,11 @@ def _para_romano(n: int) -> str:
 
 
 def _capitalizar_como(original: str, falado: str, inicio: bool) -> str:
-    """Primeira letra maiúscula como no original; sigla toda em maiúsculas só ganha maiúscula no início da frase."""
+    """No início da frase, maiúscula; no meio, só nome com inicial maiúscula e o resto minúsculo ("Google", "SaaS",
+    "Sr."). Sigla ("ONGs"), "Wi-Fi" e o resto ficam em minúsculas no meio da frase (a voz não lê caixa; a saída fica limpa)."""
     if not falado:
         return falado
-    primeira = original[:1]
-    letras = [c for c in original if c.isalpha()]
-    sigla = len(letras) > 1 and all(c.isupper() for c in letras)
-    if primeira.isupper() and (not sigla or inicio):
+    if original[:1].isupper() and (inicio or original[1:2].islower() and "-" not in original):
         return falado[0].upper() + falado[1:]
     return falado
 

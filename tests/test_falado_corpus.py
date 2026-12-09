@@ -121,6 +121,10 @@ DEVE_VIRAR = [
     ("Prazo de 30/60/90 dias.", "Prazo de trinta, sessenta e noventa dias."),
     ("Visite bit.ly/abc123", "Visite bit ponto lí barra abc cento e vinte e três."),
     ("Links em linktr.ee/loja", "Linques em linktr ponto é é barra loja."),
+    # termo com hífen próprio continua valendo
+    ("Mande um e-mail hoje.", "Mande um imêil hoje."),
+    ("O Wi-Fi é grátis.", "O uái fái é grátis."),
+    ("O post e a live.", "O pôusti e a laive."),
 ]
 
 NAO_PODE_MUDAR = [
@@ -142,6 +146,14 @@ NAO_PODE_MUDAR = [
     "A ABRASEL apoia.",
     "Seja bem-vindo à nossa rede.",
     "Pague com cartão ou boleto.",
+    # termo do dicionário colado a hífen é outra palavra
+    "Post-it na mesa.",
+    "O top-down funciona.",
+    "Live-action da Disney.",
+    "O lead-time caiu.",
+    "Fazer um link-building.",
+    "Site-oficial da marca.",
+    "Pré-live e pós-post.",
 ]
 
 
