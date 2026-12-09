@@ -280,7 +280,8 @@ SUBLINHADO = "ânderláine"
 
 # até 15 algarismos (acima disso é código, lido algarismo por algarismo pela regra da sobra)
 _NUM = r"(?:\d{1,3}(?:\.\d{3})+|\d{1,15})(?!\d)"
-_MENOS = r"(?:(?<![^\s(\[])([-−]\s?))?"  # sinal negativo no começo da palavra: "-R$ 2.000", "-5°C"
+# sinal negativo colado, no começo da palavra: "-R$ 2.000", "-5°C"; com espaço ("1000 - 3º andar", "3 - 0") separa
+_MENOS = r"(?:(?<![^\s(\[])([-−]))?"
 _ANTES = r"(?<![\w.,/])"  # o número começa aqui (não é pedaço de outro número ou palavra)
 _DEPOIS = r"(?![\w]|[.,]\d)"
 
@@ -702,7 +703,7 @@ class _Normalizador:
         t = self.trocar(_INTERVALO, t, self.intervalo)
         t = self.trocar(re.compile(r"(?<![\w.,/-])(\d{4})-(\d{4})(?![\d-])"), t,
                         lambda m, _t: f"{digitos(m.group(1), meia=True)}, {digitos(m.group(2), meia=True)}")
-        t = self.trocar(re.compile(rf"{_ANTES}(-\s?)?({_NUM})(?:,(\d+))?\s?%"), t,
+        t = self.trocar(re.compile(rf"{_ANTES}(-)?({_NUM})(?:,(\d+))?\s?%"), t,
                         lambda m, _t: ("menos " if m.group(1) else "") + _decimal(m.group(2), m.group(3))
                         + " por cento")
         t = self.trocar(re.compile(rf"{_MENOS}(?<![\w.,])(\d{{1,4}})\.?\s?([ºª]|°(?!\s?[CF]))"), t, self.ordinal)
@@ -717,7 +718,7 @@ class _Normalizador:
                         lambda m, _t: f"{soletrar(m.group(1))} {_numero(m.group(2))}")
         t = self.trocar(re.compile(r"(?<![\w.,])(\d{1,15})\.(\d{1,2})(?![\d]|\.\d)"), t,
                         lambda m, _t: _decimal(m.group(1), m.group(2), separador="ponto"))
-        t = self.trocar(re.compile(r"(?:^|(?<=[\s(\[]))-\s?(?=\d)", re.MULTILINE), t, lambda m, _t: "menos ")
+        t = self.trocar(re.compile(r"(?:^|(?<=[\s(\[]))-(?=\d)", re.MULTILINE), t, lambda m, _t: "menos ")
         t = re.sub(r"(?<=[^\W\d_])-(?=\d)", " ", t)  # "COVID-19" -> "COVID 19"
         t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?{_DEPOIS}"), t, self.cardinal_solto)
         # sobra (algarismo grudado em letra minúscula, ex.: "covid19"; código com mais de 15 algarismos): lê assim mesmo
