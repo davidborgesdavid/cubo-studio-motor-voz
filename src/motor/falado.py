@@ -402,6 +402,10 @@ _DIAS = re.compile(rf"(?<![\w]){_DIA}\.?(?:\s*[-–]\s*|\s+(a|à|até)\s+){_DIA}
 _DIA_MAIUSCULO = r"(?:Seg|Ter|Qua|Qui|Sex|S[áa]b|Dom|SEG|TER|QUA|QUI|SEX|S[ÁA]B|DOM)"
 _LISTA_DE_DIAS = re.compile(
     rf"(?<![\w]){_DIA_MAIUSCULO}\.?(?:[ \t]*,[ \t]*{_DIA_MAIUSCULO}\.?)*[ \t]+(?i:e)[ \t]+{_DIA_MAIUSCULO}\.?(?![\w])")
+# em minúsculas, só lista de 2 ou mais, todos com ponto ("seg., qua. e sex."): "ter." solto continua verbo
+_DIA_MINUSCULO = r"(?:seg|ter|qua|qui|sex|s[áa]b|dom)\."
+_LISTA_DE_DIAS_COM_PONTO = re.compile(
+    rf"(?<![\w]){_DIA_MINUSCULO}(?:[ \t]*,[ \t]*{_DIA_MINUSCULO})*(?:[ \t]*,[ \t]*|[ \t]+e[ \t]+){_DIA_MINUSCULO}(?![\w])")
 _DIA_COM_PONTO = re.compile(rf"(?<![\w]){_DIA_MAIUSCULO}\.(?![\w])")
 _MAIUSCULA_DEPOIS = re.compile(r"[ \t]+[A-ZÀ-Ý]")
 _PREPOSICOES = {"em", "por", "com", "para", "pra", "a", "até", "sem", "após", "desde", "durante", "cerca", "há",
@@ -509,6 +513,7 @@ class _Normalizador:
         texto = self.trocar(_DIAS, texto, lambda m, _t: f"{_dia(m.group(1))} {m.group(2) or 'a'} {_dia(m.group(3))}",
                             proteger=True)
         texto = self.trocar(_LISTA_DE_DIAS, texto, self.dias_abreviados, proteger=True)
+        texto = self.trocar(_LISTA_DE_DIAS_COM_PONTO, texto, self.dias_abreviados, proteger=True)
         texto = self.trocar(_DIA_COM_PONTO, texto, self.dias_abreviados, proteger=True)
         if self.dicionario is not None:
             texto = self.aplicar_dicionario(texto)
@@ -771,7 +776,8 @@ class _Normalizador:
         if par and (self.proxima_palavra(texto, par.end()) or "").casefold() in _PARTITIVO:
             return False
         par = par or _DATA_DO_PAR_ANTES.search(texto, max(0, m.start() - 20), m.start())
-        if par and 1 <= int(par.group(1)) <= 31 and 1 <= int(par.group(2)) <= 12                 and (d >= mm or int(par.group(1)) >= int(par.group(2))):
+        if par and 1 <= int(par.group(1)) <= 31 and 1 <= int(par.group(2)) <= 12 \
+                and (d >= mm or int(par.group(1)) >= int(par.group(2))):
             return True
         anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
         if anterior in _ANTES_DE_DATA_FORTE or _A_PARTIR_DE.search(texto, max(0, m.start() - 20), m.start()):
