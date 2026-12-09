@@ -225,6 +225,9 @@ _UFS_SEM_CONTEXTO = {"SP", "RJ", "MG", "RS", "SC", "DF", "BA"}
 _UF_ANTES_DE_NUMERO = re.compile(rf"(?<![\w])({'|'.join(UFS)})\s*-?\s*(?=\d)")
 # continuação de lista de UFs: "SP, RJ e PR"
 _LISTA_DE_UFS = re.compile(rf"(?<![\w])(?:{'|'.join(UFS)})\s*(?:,|\s(?i:e))\s*$")
+# lista que começa com lugar ("em SE e AL", "para SP, RJ e TO"): vale também para as UFs que são palavra
+_LISTA_DE_UFS_COM_LUGAR = re.compile(
+    rf"(?:^|[\s(])(?i:em|no|na|nos|nas|para|pra|até)\s+(?:(?:{'|'.join(UFS)})\s*(?:,|\s(?i:e))\s*)+$")
 
 LETRAS = {
     "a": "á", "b": "bê", "c": "cê", "d": "dê", "e": "é", "f": "éfe", "g": "gê", "h": "agá", "i": "í", "j": "jota",
@@ -1044,7 +1047,8 @@ class _Normalizador:
                     or _LISTA_DE_UFS.search(antes) is not None)
         if uf in _UFS_AMBIGUAS:
             ok = contexto and re.search(r"[A-ZÀ-Ý][a-zà-ÿ]+,\s*$", antes) is not None \
-                or (contexto and _FIM_DE_UF.match(texto, m.end()) is not None)
+                or (contexto and _FIM_DE_UF.match(texto, m.end()) is not None) \
+                or (not self.gritando and _LISTA_DE_UFS_COM_LUGAR.search(antes) is not None)
         else:
             ok = contexto or (uf in _UFS_SEM_CONTEXTO and not self.gritando)
         return UFS[uf] if ok else None
