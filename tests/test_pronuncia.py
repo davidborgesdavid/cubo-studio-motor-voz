@@ -1,12 +1,13 @@
 """Dicionário de pronúncia em camadas (cliente > global > regras) e o arquivo por cliente."""
 import json
+import time
 
 import pytest
 
 from motor.base import ErroDeJob
 from motor.falado import normalizar
-from motor.pronuncia import (MAX_TERMOS, Dicionario, Pronuncias, combinar, dicionario_global, proibidas_no_texto,
-                             termos_globais)
+from motor.pronuncia import (MAX_PROIBIDAS, MAX_TERMOS, Dicionario, Pronuncias, combinar, dicionario_global,
+                             proibidas_no_texto, termos_globais)
 
 
 @pytest.fixture
@@ -166,3 +167,35 @@ def test_sem_pasta_so_global():
     with pytest.raises(ErroDeJob) as erro:
         pron.adicionar("cubo", "Cubo", "cúbo")
     assert erro.value.codigo == "FALHA_FERRAMENTA"
+
+
+def test_dicionario_enorme_e_lido_com_limite_e_aviso(pron):
+    pron.pasta.mkdir(parents=True)
+    termos = {f"termo{i}x": "falado" for i in range(20000)}
+    proibidas = [f"proibida{i}" for i in range(5000)]
+    (pron.pasta / "cubo.json").write_text(json.dumps({"termos": termos, "proibidas": proibidas}), encoding="utf-8")
+    inicio = time.perf_counter()
+    dic, proib, avisos = pron.dicionario_com_avisos("cubo")
+    normalizar("texto normal " * 300, dic)
+    assert time.perf_counter() - inicio < 2.0
+    assert len(proib) == MAX_PROIBIDAS
+    assert "termo0x" in dic.termos and f"termo{MAX_TERMOS}x" not in dic.termos
+    assert avisos and any(str(MAX_TERMOS) in a for a in avisos)
+    assert pron.dicionario_com_avisos("cubo")[2] == avisos  # o aviso continua saindo com o cache
+    assert len(pron.ler("cubo")["termos"]) == MAX_TERMOS
+
+
+def test_termo_invalido_no_arquivo_e_ignorado_na_fala(pron):
+    pron.pasta.mkdir(parents=True)
+    dados = {"termos": {"de": "dê", "10": "dez mil", "Cubo": "cúbo", "x" * 80: "a"}, "proibidas": ["a", "Prospekta"]}
+    (pron.pasta / "cubo.json").write_text(json.dumps(dados), encoding="utf-8")
+    dic, proib, avisos = pron.dicionario_com_avisos("cubo")
+    assert normalizar("O Cubo de 10 lojas.", dic).texto == "O Cúbo de dez lojas."
+    assert proib == ["Prospekta"] and avisos
+
+
+@pytest.mark.parametrize("termo", ["10", "2026", "1,5", "nós", "ainda", "Também", "pessoas", "fazer"])
+def test_termo_so_de_numero_ou_palavra_frequente_e_recusado(pron, termo):
+    with pytest.raises(ErroDeJob) as erro:
+        pron.adicionar("cubo", termo, "algo")
+    assert erro.value.codigo == "ENTRADA_INVALIDA"

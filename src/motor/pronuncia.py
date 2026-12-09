@@ -32,13 +32,31 @@ MAX_TERMO = 60
 MAX_FALAR_COMO = 120
 MAX_TERMOS = 500
 MAX_PROIBIDAS = 100
-# palavras comuns que nunca são termo de pronúncia: trocariam o texto inteiro (ou bloqueariam toda fala, se proibidas)
-PALAVRAS_COMUNS = {
-    "a", "e", "o", "as", "os", "de", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos", "um", "uma", "uns",
-    "umas", "se", "que", "é", "à", "às", "ao", "aos", "por", "para", "pra", "com", "sem", "ou", "mas", "não", "eu",
-    "me", "te", "lhe", "seu", "sua", "meu", "minha", "isso", "isto", "este", "esta", "esse", "essa", "foi", "ser",
-    "são", "tem", "mais", "muito", "já", "só", "como", "quando", "onde", "pelo", "pela", "num", "numa",
-}
+MAX_ARQUIVO = 1_000_000  # bytes do JSON do cliente (500 termos cabem com folga)
+# palavras comuns que nunca são termo de pronúncia: trocariam o texto inteiro (ou bloqueariam toda fala, se proibidas).
+# As ~300 mais frequentes do português escrito (artigos, preposições, pronomes, verbos e substantivos de uso geral).
+PALAVRAS_COMUNS = set("""
+a e o as os de da do das dos em na no nas nos um uma uns umas se que é à às ao aos por para pra com sem ou mas não
+eu me te lhe seu sua seus suas meu minha meus minhas isso isto este esta estes estas esse essa esses essas aquele
+aquela aqueles aquelas aquilo foi ser são tem mais muito muita muitos muitas já só como quando onde pelo pela pelos
+pelas num numa ele ela eles elas nós vós você vocês lhes nos vos nosso nossa nossos nossas dele dela deles delas
+quem qual quais cujo cuja porque porquê pois então também ainda até depois antes agora hoje ontem amanhã sempre
+nunca aqui ali lá cá bem mal sim talvez apenas mesmo mesma outro outra outros outras todo toda todos todas tudo
+nada nenhum nenhuma algum alguma alguns algumas cada qualquer tanto tanta tão quanto quanta menos pouco pouca
+entre sobre sob desde contra durante perante após mediante segundo conforme enquanto embora caso logo porém
+contudo assim estar está estão estava estive esteve era eram fui foram será serão seria sido sendo ter tinha tive
+teve têm terá teria tido haver há havia houve fazer faz fazem fez feito fazendo ir vai vão ia vou indo ido poder
+pode podem pôde poderia dizer diz disse dito ver vê viu visto dar dá deu dado saber sabe sabia querer quer quis
+ficar fica ficou deve devem dever precisa precisar passar passa vir vem veio chegar chega usar usa levar leva
+deixar deixa começar começa parecer parece encontrar acha achar pensar falar fala tomar ganhar ganha conhecer
+viver vive sair sai trabalhar trabalha olhar entrar pegar comprar compra vender vende abrir abre crescer cresce
+casa vida dia dias ano anos vez vezes tempo hora horas mês meses semana semanas coisa coisas pessoa pessoas gente
+homem mulher filho filha mundo país cidade lugar parte forma modo caso trabalho empresa negócio mercado cliente
+clientes produto produtos serviço serviços dinheiro valor preço venda vendas loja lojas rede marca time equipe
+nome número água mão olho noite tarde manhã fim início meio lado ponto conta questão exemplo problema grupo
+sistema projeto programa história estado governo nova novo novas novos grande grandes pequeno pequena bom boa
+bons boas melhor pior maior menor primeiro primeira último última próximo próxima alto alta certo certa
+""".split())
 log = logging.getLogger(__name__)
 _VOGAIS = set("AEIOUÁÉÍÓÚÂÊÔÃÕÀ")
 
@@ -153,12 +171,13 @@ def combinar(globais: dict[str, str], cliente: dict[str, str]) -> dict[str, str]
     if not cliente:
         return dict(globais)
     do_cliente = {_chave(t).casefold() for t in cliente}
+    # um regex só com todos os termos do cliente (antes: um re.search por par global x cliente)
+    alternativas = "|".join(re.escape(c) for c in sorted(do_cliente, key=len, reverse=True) if c)
+    contido = re.compile(rf"(?<![\w])(?:{alternativas})(?![\w])") if alternativas else None
     saida = {}
     for termo, falado in globais.items():
         chave = termo.casefold()
-        if chave in do_cliente:
-            continue
-        if any(re.search(rf"(?<![\w]){re.escape(c)}(?![\w])", chave) for c in do_cliente):
+        if chave in do_cliente or contido is not None and contido.search(chave):
             continue
         saida[termo] = falado
     saida.update({_chave(t): f for t, f in cliente.items()})
@@ -192,8 +211,9 @@ def validar_termo(termo: Any, novo: bool = True) -> str:
     if not _sem_controle(termo):
         raise ErroDeJob("ENTRADA_INVALIDA", "termo não pode ter quebra de linha nem caracteres de controle")
     termo = _chave(termo)
-    if len(termo) > MAX_TERMO or not any(c.isalnum() for c in termo):
-        raise ErroDeJob("ENTRADA_INVALIDA", f"termo precisa ter de 1 a {MAX_TERMO} caracteres, com letra ou número")
+    if len(termo) > MAX_TERMO or not any(c.isalpha() for c in termo):
+        # só número ou símbolo ("10", "1,5", "!!") trocaria números do texto: os números têm regras próprias
+        raise ErroDeJob("ENTRADA_INVALIDA", f"termo precisa ter de 1 a {MAX_TERMO} caracteres, com alguma letra")
     if novo and (len(termo) < 2 or termo.casefold() in PALAVRAS_COMUNS):
         raise ErroDeJob("ENTRADA_INVALIDA", f"termo '{termo}' é curto ou comum demais (trocaria palavras normais)")
     return termo
@@ -209,6 +229,24 @@ def validar_falar_como(falar_como: Any) -> str:
         raise ErroDeJob("ENTRADA_INVALIDA", f"falar_como precisa ter de 1 a {MAX_FALAR_COMO} caracteres, com letras")
     return falar_como
 
+
+
+def _validos(termos: dict[str, str], proibidas: list[str]) -> tuple[dict[str, str], list[str], list[str]]:
+    """Na fala, só vale o que `adicionar`/`proibir` aceitariam hoje (arquivo antigo ou editado à mão pode ter "de",
+    "10" ou termo longo demais); o resto é ignorado e listado."""
+    validos, ignorados = {}, []
+    for termo, falado in termos.items():
+        try:
+            validos[validar_termo(termo)] = validar_falar_como(falado)
+        except ErroDeJob:
+            ignorados.append(repr(termo[:30]))
+    boas = []
+    for palavra in proibidas:
+        try:
+            boas.append(validar_termo(palavra))
+        except ErroDeJob:
+            ignorados.append(repr(palavra[:30]))
+    return validos, boas, ignorados
 
 
 def pasta_pronuncia(ambiente: dict[str, str]) -> Path:
@@ -227,7 +265,7 @@ class Pronuncias:
         # o lock vale só dentro deste processo (em memória): basta porque o motor roda com max_simultaneos=1 e um
         # processo só; dois processos escrevendo a mesma pasta precisariam de trava de arquivo
         self._lock = threading.Lock()
-        self._cache: dict[str, tuple[float, Dicionario, list[str]]] = {}
+        self._cache: dict[str, tuple[float, Dicionario, list[str], list[str]]] = {}
 
     def _arquivo(self, cliente: str) -> Path:
         validar_cliente(cliente)
@@ -243,6 +281,8 @@ class Pronuncias:
         if not arquivo.is_file():
             return {"termos": {}, "proibidas": []}
         try:
+            if arquivo.stat().st_size > MAX_ARQUIVO:
+                raise ErroDeJob("FALHA_FERRAMENTA", f"dicionário do cliente {cliente} passa de {MAX_ARQUIVO} bytes")
             dados = json.loads(arquivo.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError) as erro:
             raise ErroDeJob("FALHA_FERRAMENTA", f"dicionário do cliente {cliente} ilegível: {erro}") from erro
@@ -252,7 +292,18 @@ class Pronuncias:
                 or not all(isinstance(k, str) and isinstance(v, str) for k, v in termos.items()) \
                 or not all(isinstance(p, str) for p in proibidas):
             raise ErroDeJob("FALHA_FERRAMENTA", f"dicionário do cliente {cliente} fora do formato")
-        return {"termos": termos, "proibidas": proibidas}
+        avisos = []
+        if len(termos) > MAX_TERMOS:  # arquivo editado à mão: o excedente é ignorado (e avisado), não derruba a fala
+            avisos.append(f"dicionário do cliente {cliente} tem {len(termos)} termos; usei só os {MAX_TERMOS} primeiros")
+            termos = dict(list(termos.items())[:MAX_TERMOS])
+        if len(proibidas) > MAX_PROIBIDAS:
+            avisos.append(f"dicionário do cliente {cliente} tem {len(proibidas)} proibidas; usei só as "
+                          f"{MAX_PROIBIDAS} primeiras")
+            proibidas = proibidas[:MAX_PROIBIDAS]
+        dados = {"termos": termos, "proibidas": proibidas}
+        if avisos:
+            dados["avisos"] = avisos
+        return dados
 
     def _salvar(self, cliente: str, dados: dict[str, Any]) -> None:
         arquivo = self._arquivo(cliente)
@@ -324,16 +375,20 @@ class Pronuncias:
             return dicionario_global(), [], []
         em_cache = self._cache.get(cliente)
         if em_cache is not None and em_cache[0] == marca:
-            return em_cache[1], list(em_cache[2]), []
+            return em_cache[1], list(em_cache[2]), list(em_cache[3])
         try:
             dados = self.ler(cliente)
         except ErroDeJob as erro:
             aviso = f"{erro.mensagem}; usei só o dicionário global (corrija ou recrie o arquivo do cliente)"
             log.warning(aviso)
             return dicionario_global(), [], [aviso]
-        if not dados["termos"]:
-            dic = dicionario_global()
-        else:
-            dic = Dicionario(combinar(termos_globais(), dados["termos"]))
-        self._cache[cliente] = (marca, dic, list(dados["proibidas"]))
-        return dic, list(dados["proibidas"]), []
+        avisos = list(dados.get("avisos", []))
+        termos, proibidas, ignorados = _validos(dados["termos"], dados["proibidas"])
+        if ignorados:
+            avisos.append(f"dicionário do cliente {cliente}: ignorei {', '.join(ignorados[:5])}"
+                          f"{' e outros' if len(ignorados) > 5 else ''} (curto, comum, só número ou longo demais)")
+        for aviso in avisos:
+            log.warning(aviso)
+        dic = Dicionario(combinar(termos_globais(), termos)) if termos else dicionario_global()
+        self._cache[cliente] = (marca, dic, list(proibidas), list(avisos))
+        return dic, list(proibidas), avisos
