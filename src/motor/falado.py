@@ -241,7 +241,11 @@ _UNIDADES_MEDIDA = {
     "km": ("quilômetro", "quilômetros"), "cm": ("centímetro", "centímetros"), "mm": ("milímetro", "milímetros"),
     "m": ("metro", "metros"), "kg": ("quilo", "quilos"), "mg": ("miligrama", "miligramas"),
     "g": ("grama", "gramas"), "ml": ("mililitro", "mililitros"), "mL": ("mililitro", "mililitros"),
-    "L": ("litro", "litros"), "GB": ("giga", "gigas"), "MB": ("mega", "megas"), "TB": ("tera", "teras"),
+    "L": ("litro", "litros"), "GB": ("giga", "gigas"), "MB": ("mega", "megas"), "TB": ("terabyte", "terabytes"),
+    "Mb": ("megabit", "megabits"), "Gb": ("gigabit", "gigabits"),
+    "Mbps": ("megabit por segundo", "megabits por segundo"), "Gbps": ("gigabit por segundo", "gigabits por segundo"),
+    "mAh": ("miliampère-hora", "miliampères-hora"), "kWh": ("quilowatt-hora", "quilowatts-hora"),
+    "kW": ("quilowatt", "quilowatts"),
     "°C": ("grau Celsius", "graus Celsius"), "ºC": ("grau Celsius", "graus Celsius"),
     "°F": ("grau Fahrenheit", "graus Fahrenheit"), "°": ("grau", "graus"),
     "min": ("minuto", "minutos"), "seg": ("segundo", "segundos"), "ha": ("hectare", "hectares"),
@@ -283,16 +287,28 @@ _SUFIXOS = "|".join(sorted(_ESCALA_SUFIXO, key=len, reverse=True))
 _UNIDADES_RE = "|".join(re.escape(u) for u in sorted(_UNIDADES_MEDIDA, key=len, reverse=True))
 _SIMBOLO_MOEDA = r"(R\$|US\$|U\$|€|£)"
 # "R$ 8 a 12 mil", "R$ 1,5 a 2 milhões", "entre R$ 50 e 80 mil": escala (e moeda) no fim valem para os dois
+_NOME_DA_MOEDA = r"(?:\s+(?:de\s+)?(?:reais|real|dólares|dólar|euros|euro|libras|libra)(?![\w]))?"
 _FAIXA_DE_MOEDA = re.compile(
     rf"(?<![\w]){_SIMBOLO_MOEDA}\s?({_NUM})(?:,(\d+))?(\s?[-–]\s?|\s(?:a|até|e)\s)(?:{_SIMBOLO_MOEDA}\s?)?"
-    rf"({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w])")
+    rf"({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w]){_NOME_DA_MOEDA}")
 _MOEDA = re.compile(rf"{_MENOS}{_SIMBOLO_MOEDA}\s?(-\s?)?({_NUM})(?:,(\d+)|\.(\d{{2}})(?!\d))?"
-                    rf"(?:\s?({_SUFIXOS})(?![\w]))?")
+                    rf"(?:\s?({_SUFIXOS})(?![\w]))?{_NOME_DA_MOEDA}")
 _INTERVALO = re.compile(rf"(?<![\w.,\-/])(\d{{1,4}})\s?[-–]\s?(\d{{1,4}})"
                         rf"(?:\s?({_UNIDADES_RE})(?![\w²³])|(?![\w]|[.,]\d|[-–/]\d))")
 _DIMENSOES = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX]\s?({_NUM})(?:,(\d+))?"
                         rf"(?:\s?({_UNIDADES_RE})(?![\w²³])|(?![\w]))")
-_ESCALA = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w])(?:\s+(de)(?=\s))?")
+_ESCALA = re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({_SUFIXOS})(?![\w])"
+                     rf"(?:\s?({_UNIDADES_RE})(?![\w²³]))?(?:\s+(de)(?=\s))?")
+# "zero km", "0km": carro novo
+_ZERO_KM = re.compile(r"(?<![\w.,])(?:[Zz]ero|ZERO|0)\s?(?:km|KM|Km)(?![\w²/])")
+# algarismo por algarismo: senha, ramal, código, protocolo ("Senha: 1234"); disque/ligue com até 3 ("Ligue 190")
+_CODIGO = re.compile(r"(?<![\w])((?i:senha|ramal|c[óo]digo|c[óo]d\.|protocolo|pin|token)[ \t]*(?:n[º°]\.?[ \t]*)?"
+                     r":?[ \t]*)(\d{1,20})(?![\w]|[.,]\d)")
+_DISQUE = re.compile(r"(?<![\w])((?i:disque|ligue|ligar\s+para|ligue\s+para|disk)[ \t]*:?[ \t]*)(\d{2,3})"
+                     r"(?![\w]|[.,\-]\d)")
+# hora com "h" é duração ("1h30 de aula" -> "uma hora e trinta"); depois destas palavras é horário ("às 19h30")
+_ANTES_DE_HORARIO = {"às", "as", "das", "da", "à", "até", "pelas", "após", "entre", "partir", "antes", "depois",
+                     "desde", "e"}
 _UNIDADE = re.compile(rf"{_MENOS}{_ANTES}({_NUM})(?:,(\d+))?\s?({_UNIDADES_RE})(?![\w²³])")
 _DATA = re.compile(r"(?<![\w.,/])(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?(?![\w/])")
 _DATA_COM_PONTOS = re.compile(r"(?<![\w.,/])(\d{1,2})\.(\d{1,2})\.(\d{4})(?![\w]|\.\d)")
@@ -602,6 +618,8 @@ class _Normalizador:
 
     def numeros(self, texto: str) -> str:
         t = texto
+        t = self.trocar(_CODIGO, t, lambda m, _t: m.group(1) + digitos(m.group(2)))
+        t = self.trocar(_DISQUE, t, self.disque)
         t = self.trocar(re.compile(r"(?<![\w.,/])\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}(?!\d)"), t,
                         lambda m, _t: _grupos_de_digitos(m.group(0)))
         t = self.trocar(re.compile(r"(?<![\w.,/])\d{3}\.\d{3}\.\d{3}-\d{2}(?!\d)"), t,
@@ -626,6 +644,7 @@ class _Normalizador:
         t = self.trocar(_INTERVALO_DE_HORAS, t, self.intervalo_de_horas)
         t = self.trocar(_HORA_MINUTO, t, self.hora_minuto)
         t = self.trocar(_HORAS, t, self.horas)
+        t = self.trocar(_ZERO_KM, t, lambda m, _t: "zero quilômetro")
         # "km 23" (marco da rodovia)
         t = self.trocar(re.compile(r"(?<![\w])(?<!\d\s)km\.?\s?(\d{1,4})(?![\w]|[.,]\d)"), t,
                         lambda m, _t: f"quilômetro {_numero(m.group(1))}")
@@ -731,17 +750,29 @@ class _Normalizador:
             return meio
         return f"{'da' if ha == 1 else 'das'} {meio}"
 
-    def hora_minuto(self, m: re.Match[str], _texto: str) -> str | None:
-        h, mi = int(m.group(1)), int(m.group(3))
+    def hora_minuto(self, m: re.Match[str], texto: str) -> str | None:
+        """'às 19h30' -> 'dezenove e trinta' (horário); '1h30 de aula' -> 'uma hora e trinta' (duração)."""
+        h, separador, mi = int(m.group(1)), m.group(2), int(m.group(3))
         if h > 24 or mi > 59:
             return None
+        horas = f"{cardinal(h, feminino=True)} {'hora' if h in (0, 1) else 'horas'}"
         if mi == 0:
-            return f"{cardinal(h, feminino=True)} {'hora' if h == 1 else 'horas'}"
+            return horas
+        anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
+        if separador != ":" and anterior not in _ANTES_DE_HORARIO:
+            return f"{horas} e {cardinal(mi)}"
         return f"{cardinal(h, feminino=True)} e {cardinal(mi)}"
 
     def horas(self, m: re.Match[str], _texto: str) -> str:
         n = int(m.group(1))
-        return f"{_numero(m.group(1), feminino=True)} {'hora' if n == 1 else 'horas'}"
+        return f"{_numero(m.group(1), feminino=True)} {'hora' if n in (0, 1) else 'horas'}"
+
+    def disque(self, m: re.Match[str], texto: str) -> str | None:
+        """'Ligue 190' -> 'um nove zero'; 'Ligue 10 vezes' fica para o cardinal (contagem)."""
+        prox = self.proxima_palavra(texto, m.end())
+        if prox and prox[:1].isalpha() and prox.islower() and prox.endswith("s"):
+            return None
+        return m.group(1) + digitos(m.group(2))
 
     def moeda(self, m: re.Match[str], texto: str) -> str:
         menos1, simbolo, menos2, inteiro, fracao_virgula, fracao_ponto, sufixo = m.groups()
@@ -837,8 +868,12 @@ class _Normalizador:
 
     def escala(self, m: re.Match[str], texto: str) -> str:
         """'10 mi seguidores' -> 'dez milhões de seguidores'; '1,2 mi de seguidores' -> 'um milhão e duzentos mil
-        seguidores' (o "de" escrito só fica quando o número fecha em milhão ou "e meio")."""
-        inteiro, fracao, sufixo, de = m.groups()
+        seguidores' (o "de" escrito só fica quando o número fecha em milhão ou "e meio"); '50 mil m²' -> 'cinquenta
+        mil metros quadrados'."""
+        inteiro, fracao, sufixo, unidade, de = m.groups()
+        if unidade:
+            return f"{_com_de(_com_escala(inteiro, fracao, sufixo))} {_UNIDADES_MEDIDA[unidade][1]}" \
+                + (" de" if de else "")
         prox = self.proxima_palavra(texto, m.end())  # depois do "de", se houver
         falado = _com_escala(inteiro, fracao, sufixo, _eh_feminina(prox))
         if _redondo(falado) and (de or prox and prox.casefold() not in _PALAVRAS_DE_LIGACAO):
@@ -848,6 +883,9 @@ class _Normalizador:
     def unidade(self, m: re.Match[str], _texto: str) -> str:
         negativo, inteiro, fracao, unidade = m.groups()
         singular, plural = _UNIDADES_MEDIDA[unidade]
+        if unidade == "m" and not negativo and fracao and len(fracao) == 2 and _valor(inteiro) < 10:
+            metros = _valor(inteiro)  # "1,65 m" -> "um metro e sessenta e cinco"
+            return f"{cardinal(metros)} {singular if metros == 1 else plural} e {cardinal(int(fracao))}"
         um = not fracao and _valor(inteiro) == 1
         return f"{'menos ' if negativo else ''}{_decimal(inteiro, fracao)} {singular if um else plural}"
 

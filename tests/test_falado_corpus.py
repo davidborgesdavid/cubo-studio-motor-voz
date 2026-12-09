@@ -34,7 +34,7 @@ DEVE_VIRAR = [
     ("A IA VAI MUDAR SUA FRANQUIA.", "A i á vai mudar sua franquia."),
     ("Use IA no seu negócio.", "Use i á no seu negócio."),
     # número + unidade antes do dicionário; tb só em minúsculas
-    ("Disco de 5 TB.", "Disco de cinco teras."),
+    ("Disco de 5 TB.", "Disco de cinco terabytes."),
     ("Eu tb quero.", "Eu também quero."),
     # ° ordinal x grau, pela palavra seguinte
     ("Moramos no 5° andar.", "Moramos no quinto andar."),
@@ -144,6 +144,32 @@ DEVE_VIRAR = [
     ("Nível I, II e III.", "Nível um, dois e três."),
     ("FASE III CONCLUÍDA", "Fase três concluída."),
     ("No século XXI tudo mudou.", "No século vinte e um tudo mudou."),
+    # unidades depois de escala e fora da tabela antiga
+    ("Mais de 50 mil m² de área.", "Mais de cinquenta mil metros quadrados de área."),
+    ("Bateria de 5000 mAh.", "Bateria de cinco mil miliampères-hora."),
+    ("Plano de 300 Mb de internet.", "Plano de trezentos megabits de internet."),
+    ("Velocidade de 1 Gbps.", "Velocidade de um gigabit por segundo."),
+    ("Plano de 500 Mbps.", "Plano de quinhentos megabits por segundo."),
+    ("Celular com 128 GB.", "Celular com cento e vinte e oito gigas."),
+    ("Zero km.", "Zero quilômetro."),
+    ("O carro 0km.", "O carro zero quilômetro."),
+    ("Carro 0 km.", "Carro zero quilômetro."),
+    # hora como duração, metro com centímetros, zero hora
+    ("1h30 de aula.", "Uma hora e trinta de aula."),
+    ("O evento começa às 19h30.", "O evento começa às dezenove e trinta."),
+    ("Ela tem 1,65 m de altura.", "Ela tem um metro e sessenta e cinco de altura."),
+    ("Às 0h começa a promoção.", "Às zero hora começa a promoção."),
+    # algarismo por algarismo depois de senha, ramal, código, protocolo; disque/ligue com até 3 algarismos
+    ("Senha: 1234.", "Senha: um dois três quatro."),
+    ("Ramal 2045.", "Ramal dois zero quatro cinco."),
+    ("Use o código 4821 no caixa.", "Use o código quatro oito dois um no caixa."),
+    ("Ligue 190.", "Ligue um nove zero."),
+    ("Disque 100 agora.", "Disque um zero zero agora."),
+    ("Ligue 10 vezes.", "Ligue dez vezes."),
+    # moeda com o nome escrito depois não repete
+    ("Custa R$ 1 real.", "Custa um real."),
+    ("Custa R$ 50 reais.", "Custa cinquenta reais."),
+    ("Faturou R$ 2 milhões de reais.", "Faturou dois milhões de reais."),
 ]
 
 NAO_PODE_MUDAR = [
