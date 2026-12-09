@@ -7,7 +7,7 @@
 Casamento de termos: palavra inteira, sem diferenciar maiúsculas, a menos que o termo seja sigla toda em maiúsculas
 com vogal ("ROI", "IA", "TI": em minúsculas são palavras do português, "roi", "ia", "ti"). Sigla sem vogal ("CNPJ")
 casa também em minúsculas. Termo de uma palavra ganha o plural sozinho ("lead" -> "lide" também faz "leads" -> "lides")
-quando a pronúncia termina em vogal.
+quando nem o termo nem a pronúncia terminam em s, x ou z.
 """
 from __future__ import annotations
 
@@ -55,8 +55,9 @@ class Dicionario:
         for termo, falado in self.termos.items():
             self._registrar(termo, falado)
         for termo, falado in self.termos.items():  # plural automático só onde não há termo explícito
-            if (re.fullmatch(r"[^\W\d_]+", termo) and not termo.endswith("s") and " " not in falado
-                    and falado[-1:].lower() in "aeiouáéíóúâêôãõ" and not _sensivel(termo)):
+            if (re.fullmatch(r"[^\W\d_]+", termo) and not termo.lower().endswith(("s", "x", "z"))
+                    and " " not in falado and falado[-1:].isalpha()
+                    and not falado.lower().endswith(("s", "x", "z")) and not _sensivel(termo)):
                 plural = termo + "s"
                 if plural.casefold() not in self._insensiveis:
                     self._insensiveis[plural.casefold()] = falado + "s"
@@ -147,8 +148,10 @@ def validar_cliente(cliente: Any) -> str:
 def validar_termo(termo: Any) -> str:
     if not isinstance(termo, str) or not termo.strip():
         raise ErroDeJob("ENTRADA_INVALIDA", "termo precisa ser texto")
+    if not _sem_controle(termo):
+        raise ErroDeJob("ENTRADA_INVALIDA", "termo não pode ter quebra de linha nem caracteres de controle")
     termo = _chave(termo)
-    if len(termo) > MAX_TERMO or not _sem_controle(termo) or not any(c.isalnum() for c in termo):
+    if len(termo) > MAX_TERMO or not any(c.isalnum() for c in termo):
         raise ErroDeJob("ENTRADA_INVALIDA", f"termo precisa ter de 1 a {MAX_TERMO} caracteres, com letra ou número")
     return termo
 
@@ -156,9 +159,10 @@ def validar_termo(termo: Any) -> str:
 def validar_falar_como(falar_como: Any) -> str:
     if not isinstance(falar_como, str) or not falar_como.strip():
         raise ErroDeJob("ENTRADA_INVALIDA", "falar_como precisa ser texto (como a voz deve dizer o termo)")
+    if not _sem_controle(falar_como):
+        raise ErroDeJob("ENTRADA_INVALIDA", "falar_como não pode ter quebra de linha nem caracteres de controle")
     falar_como = _chave(falar_como)
-    if len(falar_como) > MAX_FALAR_COMO or not _sem_controle(falar_como) \
-            or not any(c.isalpha() for c in falar_como):
+    if len(falar_como) > MAX_FALAR_COMO or not any(c.isalpha() for c in falar_como):
         raise ErroDeJob("ENTRADA_INVALIDA", f"falar_como precisa ter de 1 a {MAX_FALAR_COMO} caracteres, com letras")
     return falar_como
 
