@@ -334,9 +334,12 @@ _SUBSTANTIVOS_COM_ROMANO = _LOGRADOUROS | {
 _ROM = r"[IVXL]+"
 _ROMANO_DE_SUBSTANTIVO = re.compile(
     rf"(?<![\w])([^\W\d_]+)\s+({_ROM}(?:\s*,\s*{_ROM})*(?:\s+(?i:e)\s+{_ROM})?)(?![\w])")
+_DIGITO_ANTES = re.compile(r"\d\s?$")
+_DE_MES = re.compile(rf"[ \t]*de\s+(?:{'|'.join(_MESES)})(?![\w])", re.IGNORECASE)
+_FIM_DE_UF = re.compile(r"[ \t]*(?:[.,;!?]|$|e\s)", re.MULTILINE)
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\U00002600-\U000027BF\U00002B00-\U00002BFF\U0001F1E6-\U0001F1FF"
                     "︎️‍⃣\U000E0020-\U000E007F⌀-⏿™®©]")
-_SETAS = re.compile(r"\s*(?:->|=>|[←-⇿])\s*")
+_SETAS = re.compile(r"[ \t]*(?:->|=>|[←-⇿])[ \t]*")
 _PROTEGIDO = re.compile("(.)")
 _URL = re.compile(
     r"(?<![\w@.])(?:(?:https?://)(?:www\.)?[\w-]+(?:\.[\w-]+)+|(?:www\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)*"
@@ -483,6 +486,10 @@ class _Normalizador:
         return Falado(texto=texto, substituicoes=substituicoes, avisos=avisos)
 
     def limpar(self, texto: str) -> str:
+        # espaço repetido e linha em branco repetida não mudam a fala; colapsar primeiro deixa as regras lineares
+        texto = re.sub(r"[ \t]{2,}", " ", texto)
+        texto = re.sub(r"[ \t]\n", "\n", texto)
+        texto = re.sub(r"\n{3,}", "\n\n", texto)
         texto = _SETAS.sub(", ", texto)
         texto = _EMOJI.sub(" ", texto)
         texto = re.sub(r"\*\*|__|`+|~~", "", texto)
@@ -564,7 +571,7 @@ class _Normalizador:
         chave = original.casefold()
         anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
         # "5 TB", "10 min": número + unidade fica para as regras de número
-        if original in _UNIDADES_MEDIDA and re.search(r"\d\s?$", texto[:m.start()]):
+        if original in _UNIDADES_MEDIDA and _DIGITO_ANTES.search(texto, max(0, m.start() - 2), m.start()):
             return False
         # texto gritado: "VAMOS IR", "VOCÊ IA" são verbos; sigla só com determinante antes ("O IR", "A IA"). Vale
         # também em trecho curto gritado no meio de texto normal ("VOU IR LÁ AMANHÃ.", "AI MEU DEUS.")
@@ -573,7 +580,7 @@ class _Normalizador:
         if chave == "case":  # "nosso case" (anglicismo) x "case com ela" (verbo casar)
             return anterior in _DETERMINANTES_MASCULINOS
         if chave == "ex.":  # "por ex.", "ex.: a loja", "(ex." x "meu ex. Ele mudou"
-            return anterior == "por" or texto[m.end():m.end() + 1] == ":" or texto[:m.start()].endswith("(")
+            return anterior == "por" or texto[m.end():m.end() + 1] == ":" or texto[m.start() - 1:m.start()] == "("
         return True
 
     def caixa_alta_em_volta(self, texto: str, inicio: int, fim: int) -> bool:
@@ -810,7 +817,7 @@ class _Normalizador:
         if not negativo and prox and prox.casefold() in _SUBSTANTIVOS_ORDINAIS:
             return ordinal(n, feminino=_eh_feminina(prox))
         if not negativo and n == 1 and prox and prox.casefold() == "de" \
-                and re.match(rf"\s*de\s+(?:{'|'.join(_MESES)})(?![\w])", texto[m.end():], re.IGNORECASE):
+                and _DE_MES.match(texto, m.end()):
             return "primeiro"  # "1° de maio"
         return f"{'menos ' if negativo else ''}{cardinal(n)} {'grau' if n == 1 else 'graus'}"
 
@@ -910,14 +917,14 @@ class _Normalizador:
         """UF vira o estado só com contexto de lugar ("em SP", "Goiânia, GO", "SC e PR"); sem contexto, só as que
         não são palavra nem sigla comum (SP, RJ, MG...). "Pokémon GO", "assessoria de PR", "com AC" ficam siglas."""
         uf = m.group(1)
-        antes = texto[:m.start()]
+        antes = texto[max(0, m.start() - JANELA):m.start()]  # janela: sem custo quadrático
         contexto = (re.search(r"(?:^|[\s(])(?:em|no|na|nos|nas|para|pra|pro|até|ao|à)\s+(?:(?:o|a)\s+)?$", antes,
                               re.IGNORECASE) is not None
                     or re.search(r"[A-ZÀ-Ý][^\W\d_]*,\s*$", antes) is not None
                     or _LISTA_DE_UFS.search(antes) is not None)
         if uf in _UFS_AMBIGUAS:
             ok = contexto and re.search(r"[A-ZÀ-Ý][a-zà-ÿ]+,\s*$", antes) is not None \
-                or (contexto and re.match(r"\s*(?:[.,;!?]|$|e\s)", texto[m.end():]) is not None)
+                or (contexto and _FIM_DE_UF.match(texto, m.end()) is not None)
         else:
             ok = contexto or (uf in _UFS_SEM_CONTEXTO and not self.gritando)
         return UFS[uf] if ok else None
@@ -967,13 +974,13 @@ class _Normalizador:
                         lambda m, _t: " por ")
         t = re.sub(r"\be/ou\b", "e ou", t)
         t = re.sub(r"(?<=\w)/(?=\w)", " ou ", t)
-        t = re.sub(r"\s*&\s*", " e ", t)
-        t = re.sub(r"\s*\+\s*", " mais ", t)
-        t = re.sub(r"\s*=\s*", " igual a ", t)
-        t = re.sub(r"\s*%", " por cento", t)
-        t = re.sub(r"~\s*", "cerca de ", t)
-        t = re.sub(r"\s+[—–-]\s+|\s*—\s*", ", ", t)
-        t = re.sub(r"\s*\|\s*", ", ", t)
+        t = re.sub(r"[ \t]*&[ \t]*", " e ", t)
+        t = re.sub(r"[ \t]*\+[ \t]*", " mais ", t)
+        t = re.sub(r"[ \t]*=[ \t]*", " igual a ", t)
+        t = re.sub(r"[ \t]*%", " por cento", t)
+        t = re.sub(r"~[ \t]*", "cerca de ", t)
+        t = re.sub(r"[ \t]+[—–-][ \t]+|[ \t]*—[ \t]*", ", ", t)
+        t = re.sub(r"[ \t]*\|[ \t]*", ", ", t)
         t = re.sub(r"(?<![\w])@(?![\w])", "arroba", t)
         t = re.sub(r"[*_#^\\<>{}\[\]]", " ", t)
         return t
@@ -1102,7 +1109,7 @@ _NUMERO_POR_EXTENSO = "|".join(_PALAVRAS_DE_NUMERO)
 _RESIDUOS = [
     # caractere invisível ou marcador interno que sobrou
     (re.compile("[\u00ad\u200b-\u200d\u2060\ufeff\ue000-\uf8ff]"), "", "caractere invisível"),
-    (re.compile(r"\s*\+\s*"), " ", "+"),
+    (re.compile(r"[ \t]*\+[ \t]*"), " ", "+"),
     # hífen grudado num número por extenso ("um-um", "zero-cento", "lote-cinco")
     (re.compile(rf"(?<=[^\W\d_])-(?=(?:{_NUMERO_POR_EXTENSO})(?![\w]))"), " ", "-"),
     # hífen solto no começo ou no fim da palavra ("pré- e pós-venda", "-algo")
