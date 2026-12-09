@@ -264,6 +264,10 @@ _EMAIL = re.compile(r"(?<![\w.@])[\w.+-]+@[\w-]+(?:\.[\w-]+)+(?<!\.)")
 _ARROBA = re.compile(r"(?<![\w@])@([A-Za-z0-9_](?:[A-Za-z0-9_.]*[A-Za-z0-9_])?)")
 _HASHTAG = re.compile(r"(?<![\w&#])#([^\W_][\w]*)")
 _LINHA_LISTA = re.compile(r"^[ \t]*[-•*▪►‣◦–—][ \t]+", re.MULTILINE)
+# "Brasil x Argentina": x minúsculo, com espaço, entre duas palavras de maiúscula inicial e mais de uma letra
+_VERSUS = re.compile(r"(?<![\w])([A-ZÀ-Ý][^\W\d_]+) x ([A-ZÀ-Ý][^\W\d_]+)(?![\w])")
+_ANTES_DE_X = {"raio", "raios", "geração", "modelo", "plano", "tipo", "fator", "versão", "série", "classe", "projeto",
+               "efeito", "linha", "item", "ponto"}
 _LINHA_NUMERADA = re.compile(r"^[ \t]*(\d{1,2})[.)][ \t]+", re.MULTILINE)
 
 
@@ -659,11 +663,18 @@ class _Normalizador:
 
     # -- símbolos e pausas --
 
+    @staticmethod
+    def versus(m: re.Match[str], _texto: str) -> str | None:
+        """'Brasil x Argentina': x minúsculo entre dois nomes com maiúscula; 'raio X', 'Geração X' ficam."""
+        if m.group(1).casefold() in _ANTES_DE_X:
+            return None
+        return f"{m.group(1)} versus {m.group(2)}"
+
     def simbolos(self, texto: str) -> str:
         t = texto
         t = re.sub(r"\betc\.(?=\s*$|\s+[A-ZÀ-Ý])", "et cétera.", t)
         t = self.trocar(re.compile(r"\betc\b\.?"), t, lambda m, _t: "et cétera")
-        t = self.trocar(re.compile(r"(?<=[^\W\d_])\s+[xX]\s+(?=[^\W\d_])"), t, lambda m, _t: " versus ")
+        t = self.trocar(_VERSUS, t, self.versus)
         t = self.trocar(re.compile(r"(?<![\w])(R\$|US\$|U\$)(?![\w])"), t,
                         lambda m, _t: "reais" if m.group(1) == "R$" else "dólares")
         t = self.trocar(re.compile(r"/(?=\s?(?:mês|mes|dia|ano|semana|hora|h|min|pessoa|unidade|cabeça)\b)"), t,
