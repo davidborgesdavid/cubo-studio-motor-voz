@@ -159,13 +159,16 @@ DEVE_VIRAR = [
     ("1h30 de aula.", "Uma hora e trinta de aula."),
     ("O evento começa às 19h30.", "O evento começa às dezenove e trinta."),
     ("Ela tem 1,65 m de altura.", "Ela tem um metro e sessenta e cinco de altura."),
-    ("Às 0h começa a promoção.", "Às zero hora começa a promoção."),
-    # algarismo por algarismo depois de senha, ramal, código, protocolo; disque/ligue com até 3 algarismos
+    ("Às 0h começa a promoção.", "À meia-noite começa a promoção."),
+    ("Delivery das 18h às 0h.", "Delivery das dezoito horas à meia-noite."),
+    ("Até 0h de hoje.", "Até meia-noite de hoje."),
+    # algarismo por algarismo depois de senha, ramal, código, protocolo; disque/ligue com 3 algarismos é cardinal
     ("Senha: 1234.", "Senha: um dois três quatro."),
     ("Ramal 2045.", "Ramal dois zero quatro cinco."),
     ("Use o código 4821 no caixa.", "Use o código quatro oito dois um no caixa."),
-    ("Ligue 190.", "Ligue um nove zero."),
-    ("Disque 100 agora.", "Disque um zero zero agora."),
+    ("Ligue 190.", "Ligue cento e noventa."),
+    ("Disque 100 agora.", "Disque cem agora."),
+    ("Ligue 190 ou 192.", "Ligue cento e noventa ou cento e noventa e dois."),
     ("Ligue 10 vezes.", "Ligue dez vezes."),
     # moeda com o nome escrito depois não repete
     ("Custa R$ 1 real.", "Custa um real."),
@@ -188,6 +191,48 @@ DEVE_VIRAR = [
     ("Siga #marketingdigital agora.", "Siga réxitégui márquetin digital agora."),
     ("Use #MarketingDigital.", "Use réxitégui márquetin digital."),
     ("Siga #postagem e #empreendedorismo.", "Siga réxitégui postagem e réxitégui empreendedorismo."),
+    # data com mês de 1 algarismo só com contexto forte; sem ele é fração
+    ("Evento dia 5/3 às 19h.", "Evento dia cinco de março às dezenove horas."),
+    ("Inscrições até 10/5.", "Inscrições até dez de maio."),
+    ("Promo válida de 1/4 a 30/4.", "Promo válida de primeiro de abril a trinta de abril."),
+    ("A partir de 5/3 abrimos.", "A partir de cinco de março abrimos."),
+    ("Comprou 1/4 da pizza.", "Comprou um quarto da pizza."),
+    ("Reduz até 1/3 do consumo.", "Reduz até um terço do consumo."),
+    ("De 1/3 a 2/3 do público.", "De um terço a dois terços do público."),
+    # "+" com espaço é soma; "+500" colado é "mais de"
+    ("Kit + 2 brindes.", "Kit mais dois brindes."),
+    ("R$ 500 + 10x de R$ 150.", "Quinhentos reais mais dez vezes de cento e cinquenta reais."),
+    ("1 + 1 = 2", "Um mais um igual a dois."),
+    ("+500 clientes.", "Mais de quinhentos clientes."),
+    # "MM" (maiúsculo) é milhão; moeda sem escala não engole letra colada
+    ("Faturamento de 1MM.", "Faturamento de um milhão."),
+    ("Faturou R$ 1MM.", "Faturou um milhão de reais."),
+    ("Peça de 5 mm.", "Peça de cinco milímetros."),
+    # " - " antes de número separa (endereço, placar); "menos" só com o hífen colado
+    ("Al. Santos, 1000 - 3º andar.", "Alameda Santos, mil, terceiro andar."),
+    ("Rua A, 100 - 2º andar.", "Rua A, cem, segundo andar."),
+    ("São 3 - 0.", "São três, zero."),
+    ("Ficou em -2 graus.", "Ficou em menos dois graus."),
+    # dias abreviados em minúsculas, com ponto, em lista
+    ("Aulas seg., qua. e sex. às 19h.", "Aulas segunda, quarta e sexta às dezenove horas."),
+    ("Plantão sáb. e dom. Venha!", "Plantão sábado e domingo. Venha!"),
+    # abreviações e termos do dicionário
+    ("Rod. Anhanguera, km 20.", "Rodovia Anhanguera, quilômetro vinte."),
+    ("Obs: traga documento.", "Observação: traga documento."),
+    ("Obs. traga documento.", "Observação traga documento."),
+    ("Loja em Maceió, AL.", "Loja em Maceió, Alagoas."),
+    ("Faça o follow-up hoje.", "Faça o fálou ápi hoje."),
+    ("Use o voucher na loja.", "Use o váucher na loja."),
+    ("Mande um direct.", "Mande um dairéct."),
+    ("Disponível para iOS.", "Disponível para ai ó ésse."),
+    ("O COO chegou.", "O cê ó ó chegou."),
+    ("Fale com o SAC.", "Fale com o sáqui."),
+    # lista de UFs com contexto de lugar vale para as ambíguas
+    ("Ele vai em SE e AL este mês.", "Ele vai em Sergipe e Alagoas este mês."),
+    # decimal ",5" em peso e medida é "e meio"
+    ("Pacote de 1,5 kg.", "Pacote de um quilo e meio."),
+    ("Faltam 2,5 km.", "Faltam dois quilômetros e meio."),
+    ("Leve 0,5 kg.", "Leve meio quilo."),
 ]
 
 NAO_PODE_MUDAR = [
@@ -228,6 +273,9 @@ NAO_PODE_MUDAR = [
     "Quero ter e qui sabe mais.",
     "Ela tem o dom de vender.",
     "Pokémon GO voltou.",
+    "Falei com o Rod ontem.",
+    "Ele vai ter. E depois?",
+    "Vou ao cinema em sex.",
 ]
 
 
