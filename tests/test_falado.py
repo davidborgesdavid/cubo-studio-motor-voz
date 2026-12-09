@@ -84,7 +84,8 @@ def test_porcentagem(texto, esperado):
 @pytest.mark.parametrize("texto,esperado", [
     ("Custa R$ 1.500.", "Custa mil e quinhentos reais."),
     ("Custa R$1.500,50.", "Custa mil e quinhentos reais e cinquenta centavos."),
-    ("Faturou R$ 14,5 mi.", "Faturou catorze vírgula cinco milhões de reais."),
+    ("Faturou R$ 14,5 mi.", "Faturou catorze milhões e meio de reais."),
+    ("Faturou R$ 14,7 mi.", "Faturou catorze milhões e setecentos mil reais."),
     ("Faturou R$ 1 mi.", "Faturou um milhão de reais."),
     ("Faturou R$ 2 bi.", "Faturou dois bilhões de reais."),
     ("Faturou R$ 3 milhões.", "Faturou três milhões de reais."),
@@ -291,7 +292,7 @@ def test_marcadores_de_lista_viram_pausa():
 
 
 def test_lista_numerada():
-    assert falado("1. Planeje\n2. Execute") == "Um, Planeje.\nDois, Execute."
+    assert falado("1. Planeje\n2. Execute") == "Um, planeje.\nDois, execute."
 
 
 def test_markdown_some():
@@ -330,8 +331,8 @@ def test_texto_sem_dicionario_usa_so_regras():
 
 def test_exemplo_completo():
     texto = "Em 07/12, às 15h, a ABF mostrou R$ 14,5 mi em leads de SP."
-    assert falado(texto) == ("Em sete de dezembro, às quinze horas, a á bê éfe mostrou catorze vírgula cinco "
-                             "milhões de reais em lides de São Paulo.")
+    assert falado(texto) == ("Em sete de dezembro, às quinze horas, a á bê éfe mostrou catorze milhões e meio "
+                             "de reais em lides de São Paulo.")
 
 
 @pytest.mark.parametrize("texto,esperado", [

@@ -68,6 +68,13 @@ DEVE_VIRAR = [
     ("Temos 1,2 mi seguidores.", "Temos um milhão e duzentos mil seguidores."),
     ("Faturou R$ 1,2 mi.", "Faturou um milhão e duzentos mil reais."),
     ("Captamos R$ 1,2 bi.", "Captamos um bilhão e duzentos milhões de reais."),
+    ("Temos 1,2 mi de seguidores.", "Temos um milhão e duzentos mil seguidores."),
+    ("Faturou R$ 0,5 mi.", "Faturou meio milhão de reais."),
+    ("Saldo de R$ -50,00.", "Saldo de menos cinquenta reais."),
+    ("Peças de 10-15 cm.", "Peças de dez a quinze centímetros."),
+    ("Entre 9h-18h.", "Entre nove e dezoito horas."),
+    ("Dia 1° de maio.", "Dia primeiro de maio."),
+    ("Fez -3° ontem.", "Fez menos três graus ontem."),
     # siglas longas impronunciáveis são soletradas
     ("O BNDES aprovou.", "O bê ene dê é ésse aprovou."),
     # letras soltas em texto gritado

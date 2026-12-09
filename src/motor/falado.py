@@ -126,7 +126,10 @@ def ordinal(n: int, feminino: bool = False) -> str:
 
 
 def _valor(inteiro: str) -> int:
-    return int(inteiro.replace(".", ""))
+    """'1.500' -> 1500. Mais de 15 algarismos: devolve 10**15 sem int() (o int() quebra acima de 4300 algarismos);
+    quem lê o número usa _numero, que lê algarismo por algarismo."""
+    limpo = inteiro.replace(".", "")
+    return int(limpo) if len(limpo) <= 15 else 10 ** 15
 
 
 def _decimal(inteiro: str, fracao: str | None, feminino: bool = False, separador: str = "vírgula") -> str:
@@ -148,7 +151,7 @@ def _decimal(inteiro: str, fracao: str | None, feminino: bool = False, separador
 def _numero(inteiro: str, feminino: bool = False) -> str:
     """Inteiro escrito ('1.500', '007', '2026') por extenso; zero à esquerda é lido algarismo por algarismo."""
     limpo = inteiro.replace(".", "")
-    if len(limpo) > 1 and limpo.startswith("0"):
+    if len(limpo) > 15 or len(limpo) > 1 and limpo.startswith("0"):  # > 15: sem int() (limite de 4300 algarismos)
         return digitos(limpo)
     return cardinal(int(limpo), feminino)
 
@@ -168,7 +171,7 @@ _FEMININOS = {
     "vez", "vezes", "mulher", "mulheres", "cor", "cores", "flor", "flores", "dor", "dores", "mão", "mãos", "lei", "leis",
     "noite", "noites", "tarde", "tardes", "parte", "partes", "fase", "fases", "base", "bases", "frase", "frases",
     "rede", "redes", "sede", "sedes", "classe", "classes", "chave", "chaves", "gente", "ordem", "ordens", "hora",
-    "horas", "nuvem", "árvore", "árvores", "fonte", "fontes", "onda", "ondas", "edição", "edições",
+    "horas", "nuvem", "árvore", "árvores", "fonte", "fontes", "onda", "ondas", "edição", "edições", "série", "séries",
 }
 _FEMININOS_SUFIXOS = ("ção", "ções", "são", "sões", "dade", "dades", "gem", "gens", "tude", "tudes", "agem")
 
@@ -267,7 +270,9 @@ SUBLINHADO = "ânderláine"
 
 # ---- padrões ---------------------------------------------------------------------------------------------------
 
-_NUM = r"\d{1,3}(?:\.\d{3})+|\d+"
+# até 15 algarismos (acima disso é código, lido algarismo por algarismo pela regra da sobra)
+_NUM = r"(?:\d{1,3}(?:\.\d{3})+|\d{1,15})(?!\d)"
+_MENOS = r"(?:(?<![^\s(\[])([-−]\s?))?"  # sinal negativo no começo da palavra: "-R$ 2.000", "-5°C"
 _ANTES = r"(?<![\w.,/])"  # o número começa aqui (não é pedaço de outro número ou palavra)
 _DEPOIS = r"(?![\w]|[.,]\d)"
 
@@ -287,7 +292,23 @@ _LINHA_LISTA = re.compile(r"^[ \t]*[-•*▪►‣◦–—][ \t]+", re.MULTILIN
 _VERSUS = re.compile(r"(?<![\w])([A-ZÀ-Ý][^\W\d_]+) x ([A-ZÀ-Ý][^\W\d_]+)(?![\w])")
 _ANTES_DE_X = {"raio", "raios", "geração", "modelo", "plano", "tipo", "fator", "versão", "série", "classe", "projeto",
                "efeito", "linha", "item", "ponto"}
-_LINHA_NUMERADA = re.compile(r"^[ \t]*(\d{1,2})[.)][ \t]+", re.MULTILINE)
+_LINHA_NUMERADA = re.compile(r"^[ \t]*(\d{1,2})[.)][ \t]+(?:([A-ZÀ-Ý])(?=[a-zà-ÿ]))?", re.MULTILINE)
+_INVISIVEIS = re.compile("[­​‌⁠﻿]")
+# "5° andar" é ordinal; "30°", "30° de temperatura" são graus
+_SUBSTANTIVOS_ORDINAIS = {
+    "andar", "andares", "lugar", "ano", "dia", "edição", "colocado", "colocada", "colocação", "série", "período",
+    "semestre", "trimestre", "bimestre", "mês", "ciclo", "turno", "aniversário", "mandato", "distrito", "ofício",
+    "cartório", "piso", "pavimento", "etapa", "fase", "rodada", "capítulo", "volume", "lote", "passo", "encontro",
+    "congresso", "seminário", "festival", "evento", "prêmio", "posição", "vez", "geração", "unidade", "loja",
+    "franquia", "região", "classe", "nível", "módulo", "bloco", "setor", "temporada", "semana", "aula", "grupo",
+    "time", "batalhão", "vara", "tabelionato", "juizado", "sargento", "tenente", "secretário", "vice", "item",
+}
+_DIAS_DA_SEMANA = {"seg": "segunda", "ter": "terça", "qua": "quarta", "qui": "quinta", "sex": "sexta",
+                   "sáb": "sábado", "sab": "sábado", "dom": "domingo"}
+_DIA = r"(seg|ter|qua|qui|sex|s[áa]b|dom)"
+_DIAS = re.compile(rf"(?<![\w]){_DIA}\.?(?:\s*[-–]\s*|\s+(a|à|até)\s+){_DIA}\.?(?![\w])", re.IGNORECASE)
+_PREPOSICOES = {"em", "por", "com", "para", "pra", "a", "até", "sem", "após", "desde", "durante", "cerca", "há",
+                "de", "do", "da", "dos", "das", "no", "na", "nos", "nas", "ao", "aos", "pelo", "pela", "entre"}
 
 
 @dataclass
@@ -326,7 +347,7 @@ class _Normalizador:
             self.trocas.append((original, falado))
 
     def proxima_palavra(self, texto: str, pos: int) -> str | None:
-        m = re.match(r"\s*(?:(.)|([^\W\d_]+))", texto[pos:])
+        m = re.match(r"[ \t]*(?:(.)|([^\W\d_]+))", texto[pos:])
         if not m:
             return None
         if m.group(1):
@@ -362,6 +383,7 @@ class _Normalizador:
     def normalizar(self, texto: str) -> Falado:
         texto = unicodedata.normalize("NFC", texto)
         texto = re.sub("[-]", "", texto)
+        texto = _INVISIVEIS.sub("", texto)  # hífen suave, espaço de largura zero, BOM
         texto = texto.replace("\r\n", "\n").replace("\r", "\n")
         texto = self.limpar(texto)
         self.gritando = _gritando(texto)
@@ -369,6 +391,8 @@ class _Normalizador:
         texto = self.trocar(_URL, texto, lambda m, _t: self.url(m.group(0)), proteger=True)
         texto = self.trocar(_ARROBA, texto, lambda m, _t: "arroba " + _quebrar(m.group(1), SUBLINHADO))
         texto = self.trocar(_HASHTAG, texto, self.hashtag)
+        texto = self.trocar(_DIAS, texto, lambda m, _t: f"{_dia(m.group(1))} {m.group(2) or 'a'} {_dia(m.group(3))}",
+                            proteger=True)
         if self.dicionario is not None:
             texto = self.aplicar_dicionario(texto)
         texto = self.trocar(_UF_ANTES_DE_NUMERO, texto, self.sigla_seguida_de_numero, proteger=True)
@@ -395,7 +419,9 @@ class _Normalizador:
         texto = re.sub(r"(?<![\w*])[*_]([^*_\n]+)[*_](?![\w*])", r"\1", texto)
         texto = re.sub(r"^[ \t]*#{1,6}[ \t]+", "", texto, flags=re.MULTILINE)
         texto = _LINHA_LISTA.sub("", texto)
-        texto = _LINHA_NUMERADA.sub(lambda m: cardinal(int(m.group(1))).capitalize() + ", ", texto)
+        # "1. Escolha" -> "Um, escolha" (depois da vírgula a frase continua)
+        texto = _LINHA_NUMERADA.sub(lambda m: cardinal(int(m.group(1))).capitalize() + ", "
+                                    + (m.group(2) or "").lower(), texto)
         return re.sub(r"[ \t]{2,}", " ", texto)
 
     def email(self, email: str) -> str:
@@ -489,44 +515,58 @@ class _Normalizador:
                         lambda m, _t: _grupos_de_digitos(m.group(0)))
         t = self.trocar(re.compile(r"(?<![\w.,/-])\d{5}-\d{3}(?![\d-])"), t,
                         lambda m, _t: _grupos_de_digitos(m.group(0)))
+        # 0800/0300/0500 em três grupos ("0800 777 1234", "0800-123-4567"): algarismo por algarismo, grupo a grupo
+        t = self.trocar(re.compile(r"(?<![\w.,/-])(0[358]00)[-\s.]?(\d{3,4})[-\s.]?(\d{4})(?![\d-])"), t,
+                        lambda m, _t: ", ".join(digitos(g, meia=True) for g in m.groups()))
         t = self.trocar(re.compile(
             r"(?<![\w.,/])(?:\+\s?(\d{2})\s?)?(?:\((\d{2})\)\s?|(\d{2})\s)(\d{4,5})[-\s]?(\d{4})(?![\d-])"), t,
             self.telefone)
         t = self.trocar(re.compile(r"(?<![\w.,/-])()()()(9\d{4})-(\d{4})(?![\d-])"), t, self.telefone)
+        # "3.000+ unidades" -> "+3.000 unidades" -> "mais de três mil unidades"
+        t = re.sub(rf"{_ANTES}({_NUM}(?:,\d+)?)\+(?![\w+])", r"+\1", t)
         t = self.trocar(re.compile(r"(?<![\w])\+\s?(?=\d)"), t, lambda m, _t: "mais de ")
         t = self.trocar(re.compile(r"(?<![\w.,/])(\d{1,2})/(\d{1,2})(?:/(\d{4}|\d{2}))?(?![\w/])"), t, self.data)
         t = self.trocar(re.compile(r"(?<![\w.,/])(\d{1,2})\.(\d{1,2})\.(\d{4})(?![\w.])"), t, self.data)
-        t = self.trocar(re.compile(r"(?<![\w.,/])(\d+)/(\d+)(?![\w/])"), t, self.fracao)
+        t = self.trocar(re.compile(r"(?<![\w.,/])(\d{1,9})/(\d{1,9})(?![\w/])"), t, self.fracao)
+        # "9h-18h", "8h30-18h", "9-18h": intervalo de horas
+        t = self.trocar(re.compile(r"(?<![\w.,:])(\d{1,2})(?:h(\d{2})?|:(\d{2}))?\s?[-–]\s?"
+                                   r"(\d{1,2})(?:h(\d{2})?|:(\d{2}))(?![\w:])"), t, self.intervalo_de_horas)
         t = self.trocar(re.compile(r"(?<![\w.,:])(\d{1,2})(?:h|:)(\d{2})(?:\s?min)?(?![\w:])"), t, self.hora_minuto)
-        t = self.trocar(re.compile(r"(?<![\w.,])(\d+)\s?(?:h|hrs?)(?![\w])"), t, self.horas)
+        t = self.trocar(re.compile(r"(?<![\w.,])(\d{1,4})\s?(?:h|hrs?)(?![\w])"), t, self.horas)
+        # "km 23" (marco da rodovia)
+        t = self.trocar(re.compile(r"(?<![\w])(?<!\d\s)km\.?\s?(\d{1,4})(?![\w]|[.,]\d)"), t,
+                        lambda m, _t: f"quilômetro {_numero(m.group(1))}")
+        sufixos = "|".join(sorted(_ESCALA_SUFIXO, key=len, reverse=True))
         t = self.trocar(re.compile(
-            rf"(R\$|US\$|U\$|€|£)\s?(-\s?)?({_NUM})(?:,(\d+))?(?:\s?({'|'.join(_ESCALA_SUFIXO)})(?![\w]))?"), t,
-            self.moeda)
-        t = self.trocar(re.compile(rf"(?<![\w.,\-/])(\d{{1,4}})\s?[-–]\s?(\d{{1,4}})(?![\w]|[.,]\d|[-–/]\d)"), t,
-                        self.intervalo)
+            rf"{_MENOS}(R\$|US\$|U\$|€|£)\s?(-\s?)?({_NUM})(?:,(\d+)|\.(\d{{2}})(?!\d))?"
+            rf"(?:\s?({sufixos})(?![\w]))?"), t, self.moeda)
+        unidades = "|".join(re.escape(u) for u in sorted(_UNIDADES_MEDIDA, key=len, reverse=True))
+        t = self.trocar(re.compile(rf"(?<![\w.,\-/])(\d{{1,4}})\s?[-–]\s?(\d{{1,4}})"
+                                   rf"(?:\s?({unidades})(?![\w²³])|(?![\w]|[.,]\d|[-–/]\d))"), t, self.intervalo)
         t = self.trocar(re.compile(r"(?<![\w.,/-])(\d{4})-(\d{4})(?![\d-])"), t,
                         lambda m, _t: f"{digitos(m.group(1), meia=True)}, {digitos(m.group(2), meia=True)}")
         t = self.trocar(re.compile(rf"{_ANTES}(-\s?)?({_NUM})(?:,(\d+))?\s?%"), t,
                         lambda m, _t: ("menos " if m.group(1) else "") + _decimal(m.group(2), m.group(3))
                         + " por cento")
-        t = self.trocar(re.compile(r"(?<![\w.,])(\d{1,4})\.?\s?([ºª]|°(?!\s?[CF]))"), t, self.ordinal)
-        t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX]\s?({_NUM})(?![\w])"), t,
-                        lambda m, _t: f"{_decimal(m.group(1), m.group(2))} por {_numero(m.group(3))}")
+        t = self.trocar(re.compile(rf"{_MENOS}(?<![\w.,])(\d{{1,4}})\.?\s?([ºª]|°(?!\s?[CF]))"), t, self.ordinal)
+        # "10 x 15 cm", "1920x1080"
+        t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX]\s?({_NUM})(?:,(\d+))?"
+                                   rf"(?:\s?({unidades})(?![\w²³])|(?![\w]))"), t, self.dimensoes)
         t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?[xX](?![\w])"), t, self.vezes)
-        sufixos = "|".join(sorted(_ESCALA_SUFIXO, key=len, reverse=True))
-        t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({sufixos})(?![\w])"), t, self.escala)
-        unidades = "|".join(re.escape(u) for u in sorted(_UNIDADES_MEDIDA, key=len, reverse=True))
-        t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({unidades})(?![\w²³])"), t, self.unidade)
-        t = self.trocar(re.compile(r"(?<![\w.,])(\d+)([A-Z]{1,3})(?![\w])"), t,
+        t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?\s?({sufixos})(?![\w])(?:\s+(de)(?=\s))?"), t,
+                        self.escala)
+        t = self.trocar(re.compile(rf"{_MENOS}{_ANTES}({_NUM})(?:,(\d+))?\s?({unidades})(?![\w²³])"), t,
+                        self.unidade)
+        t = self.trocar(re.compile(r"(?<![\w.,])(\d{1,15})([A-Z]{1,3})(?![\w])"), t,
                         lambda m, _t: f"{_numero(m.group(1))} {soletrar(m.group(2))}")
-        t = self.trocar(re.compile(r"(?<![\w.,])([A-Z]{1,3})(\d+)(?![\w])"), t,
+        t = self.trocar(re.compile(r"(?<![\w.,])([A-Z]{1,3})(\d{1,15})(?![\w])"), t,
                         lambda m, _t: f"{soletrar(m.group(1))} {_numero(m.group(2))}")
-        t = self.trocar(re.compile(r"(?<![\w.,])(\d+)\.(\d{1,2})(?![\d]|\.\d)"), t,
+        t = self.trocar(re.compile(r"(?<![\w.,])(\d{1,15})\.(\d{1,2})(?![\d]|\.\d)"), t,
                         lambda m, _t: _decimal(m.group(1), m.group(2), separador="ponto"))
         t = self.trocar(re.compile(r"(?:^|(?<=[\s(\[]))-\s?(?=\d)", re.MULTILINE), t, lambda m, _t: "menos ")
         t = re.sub(r"(?<=[^\W\d_])-(?=\d)", " ", t)  # "COVID-19" -> "COVID 19"
         t = self.trocar(re.compile(rf"{_ANTES}({_NUM})(?:,(\d+))?{_DEPOIS}"), t, self.cardinal_solto)
-        # sobra (algarismo grudado em letra minúscula, ex.: "covid19"): lê assim mesmo
+        # sobra (algarismo grudado em letra minúscula, ex.: "covid19"; código com mais de 15 algarismos): lê assim mesmo
         t = self.trocar(re.compile(r"\d+"), t, lambda m, _t: f" {_numero(m.group(0))} ")
         return t
 
@@ -560,6 +600,27 @@ class _Normalizador:
         a, b = int(m.group(1)), int(m.group(2))
         return _FRACOES.get((a, b)) or f"{_numero(m.group(1))} por {_numero(m.group(2))}"
 
+    def intervalo_de_horas(self, m: re.Match[str], texto: str) -> str | None:
+        """'9h-18h' -> 'das nove às dezoito horas'; depois de 'das'/'de', sem repetir; 'entre' -> 'e'."""
+        h1, m1a, m1b, h2, m2a, m2b = m.groups()
+        ha, hb = int(h1), int(h2)
+        mia, mib = int(m1a or m1b or 0), int(m2a or m2b or 0)
+        if ha > 24 or hb > 24 or mia > 59 or mib > 59:
+            return None
+
+        def fala(h: int, mi: int) -> str:
+            base = cardinal(h, feminino=True)
+            return f"{base} e {cardinal(mi)}" if mi else base
+
+        fim = fala(hb, mib) + ("" if mib else (" hora" if hb == 1 else " horas"))
+        anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
+        if anterior == "entre":
+            return f"{fala(ha, mia)} e {fim}"
+        meio = f"{fala(ha, mia)} {'à' if hb == 1 else 'às'} {fim}"
+        if anterior in ("das", "da", "de", "desde"):
+            return meio
+        return f"{'da' if ha == 1 else 'das'} {meio}"
+
     def hora_minuto(self, m: re.Match[str], _texto: str) -> str | None:
         h, mi = int(m.group(1)), int(m.group(2))
         if h > 24 or mi > 59:
@@ -573,19 +634,16 @@ class _Normalizador:
         return f"{_numero(m.group(1), feminino=True)} {'hora' if n == 1 else 'horas'}"
 
     def moeda(self, m: re.Match[str], texto: str) -> str:
-        simbolo, negativo, inteiro, fracao, sufixo = m.groups()
+        menos1, simbolo, menos2, inteiro, fracao_virgula, fracao_ponto, sufixo = m.groups()
+        fracao = fracao_virgula or fracao_ponto  # "R$ 1.50": ponto com dois algarismos é decimal
         singular, plural, fem = _MOEDAS[simbolo]
-        menos = "menos " if negativo else ""
+        menos = "menos " if (menos1 or menos2) else ""
         if sufixo:
-            esc_sing, esc_plural, fator = _ESCALA_SUFIXO[sufixo]
-            if fator == 1000:
-                valor = _valor_decimal(inteiro, fracao) * 1000
-                if valor == int(valor):
-                    return f"{menos}{_com_de(cardinal(int(valor), fem))} {plural}"
-                return f"{menos}{_decimal(inteiro, fracao)} mil {plural}"
-            esc = esc_sing if _valor(inteiro) == 1 else esc_plural
-            return f"{menos}{_decimal(inteiro, fracao)} {esc} de {plural}"
+            falado = _com_escala(inteiro, fracao, sufixo, fem)
+            return f"{menos}{_com_de(falado)} {plural}"
         reais = _valor(inteiro)
+        if reais >= 10 ** 15:
+            return f"{menos}{_numero(inteiro)} {plural}"
         if fracao and len(fracao) > 2:
             return f"{menos}{_decimal(inteiro, fracao)} {plural}"
         centavos = int(fracao.ljust(2, "0")) if fracao else 0
@@ -597,7 +655,7 @@ class _Normalizador:
         return menos + " e ".join(partes)
 
     def intervalo(self, m: re.Match[str], texto: str) -> str | None:
-        a, b = m.group(1), m.group(2)
+        a, b, unidade = m.groups()
         va, vb = int(a), int(b)
         if va >= vb:
             return None
@@ -606,17 +664,33 @@ class _Normalizador:
         fem = _eh_feminina(self.proxima_palavra(texto, m.end()))
         anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
         fa, fb = _numero(a, fem), _numero(b, fem)
+        sufixo = f" {_UNIDADES_MEDIDA[unidade][1]}" if unidade else ""  # "10-15 cm" -> "... centímetros"
         if anterior == "entre":
-            return f"{fa} e {fb}"
-        if anterior in ("de", "dos", "das"):
-            return f"{fa} a {fb}"
-        return f"de {fa} a {fb}"
+            return f"{fa} e {fb}{sufixo}"
+        if anterior in _PREPOSICOES:  # "em 12-18 meses" -> "em doze a dezoito meses" (sem "em de")
+            return f"{fa} a {fb}{sufixo}"
+        return f"de {fa} a {fb}{sufixo}"
 
-    def ordinal(self, m: re.Match[str], _texto: str) -> str | None:
-        n, marca = int(m.group(1)), m.group(2)
-        if marca == "°" and n > 3:
-            return f"{cardinal(n)} graus"
-        return ordinal(n, feminino=marca == "ª")
+    def ordinal(self, m: re.Match[str], texto: str) -> str | None:
+        """º/ª são ordinais; ° é ordinal antes de substantivo ("5° andar") e grau no resto ("30°", "-5°")."""
+        negativo, n, marca = m.group(1), int(m.group(2)), m.group(3)
+        if marca != "°":
+            return ("menos " if negativo else "") + ordinal(n, feminino=marca == "ª")
+        prox = self.proxima_palavra(texto, m.end())
+        if not negativo and prox and prox.casefold() in _SUBSTANTIVOS_ORDINAIS:
+            return ordinal(n, feminino=_eh_feminina(prox))
+        if not negativo and n == 1 and prox and prox.casefold() == "de" \
+                and re.match(rf"\s*de\s+(?:{'|'.join(_MESES)})(?![\w])", texto[m.end():], re.IGNORECASE):
+            return "primeiro"  # "1° de maio"
+        return f"{'menos ' if negativo else ''}{cardinal(n)} {'grau' if n == 1 else 'graus'}"
+
+    def dimensoes(self, m: re.Match[str], _texto: str) -> str:
+        a, fa, b, fb, unidade = m.groups()
+        falado = f"{_decimal(a, fa)} por {_decimal(b, fb)}"
+        if unidade:
+            singular, plural = _UNIDADES_MEDIDA[unidade]
+            falado += f" {singular if not fb and _valor(b) == 1 else plural}"
+        return falado
 
     def vezes(self, m: re.Match[str], _texto: str) -> str:
         inteiro, fracao = m.group(1), m.group(2)
@@ -625,24 +699,20 @@ class _Normalizador:
         return f"{_decimal(inteiro, fracao, feminino=True)} vezes"
 
     def escala(self, m: re.Match[str], texto: str) -> str:
-        inteiro, fracao, sufixo = m.groups()
-        singular, plural, fator = _ESCALA_SUFIXO[sufixo]
-        prox = self.proxima_palavra(texto, m.end())
-        if fator == 1000:
-            valor = _valor_decimal(inteiro, fracao) * 1000
-            if valor == int(valor):
-                return cardinal(int(valor), _eh_feminina(prox))
-            return f"{_decimal(inteiro, fracao)} mil"
-        falado = f"{_decimal(inteiro, fracao)} {singular if _valor(inteiro) == 1 and not fracao else plural}"
-        if prox and prox.casefold() not in _PALAVRAS_DE_LIGACAO:
+        """'10 mi seguidores' -> 'dez milhões de seguidores'; '1,2 mi de seguidores' -> 'um milhão e duzentos mil
+        seguidores' (o "de" escrito só fica quando o número fecha em milhão ou "e meio")."""
+        inteiro, fracao, sufixo, de = m.groups()
+        prox = self.proxima_palavra(texto, m.end())  # depois do "de", se houver
+        falado = _com_escala(inteiro, fracao, sufixo, _eh_feminina(prox))
+        if _redondo(falado) and (de or prox and prox.casefold() not in _PALAVRAS_DE_LIGACAO):
             falado += " de"
         return falado
 
     def unidade(self, m: re.Match[str], _texto: str) -> str:
-        inteiro, fracao, unidade = m.groups()
+        negativo, inteiro, fracao, unidade = m.groups()
         singular, plural = _UNIDADES_MEDIDA[unidade]
         um = not fracao and _valor(inteiro) == 1
-        return f"{_decimal(inteiro, fracao)} {singular if um else plural}"
+        return f"{'menos ' if negativo else ''}{_decimal(inteiro, fracao)} {singular if um else plural}"
 
     def cardinal_solto(self, m: re.Match[str], texto: str) -> str:
         inteiro, fracao = m.group(1), m.group(2)
@@ -759,6 +829,11 @@ def _soletrar_sigla(sigla: str) -> bool:
     return len(s) <= 4 and not _PRONUNCIAVEL.fullmatch(s)
 
 
+def _dia(abreviado: str) -> str:
+    """'seg' -> 'segunda', 'SÁB' -> 'sábado'."""
+    return _DIAS_DA_SEMANA[abreviado.casefold()]
+
+
 def _nome_proprio(palavra: str | None) -> bool:
     """'Campinas', 'Expo': maiúscula inicial e alguma minúscula depois (não 'AC', não 'assessoria')."""
     return bool(palavra) and palavra[0].isupper() and any(c.islower() for c in palavra[1:])
@@ -787,13 +862,30 @@ def _grupos_de_digitos(texto: str) -> str:
     return ", ".join(digitos(g) for g in re.split(r"[.\-/\s]", texto) if g)
 
 
-def _valor_decimal(inteiro: str, fracao: str | None) -> float:
-    return float(Decimal(f"{_valor(inteiro)}.{fracao or '0'}"))
+def _redondo(falado: str) -> bool:
+    """Termina em milhão/bilhão ou em "e meio": pede "de" antes do substantivo ("um milhão e meio de reais")."""
+    return re.search(r"(?:lh(?:ão|ões)|meio)$", falado) is not None
 
 
 def _com_de(falado: str) -> str:
     """'um milhão' + reais -> 'um milhão de' (redondo em milhão/bilhão leva 'de')."""
-    return falado + " de" if re.search(r"lh(?:ão|ões)$", falado) else falado
+    return falado + " de" if _redondo(falado) else falado
+
+
+def _com_escala(inteiro: str, fracao: str | None, sufixo: str, feminino: bool = False) -> str:
+    """Número com escala ("mil", "mi", "bi"), igual na moeda e fora dela: '1,5' mi -> 'um milhão e meio';
+    '1,2' mi -> 'um milhão e duzentos mil'; '1,2' bi -> 'um bilhão e duzentos milhões'; '2,5' mil -> 'dois mil e
+    quinhentos'. Valor que não fecha em inteiro cai na leitura com vírgula."""
+    singular, plural, fator = _ESCALA_SUFIXO[sufixo]
+    base = _valor(inteiro)
+    if base >= 10 ** 15:
+        return f"{_numero(inteiro)} {plural}"
+    if fracao and fator >= 10 ** 6 and Decimal("0." + fracao) == Decimal("0.5"):
+        return f"meio {singular}" if base == 0 else f"{cardinal(base)} {singular if base == 1 else plural} e meio"
+    valor = Decimal(f"{base}.{fracao or '0'}") * fator
+    if valor == valor.to_integral_value() and valor < 10 ** 15:
+        return cardinal(int(valor), feminino)
+    return f"{_decimal(inteiro, fracao)} {singular if base == 1 and not fracao else plural}"
 
 
 def _romano(texto: str) -> int | None:
