@@ -6,7 +6,9 @@
 
 Casamento de termos: palavra inteira, sem diferenciar maiúsculas, a menos que o termo seja sigla toda em maiúsculas
 com vogal ("ROI", "IA", "TI": em minúsculas são palavras do português, "roi", "ia", "ti"). Sigla sem vogal ("CNPJ")
-casa também em minúsculas. Termo de uma palavra ganha o plural sozinho ("lead" -> "lide" também faz "leads" -> "lides")
+casa também em minúsculas. Abreviação em minúsculas sem vogal ("tb", "vc") não casa escrita toda em maiúsculas
+("TB" é terabyte). O normalizador ainda confere o contexto de alguns termos (ver `contexto_do_termo` em falado.py:
+unidade depois de número, sigla-palavra em texto gritado, "case", "ex."). Termo de uma palavra ganha o plural sozinho ("lead" -> "lide" também faz "leads" -> "lides")
 quando nem o termo nem a pronúncia terminam em s, x ou z.
 """
 from __future__ import annotations
@@ -37,6 +39,16 @@ def _sensivel(termo: str) -> bool:
     return bool(letras) and all(c.isupper() for c in letras) and any(c in _VOGAIS for c in letras)
 
 
+def _so_minusculas(termo: str) -> bool:
+    letras = [c for c in termo if c.isalpha()]
+    return len(letras) >= 2 and all(c.islower() for c in letras) and not any(c.upper() in _VOGAIS for c in letras)
+
+
+def _toda_maiuscula(texto: str) -> bool:
+    letras = [c for c in texto if c.isalpha()]
+    return len(letras) >= 2 and all(c.isupper() for c in letras)
+
+
 def _chave(termo: str) -> str:
     return re.sub(r"\s+", " ", termo.strip())
 
@@ -52,6 +64,8 @@ class Dicionario:
             termo = _chave(termo)
             if termo and falado:
                 self.termos[termo] = falado
+        # abreviação em minúsculas sem vogal ("tb", "vc", "msg"): não casa escrita toda em maiúsculas
+        self._so_minusculas = {t.casefold() for t in self.termos if _so_minusculas(t)}
         for termo, falado in self.termos.items():
             self._registrar(termo, falado)
         for termo, falado in self.termos.items():  # plural automático só onde não há termo explícito
@@ -83,6 +97,8 @@ class Dicionario:
         chave = _chave(texto)
         if chave in self._sensiveis:
             return self._sensiveis[chave]
+        if chave.casefold() in self._so_minusculas and _toda_maiuscula(chave):
+            return None  # "tb" é também, "TB" é terabyte
         return self._insensiveis.get(chave.casefold())
 
 

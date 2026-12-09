@@ -189,6 +189,19 @@ def _eh_feminina(palavra: str | None) -> bool:
 _PALAVRAS_DE_LIGACAO = {"de", "do", "da", "dos", "das", "e", "em", "no", "na", "nos", "nas", "a", "o", "os", "as", "ao",
                         "à", "para", "pra", "por", "com", "sem", "que", "ou", "já", "foi", "é", "são", "só", "até"}
 
+_DETERMINANTES_MASCULINOS = {"o", "os", "um", "uns", "do", "dos", "no", "nos", "ao", "aos", "pelo", "pelos", "num",
+                             "seu", "seus", "meu", "meus", "nosso", "nossos", "esse", "esses", "este", "estes",
+                             "aquele", "desse", "deste", "nesse", "neste", "cada", "outro", "novo", "melhor", "grande",
+                             "primeiro", "último", "próximo", "mesmo", "todo", "qualquer", "nenhum", "algum", "bom"}
+_DETERMINANTES = _DETERMINANTES_MASCULINOS | {
+    "a", "as", "uma", "umas", "da", "das", "na", "nas", "à", "às", "pela", "pelas", "numa", "sua", "suas", "minha",
+    "minhas", "nossa", "nossas", "essa", "essas", "esta", "estas", "aquela", "dessa", "desta", "nessa", "nesta", "outra",
+    "nova", "toda", "alguma", "nenhuma", "boa"}
+# siglas do dicionário que, em maiúsculas num texto gritado, também são palavras ("VAMOS IR", "VOCÊ IA", "PARA TI")
+_SIGLAS_QUE_SAO_PALAVRAS = {"ia", "ir", "ti", "ai", "roi", "ui", "eu", "oi", "ou", "em", "se", "te", "me", "ao", "os",
+                            "as", "um", "uma", "era", "ser", "vai", "via", "ali", "boa", "bom", "rir", "ler", "ver",
+                            "ter", "dar", "uso", "usa", "amo", "ama"}
+
 # ---- tabelas fixas ---------------------------------------------------------------------------------------------
 
 UFS = {
@@ -445,10 +458,26 @@ class _Normalizador:
         def funcao(m: re.Match[str], t: str) -> str | None:
             original = m.group(0)
             falado = self.dicionario.procurar(original)  # type: ignore[union-attr]
-            if falado is None:
+            if falado is None or not self.contexto_do_termo(original, m, t):
                 return None
             return _capitalizar_como(original, falado, self.inicio_de_frase(t, m.start()))
         return self.trocar(padrao, texto, funcao, proteger=True)
+
+    def contexto_do_termo(self, original: str, m: re.Match[str], texto: str) -> bool:
+        """O termo do dicionário vale aqui? Na dúvida, não troca (estragar palavra normal é pior)."""
+        chave = original.casefold()
+        anterior = (self.palavra_anterior(texto, m.start()) or "").casefold()
+        # "5 TB", "10 min": número + unidade fica para as regras de número
+        if original in _UNIDADES_MEDIDA and re.search(r"\d\s?$", texto[:m.start()]):
+            return False
+        # texto gritado: "VAMOS IR", "VOCÊ IA" são verbos; sigla só com determinante antes ("O IR", "A IA")
+        if self.gritando and original.isupper() and chave in _SIGLAS_QUE_SAO_PALAVRAS:
+            return anterior in _DETERMINANTES
+        if chave == "case":  # "nosso case" (anglicismo) x "case com ela" (verbo casar)
+            return anterior in _DETERMINANTES_MASCULINOS
+        if chave == "ex.":  # "por ex.", "ex.: a loja", "(ex." x "meu ex. Ele mudou"
+            return anterior == "por" or texto[m.end():m.end() + 1] == ":" or texto[:m.start()].endswith("(")
+        return True
 
     # -- números --
 
