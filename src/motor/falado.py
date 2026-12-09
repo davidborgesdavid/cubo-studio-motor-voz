@@ -652,6 +652,9 @@ class _Normalizador:
             return anterior in _DETERMINANTES_MASCULINOS
         if chave == "ex.":  # "por ex.", "ex.: a loja", "(ex." x "meu ex. Ele mudou"
             return anterior == "por" or texto[m.end():m.end() + 1] == ":" or texto[m.start() - 1:m.start()] == "("
+        if chave in ("al.", "rod."):  # "Al. Santos", "Rod. Anhanguera" x "Maceió, AL." e "o Rod. Ele saiu"
+            prox = self.proxima_palavra(texto, m.end()) or ""
+            return original[1:2].islower() and anterior not in _DETERMINANTES and prox[:1].isupper()
         return True
 
     def caixa_alta_em_volta(self, texto: str, inicio: int, fim: int) -> bool:
