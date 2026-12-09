@@ -115,8 +115,9 @@ O `fala.json` mostra o que aconteceu:
 ### Camadas (a de cima vence)
 
 1. **Dicionário do cliente**: `<PRONUNCIA_DIR>/<cliente>.json` (no servidor,
-   `/data/david/cubo-studio/pronuncia/<cliente>.json`), escolhido pelo `cliente` do pedido. Criado sob demanda pela
-   capacidade `pronuncia`. Formato: `{"termos": {"Ornamentare": "ornamentári"}, "proibidas": ["Ornamentari"]}`.
+   `/data/david/cubo-studio/trabalho/pronuncia/<cliente>.json`, no volume de trabalho que o motor já monta), escolhido
+   pelo `pronuncia_cliente` do pedido (a marca do texto) ou, sem ele, pelo `cliente` (dono das vozes). Pasta e
+   arquivo nascem sob demanda na capacidade `pronuncia`, que não depende do Voicebox estar no ar. Formato: `{"termos": {"Ornamentare": "ornamentári"}, "proibidas": ["Ornamentari"]}`.
 2. **Dicionário global**: `src/motor/dicionario/global.json`, versionado no repo (siglas, anglicismos de
    marketing, abreviações). Mudou? É commit + deploy.
 3. **Regras** (`src/motor/falado.py`): números, moeda, datas, horas, porcentagem, ordinais, unidades, intervalos,
@@ -254,7 +255,7 @@ mundo, inclusive `POST /shutdown` e `POST /models/migrate`.
 | `STUDIO_ROOT` | `/studio` | raiz compartilhada com a central |
 | `MOTOR_OCIOSO_S` | `120` | segundos sem job até o executor chamar `descarregar()` |
 | `MOTOR_MAX_SIMULTANEOS` | `1` | jobs simultâneos |
-| `PRONUNCIA_DIR` | `$STUDIO_ROOT/pronuncia` | dicionários de pronúncia por cliente (`<cliente>.json`) |
+| `PRONUNCIA_DIR` | `$STUDIO_ROOT/trabalho/pronuncia` | dicionários de pronúncia por cliente (`<cliente>.json`) |
 
 ## Limitações
 
