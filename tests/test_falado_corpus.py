@@ -112,6 +112,7 @@ DEVE_VIRAR = [
     ("Venda 24/7 com a gente.", "Venda vinte e quatro por sete com a gente."),
     # hora com H maiúsculo
     ("LIVE HOJE ÀS 20H", "Laive hoje às vinte horas."),
+    ("LIVE HOJE COM O CEO", "Laive hoje com o ci ai ôu."),
     ("Aberto das 9H às 18H.", "Aberto das nove horas às dezoito horas."),
     # ponto entre números: versão e data
     ("Versão 3.1.4 lançada.", "Versão três ponto um ponto quatro lançada."),

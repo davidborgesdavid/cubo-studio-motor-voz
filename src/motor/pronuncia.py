@@ -132,7 +132,11 @@ class Dicionario:
 
     def sigla_conhecida(self, palavra: str) -> bool:
         """Sigla do dicionário escrita em maiúsculas ("ROI", "CAC"): não indica texto gritado."""
-        return palavra in self._sensiveis or (palavra.isupper() and palavra.casefold() in self._insensiveis)
+        if palavra in self._sensiveis:
+            return True
+        # termo comum ("LIVE", "POST") escrito em maiúsculas não é sigla; sem vogal ("CNPJ") é
+        return palavra.isupper() and palavra.casefold() in self._insensiveis \
+            and not any(c in _VOGAIS for c in palavra)
 
     def procurar(self, texto: str) -> str | None:
         chave = _chave(texto)
