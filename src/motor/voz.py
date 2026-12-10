@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -97,6 +98,7 @@ CLIENTE_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,49}")  # sempre com fullmatch: "x
 VERSAO_RE = re.compile(r"v[1-9][0-9]{0,5}")
 PREFIXO_DESENHADA = "Voz desenhada ("  # descrição das vozes desenhadas antigas (sem `origem`)
 MAX_NOTA = 300
+MAX_AMOSTRA_OMNI_S = 15.0  # o OmniVoice usa até 15 s de referência; acima disso o motor corta
 _VERSAO = {"type": "string", "pattern": "^v[1-9][0-9]{0,5}$"}
 _PARAMETROS_VERSAO = {
     "versao_de": {"type": "string", "minLength": 1, "maxLength": 100,
@@ -680,43 +682,59 @@ class MotorVoz(Motor):
                 raise ErroDeJob("VOZ_JA_EXISTE",
                                 f"já existe a voz '{nome}'; use adicionar: true para mais uma amostra")
 
-        if transcricao is None:
-            progresso(0.1, "transcrevendo a amostra")
-            transcricao = self._transcrever(amostra, idioma, whisper, progresso)
-            if not transcricao.strip():
-                raise ErroDeJob("ENTRADA_INVALIDA", "a amostra não tem fala reconhecível")
-            transcricao = transcricao.strip()[:1000]
+        nome_amostra = amostra.name
+        aviso = None
+        wav = job.saida / "referencia.wav"
+        try:
+            if omni:  # converte (e corta) antes de transcrever: a transcrição tem de ser a do trecho salvo
+                _converter_wav(amostra, wav)
+                duracao = _duracao(wav)
+                if duracao is not None and duracao > MAX_AMOSTRA_OMNI_S:
+                    _cortar_wav(wav, MAX_AMOSTRA_OMNI_S)
+                    aviso = (f"amostra com {duracao:.1f} s cortada nos primeiros {MAX_AMOSTRA_OMNI_S:.0f} s (o "
+                             "OmniVoice usa até 15 s); a transcrição foi refeita sobre o trecho cortado")
+                    transcricao = None
+                amostra = wav
 
-        agora = datetime.now(UTC).isoformat(timespec="seconds")
-        if omni:
-            progresso(0.6, "salvando a voz no OmniVoice")
-            wav = job.saida / "referencia.wav"
-            _converter_wav(amostra, wav)
-            texto_desc = f"Consentimento declarado via cubo-studio em {agora}."
-            if descricao:
-                texto_desc = f"{descricao} | {texto_desc}"
-            meta = {"origem": "clonada", "nota": nota, "velocidade": velocidade}
-            extra: dict[str, Any] = {"metadados": meta}
-            if versao_de:
-                extra.update(versao_de=alvo["voz_id"], ativar=ativar)
-            criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma, dono,
-                                  **extra)
-            wav.unlink(missing_ok=True)
-            destino = job.saida / "voz.json"
-            destino.write_text(json.dumps({
-                "id": criada["nome"],
-                "nome": criada["nome"],
-                "idioma": idioma,
-                "modelo_padrao": OMNIVOICE,
-                "cliente": dono,
-                "versao": criada.get("versao"),
-                "ativa": criada.get("ativa"),
-                "perfil_criado": not versao_de,
-                "amostra": {"arquivo": amostra.name, "transcricao": transcricao},
-                "consentimento": {"declarado": True, "em": agora},
-            }, ensure_ascii=False, indent=2), encoding="utf-8")
-            progresso(1.0, "voz pronta")
-            return [destino]
+            if transcricao is None:
+                progresso(0.1, "transcrevendo a amostra")
+                transcricao = self._transcrever(amostra, idioma, whisper, progresso)
+                if not transcricao.strip():
+                    raise ErroDeJob("ENTRADA_INVALIDA", "a amostra não tem fala reconhecível")
+                transcricao = transcricao.strip()[:1000]
+
+            agora = datetime.now(UTC).isoformat(timespec="seconds")
+            if omni:
+                progresso(0.6, "salvando a voz no OmniVoice")
+                texto_desc = f"Consentimento declarado via cubo-studio em {agora}."
+                if descricao:
+                    texto_desc = f"{descricao} | {texto_desc}"
+                meta = {"origem": "clonada", "nota": _nota_com_corte(nota, aviso is not None),
+                        "velocidade": velocidade}
+                extra: dict[str, Any] = {"metadados": meta}
+                if versao_de:
+                    extra.update(versao_de=alvo["voz_id"], ativar=ativar)
+                criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma,
+                                      dono, **extra)
+                destino = job.saida / "voz.json"
+                destino.write_text(json.dumps({
+                    "id": criada["nome"],
+                    "nome": criada["nome"],
+                    "idioma": idioma,
+                    "modelo_padrao": OMNIVOICE,
+                    "cliente": dono,
+                    "versao": criada.get("versao"),
+                    "ativa": criada.get("ativa"),
+                    "perfil_criado": not versao_de,
+                    "amostra": {"arquivo": nome_amostra, "transcricao": transcricao},
+                    "consentimento": {"declarado": True, "em": agora},
+                    **({"aviso": aviso} if aviso else {}),
+                }, ensure_ascii=False, indent=2), encoding="utf-8")
+                progresso(1.0, "voz pronta")
+                return [destino]
+        finally:
+            if omni:  # nenhum WAV fica para trás, nem se a transcrição, o corte ou o desenhista falharem
+                wav.unlink(missing_ok=True)
         criado = False
         if existente is None:
             progresso(0.5, "criando perfil")
@@ -1190,6 +1208,33 @@ def _converter_wav(origem: Path, destino: Path) -> None:
                     "-c:a", "pcm_s16le", str(destino)], "converter a amostra")
     if proc.returncode != 0:
         raise ErroDeJob("ENTRADA_INVALIDA", f"amostra ilegível: {proc.stderr.strip()[-500:]}")
+
+
+def _cortar_wav(wav: Path, segundos: float) -> None:
+    """Fica só com os primeiros `segundos` do WAV (fade de 50 ms no fim, para não estalar), no lugar."""
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para cortar a amostra")
+    temporario = wav.with_name(f"{wav.stem}.corte.wav")
+    proc = _ffmpeg([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-t", f"{segundos:g}",
+                    "-af", f"afade=t=out:st={segundos - 0.05:g}:d=0.05", "-c:a", "pcm_s16le", str(temporario)],
+                   "cortar a amostra")
+    if proc.returncode != 0:
+        temporario.unlink(missing_ok=True)
+        raise ErroDeJob("FALHA_FERRAMENTA", f"não deu para cortar a amostra: {proc.stderr.strip()[-500:]}")
+    os.replace(temporario, wav)
+
+
+SUFIXO_CORTE = "amostra cortada em 15 s"
+
+
+def _nota_com_corte(nota: str | None, cortada: bool) -> str | None:
+    """A nota da versão, com o registro do corte no fim, sem passar de MAX_NOTA (corta a nota do usuário)."""
+    if not cortada:
+        return nota
+    if not nota:
+        return SUFIXO_CORTE
+    return f"{nota[:MAX_NOTA - len(SUFIXO_CORTE) - 2]}; {SUFIXO_CORTE}"
 
 
 def _converter_mp3(origem: Path, destino: Path) -> None:

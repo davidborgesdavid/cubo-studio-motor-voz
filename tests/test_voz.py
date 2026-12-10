@@ -587,6 +587,73 @@ def test_clonar_omnivoice_salva_no_desenhista(motor, cliente_falso, desenhista_f
     assert "criar_perfil" not in cliente_falso.chamadas and not (job.saida / "referencia.wav").exists()
 
 
+def _medir_referencia(desenhista_falso, monkeypatch):
+    """Duração do WAV que o motor manda ao desenhista (o arquivo some depois do criar_voz)."""
+    medidas = []
+    original = desenhista_falso.criar_voz
+
+    def medir(nome, referencia, *args, **kwargs):
+        with wave.open(str(referencia), "rb") as w:
+            medidas.append(w.getnframes() / w.getframerate())
+        return original(nome, referencia, *args, **kwargs)
+
+    monkeypatch.setattr(desenhista_falso, "criar_voz", medir)
+    return medidas
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="sem ffmpeg/ffprobe")
+def test_clonar_omnivoice_corta_amostra_longa_e_refaz_a_transcricao(motor, cliente_falso, desenhista_falso,
+                                                                     tmp_path, monkeypatch):
+    longa = tmp_path / "longa.wav"
+    escrever_wav(longa, segundos=20.0)
+    cliente_falso.texto_transcrito = "Trecho cortado."
+    medidas = _medir_referencia(desenhista_falso, monkeypatch)
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice",
+                                        "transcricao": "O texto inteiro, de vinte segundos.", "cliente": "cubo"},
+               [longa])
+    voz = json.loads(motor.processar(job, _progresso)[0].read_text(encoding="utf-8"))
+    assert 14.9 <= medidas[0] <= 15.01
+    assert "cortada" in voz["aviso"] and "15 s" in voz["aviso"]
+    assert desenhista_falso.criadas[0]["texto_referencia"] == "Trecho cortado."
+    assert "amostra cortada em 15 s" in desenhista_falso.criadas[0]["metadados"]["nota"]   # fica no histórico
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="sem ffmpeg/ffprobe")
+def test_clonar_omnivoice_corte_com_nota_de_300_nao_passa_do_limite(motor, cliente_falso, desenhista_falso, tmp_path):
+    longa = tmp_path / "longa.wav"
+    escrever_wav(longa, segundos=20.0)
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice",
+                                        "transcricao": "Texto.", "cliente": "cubo", "nota": "n" * 300}, [longa])
+    motor.processar(job, _progresso)
+    nota = desenhista_falso.criadas[0]["metadados"]["nota"]
+    assert len(nota) <= 300 and nota.endswith("amostra cortada em 15 s") and nota.startswith("nnn")
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="sem ffmpeg/ffprobe")
+def test_clonar_omnivoice_transcricao_falhou_nao_deixa_wav(motor, cliente_falso, desenhista_falso, tmp_path):
+    longa = tmp_path / "longa.wav"
+    escrever_wav(longa, segundos=20.0)
+    cliente_falso.texto_transcrito = "   "          # a transcrição do trecho cortado volta vazia: erro
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice",
+                                        "transcricao": "Texto.", "cliente": "cubo"}, [longa])
+    assert _codigo(motor, job) == "ENTRADA_INVALIDA"
+    assert not (job.saida / "referencia.wav").exists() and desenhista_falso.criadas == []
+    assert "transcrever" in cliente_falso.chamadas
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="sem ffmpeg/ffprobe")
+def test_clonar_omnivoice_amostra_curta_fica_inteira(motor, cliente_falso, desenhista_falso, tmp_path, monkeypatch):
+    curta = tmp_path / "curta.wav"
+    escrever_wav(curta, segundos=5.0)
+    medidas = _medir_referencia(desenhista_falso, monkeypatch)
+    job = _job(tmp_path, "clonar-voz", {"nome": "Ana", "consentimento": True, "modelo_padrao": "omnivoice",
+                                        "transcricao": "Oi, sou a Ana.", "cliente": "cubo"}, [curta])
+    voz = json.loads(motor.processar(job, _progresso)[0].read_text(encoding="utf-8"))
+    assert 4.9 <= medidas[0] <= 5.1 and "aviso" not in voz
+    assert desenhista_falso.criadas[0]["texto_referencia"] == "Oi, sou a Ana."
+    assert "transcrever" not in cliente_falso.chamadas
+
+
 @pytest.mark.parametrize("nome", ["David", "Cubo Doce 1"])
 def test_clonar_omnivoice_nome_repetido(motor, tmp_path, amostra, nome):
     job = _job(tmp_path, "clonar-voz", {"nome": nome, "consentimento": True, "transcricao": "Oi.",
