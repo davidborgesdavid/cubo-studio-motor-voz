@@ -14,11 +14,12 @@ motor-voz pela central.
 
 | Capacidade | Faixa | Entradas | Parâmetros | Saídas |
 |---|---|---|---|---|
-| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao`, `velocidade` (0.5–2.0), `cliente`, `normalizar` (padrão `true`: escreve o texto como se fala, ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)). Voz OmniVoice (tipo `omnivoice` no `listar-vozes`) vai para o `desenhista`, a menos que `modelo` peça um motor do Voicebox | `fala.wav` ou `fala.mp3`, `fala.json` (com `texto`, `texto_falado`, `substituicoes` e `avisos`) |
-| `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao` (`omnivoice` = salva no desenhista, sotaque brasileiro, amostra de 3 a 15 s; os outros criam perfil no Voicebox), `descricao`, `adicionar` (acrescenta a amostra a um perfil existente) | `voz.json` |
-| `listar-vozes` | leve, sem GPU | nenhuma | nenhum | `vozes.json` |
+| `falar` | pesada, GPU (via Voicebox), `vram_mb` 5000 | nenhuma, ou um `.txt` (UTF-8) | `voz` (nome ou id, obrigatório), `texto` (senão usa o `.txt`; até 50 000 caracteres), `modelo` (`qwen`, `chatterbox`, … ; padrão: o do perfil, senão `qwen`), `tamanho_modelo` (`1.7B`/`0.6B`, só Qwen; padrão 1.7B), `idioma` (`pt`), `formato` (`wav`/`mp3`, padrão `wav`), `semente`, `instrucao`, `velocidade` (0.5–2.0), `cliente`, `normalizar` (padrão `true`: escreve o texto como se fala, ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)), `versao` (só OmniVoice, ex. `v2`; padrão: a ativa). Voz OmniVoice (tipo `omnivoice` no `listar-vozes`) vai para o `desenhista`, a menos que `modelo` peça um motor do Voicebox | `fala.wav` ou `fala.mp3`, `fala.json` (com `texto`, `texto_falado`, `substituicoes`, `avisos` e, no OmniVoice, `versao`) |
+| `clonar-voz` | pesada, GPU (via Voicebox), `vram_mb` 3000 | uma amostra de áudio (`.wav .mp3 .m4a .ogg .flac .aac .webm .opus`, 2 a 30 s) | `nome` (obrigatório, a menos que venha `versao_de`), `consentimento: true` (obrigatório), `transcricao` (o que é dito na amostra; sem ela o Whisper do Voicebox transcreve), `idioma` (`pt`), `modelo_padrao` (`omnivoice` = salva no desenhista, sotaque brasileiro, amostra de 3 a 15 s; os outros criam perfil no Voicebox), `descricao`, `adicionar` (acrescenta a amostra a um perfil existente). Só omnivoice: `versao_de` (nova versão de uma voz do mesmo dono), `ativar` (padrão `true`), `nota`, `velocidade` | `voz.json` (com `versao`) |
+| `listar-vozes` | leve, sem GPU | nenhuma | `cliente` | `vozes.json` (OmniVoice com `origem`, `ativa` e `versoes`) |
 | `pronuncia` | leve, sem GPU | nenhuma | `acao` (`listar`, `adicionar`, `remover`, `proibir`, `testar`), `cliente`, `termo`, `falar_como`, `texto` (ver [Pronúncia pt-BR](#pronúncia-pt-br-o-texto-como-se-fala-não-como-se-escreve)) | `pronuncia.json` |
-| `desenhar-voz` | pesada, GPU (serviço `desenhista`, OmniVoice BR-PT 0.6B), `vram_mb` 4000 | nenhuma | `descricao` (obrigatório: atributos separados por vírgula, ex. `feminina, jovem, agudo`), `nome` (sem ele: só prévias; com ele: salva a voz OmniVoice), `semente` (0), `variacoes` (1–4, só sem nome), `texto_referencia`, `idioma` (`pt`), `formato` (`mp3`) | `previa-s<semente>.mp3`, `desenho.json` |
+| `desenhar-voz` | pesada, GPU (serviço `desenhista`, OmniVoice BR-PT 0.6B), `vram_mb` 4000 | nenhuma | `descricao` (obrigatório: atributos separados por vírgula, ex. `feminina, jovem, agudo`), `nome` (sem ele: só prévias; com ele: salva a voz OmniVoice), `semente` (0), `variacoes` (1–4, só sem nome), `texto_referencia`, `idioma` (`pt`), `formato` (`mp3`), `versao_de` (em vez de `nome`: salva como nova versão dessa voz), `ativar` (padrão `true`), `nota`, `velocidade` (padrão da voz salva) | `previa-s<semente>.mp3`, `desenho.json` |
+| `gerenciar-voz` | leve, sem GPU (roda com o Voicebox fora do ar) | nenhuma | `acao` (`listar_versoes`, `ativar`, `renomear`, `apagar_versao`), `voz` (obrigatório), `versao`, `novo_nome`, `cliente` (ver [Versões das vozes OmniVoice](#versões-das-vozes-omnivoice)) | `gerenciar.json` |
 
 Para pt-BR, os dois candidatos são `modelo: "qwen"` (Qwen3-TTS) e `modelo: "chatterbox"` (Chatterbox Multilingual).
 O usuário escolhe de ouvido: gere a mesma frase com os dois (ou fixe `modelo_padrao` no perfil e omita `modelo`).
@@ -30,10 +31,11 @@ O Voicebox só tem o código `pt` (não distingue pt-BR de pt-PT); o sotaque vem
 |---|---|
 | `ENTRADA_INVALIDA` | parâmetro faltando/errado, sem consentimento, amostra fora de 2–30 s ou recusada pelo Voicebox (HTTP 400/413/422) |
 | `VOZ_NAO_ENCONTRADA` | `voz` não existe (veja `listar-vozes`) |
-| `VOZ_JA_EXISTE` | `clonar-voz` com nome já usado e sem `adicionar: true` |
+| `VOZ_JA_EXISTE` | `clonar-voz` com nome já usado e sem `adicionar: true`; `desenhar-voz` ou `gerenciar-voz` (`renomear`) com nome já usado |
+| `VERSAO_NAO_ENCONTRADA` | `falar` ou `gerenciar-voz` com `versao` que a voz não tem |
 | `VOICEBOX_INDISPONIVEL` | o serviço `voicebox` não responde |
 | `FALHA_FERRAMENTA` | o Voicebox falhou (HTTP 5xx, geração `failed`, ex.: CUDA sem memória), o ffmpeg falhou ou passou de 300 s (MP3, amostra, velocidade), ou o dicionário de pronúncia do cliente está ilegível |
-| `NAO_ENCONTRADO` | o Voicebox respondeu 404 a outra coisa (ex.: áudio da geração sumiu) |
+| `NAO_ENCONTRADO` | o Voicebox ou o desenhista respondeu 404 a outra coisa (ex.: áudio da geração sumiu, voz apagada entre a lista e o pedido) |
 | `TEMPO_ESGOTADO` | geração passou de `VOICEBOX_TIMEOUT_S` (a geração é cancelada no Voicebox) |
 
 ### Carregar e descarregar
@@ -93,6 +95,39 @@ O serviço `desenhista` roda o **OmniVoice BR-PT** (`edwixx/omnivoice-brpt-v15`,
 - Imagem própria (`python:3.12-slim` + torch 2.8 cu128): o transformers 5.x do OmniVoice não convive com o
   `qwen-tts` do Voicebox. `USE_HUB_KERNELS=0` e sem o pacote `kernels`: os kernels do Hub compilam com Triton e
   pedem um compilador C que a imagem não tem.
+
+### Versões das vozes OmniVoice
+
+Desde 10/12/2026 (laboratório de vozes do painel). As vozes do Voicebox não têm versões.
+
+- **Layout:** `vozes-omni/<grupo>/<slug>/versoes/vN/{referencia.wav, voz.json}`, com `ativa: "vN"` e
+  `ultima_versao` no `voz.json` da raiz. O nome fica só na raiz; os metadados ficam em cada versão.
+- **Voz antiga (sem `versoes/`)** é lida como `v1` direto da raiz, sem mexer em nada. A voz recém-criada também
+  nasce assim (layout plano). Na **primeira versão nova**, a raiz é *copiada* para `versoes/v1` e ganha `ativa`; a
+  `referencia.wav` e os campos antigos da raiz **nunca saem** (se o código antigo voltar, ele fala a v1).
+- **Metadados por versão:** `versao`, `origem` (`desenhada` | `clonada`), `atributos`, `semente`,
+  `texto_referencia`, `velocidade`, `idioma`, `criada_em`, `nota`, mais `descricao`, `duracao_referencia_s` e
+  `modelo`. Nas vozes antigas, `origem` sai do prefixo `"Voz desenhada ("` da descrição (senão `clonada`), e
+  `semente`/`atributos` são lidos dessa descrição. A `descricao` das desenhadas continua com esse prefixo.
+- **Nova versão:** `desenhar-voz` ou `clonar-voz` (omnivoice) com `versao_de: "<nome da voz>"`. A versão fica no
+  mesmo grupo da voz. Só o dono muda a voz: `cliente` igual ao dono; voz compartilhada só sem `cliente`. Voz de
+  outro cliente = `VOZ_NAO_ENCONTRADA`. `ativar: false` guarda a versão sem trocar a ativa. Números de versões
+  apagadas não voltam.
+- **`gerenciar-voz`** (leve, `gerenciar.json` = `{"acao", "nome", "cliente", "voz_id", "ativa", "versoes": [...]}`,
+  cada versão com os metadados e `ativa: true|false`):
+  - `listar_versoes`: quem pode usar a voz;
+  - `ativar` (`versao`), `renomear` (`novo_nome`, único entre todas as vozes, inclusive as do Voicebox quando ele
+    responde; muda a pasta) e `apagar_versao` (`versao`; recusa a ativa e a única; apagar a voz inteira não é por
+    aqui): só o dono.
+- **`falar`** com `versao` usa essa versão (e a velocidade padrão dela); sem `versao`, a ativa. O `fala.json`
+  grava a `versao` usada.
+- **Concorrência:** cada voz tem uma trava no desenhista; os JSON são gravados de forma atômica (temporário +
+  `os.replace`) e a pasta da versão nasce como temporária e só é renomeada pronta.
+- **Endpoints do desenhista:** `POST /vozes` (campos novos `versao_de`, `ativar`, `origem`, `atributos`,
+  `semente`, `nota`, `velocidade`), `GET /vozes/{grupo}/{slug}/versoes?cliente=`,
+  `POST /vozes/{grupo}/{slug}/ativar` `{"versao","cliente"?}`, `POST /vozes/{grupo}/{slug}/renomear`
+  `{"novo_nome","cliente"?}`, `DELETE /vozes/{grupo}/{slug}/versoes/{versao}?cliente=` e `versao` no `POST /falar`.
+  O cache de prompt é por pasta da versão (mtime + tamanho da referência).
 
 ## Pronúncia pt-BR (o texto como se fala, não como se escreve)
 
