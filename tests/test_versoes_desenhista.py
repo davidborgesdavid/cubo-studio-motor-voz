@@ -268,3 +268,71 @@ def test_gravar_json_e_atomico(tmp_path):
     V.gravar_json(destino, {"a": 2})
     assert _ler(destino) == {"a": 2}
     assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
+
+
+# ---- revisão de 10/12: versoes/ vazia, raiz ilegível, destino ocupado e queda no meio da migração ---------------
+
+@pytest.mark.parametrize("lixo", [None, "lixo", "v1"])  # vazia, só pasta estranha, v1 incompleta (sem voz.json)
+def test_versoes_sem_vn_valida_cai_para_a_raiz(raiz, lixo):
+    pasta = raiz / "compartilhadas" / "cubo-doce-1"
+    (pasta / "versoes").mkdir()
+    if lixo:
+        (pasta / "versoes" / lixo).mkdir()
+    assert V.versoes(pasta) == ["v1"] and V.ativa(pasta) == "v1"
+    assert V.pasta_versao(pasta, "v1") == pasta
+    assert V.referencia(pasta)[0] == pasta
+    assert V.nova_versao(pasta, _escrever())["versao"] == "v2"
+    assert V.versoes(pasta) == ["v1", "v2"] and V.ativa(pasta) == "v2"
+    assert (pasta / "versoes" / "v1" / "referencia.wav").read_bytes() == b"RIFF-original"
+
+
+def test_nova_versao_com_raiz_ilegivel_levanta_erro_e_nao_regrava(raiz):
+    pasta = raiz / "compartilhadas" / "cubo-doce-1"
+    V.nova_versao(pasta, _escrever())
+    (pasta / "voz.json").write_text("{quebrado", encoding="utf-8")
+    with pytest.raises(ValueError):
+        V.nova_versao(pasta, _escrever())
+    assert (pasta / "voz.json").read_text(encoding="utf-8") == "{quebrado"
+    assert V.versoes(pasta) == ["v1", "v2"]
+
+
+def test_renomear_nao_sobrescreve_pasta_existente(raiz, monkeypatch):
+    """No Linux, os.rename troca uma pasta vazia de destino sem erro; o renomear tem de recusar antes."""
+    pasta = raiz / "compartilhadas" / "cubo-doce-1"
+    sobra = raiz / "compartilhadas" / "cubo-doce-nova"   # pasta sem voz.json: existe() não a vê
+    sobra.mkdir()
+    rename = V.os.rename
+
+    def rename_posix(origem, destino):
+        destino = type(sobra)(destino)
+        if destino.is_dir() and not any(destino.iterdir()):
+            destino.rmdir()
+        rename(origem, destino)
+
+    monkeypatch.setattr(V.os, "rename", rename_posix)
+    with pytest.raises(FileExistsError):
+        V.renomear(raiz, pasta, "Cubo Doce Nova")
+    assert pasta.is_dir() and sobra.is_dir() and not (sobra / "voz.json").exists()
+
+
+def test_queda_antes_do_rename_da_migracao_nao_atrapalha(raiz):
+    pasta = raiz / "compartilhadas" / "cubo-doce-1"
+    sobra = pasta / ".versoes.tmp-abc" / "v1"                # o processo caiu com a cópia pela metade
+    sobra.mkdir(parents=True)
+    (sobra / "referencia.wav").write_bytes(b"RIFF-orig")
+    assert V.versoes(pasta) == ["v1"] and V.pasta_versao(pasta, "v1") == pasta
+    assert V.nova_versao(pasta, _escrever())["versao"] == "v2"
+    assert V.versoes(pasta) == ["v1", "v2"]
+
+
+def test_queda_depois_do_rename_da_migracao_se_recupera(raiz):
+    pasta = raiz / "compartilhadas" / "cubo-doce-1"
+    v1 = pasta / "versoes" / "v1"                            # versoes/ pronta, mas a raiz não ganhou ativa
+    v1.mkdir(parents=True)
+    (v1 / "referencia.wav").write_bytes(b"RIFF-original")
+    (v1 / "voz.json").write_text(json.dumps({"texto_referencia": "Oi.", "versao": "v1"}), encoding="utf-8")
+    assert "ativa" not in _ler(pasta / "voz.json")
+    assert V.versoes(pasta) == ["v1"] and V.ativa(pasta) == "v1"
+    assert V.nova_versao(pasta, _escrever())["versao"] == "v2"
+    raiz_json = _ler(pasta / "voz.json")
+    assert raiz_json["ativa"] == "v2" and raiz_json["ultima_versao"] == 2 and raiz_json["nome"] == "Cubo Doce 1"

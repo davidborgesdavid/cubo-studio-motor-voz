@@ -307,7 +307,21 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
             (pasta / "referencia.wav").write_bytes(dados)
             return campos()
 
-        meta = V.nova_versao(pasta_voz, escrever_versao, ativar=ativar)
+        migrada_antes = V.migrada(pasta_voz)
+        try:
+            meta = V.nova_versao(pasta_voz, escrever_versao, ativar=ativar)
+        except (ValueError, OSError) as erro:
+            # corrida: a voz foi apagada ou renomeada depois do da_dona (ou o voz.json da raiz ficou ilegível)
+            if not (pasta_voz / "voz.json").is_file():
+                raise HTTPException(404, f"voz {versao_de!r} não existe mais") from erro
+            if isinstance(erro, ValueError):
+                raise HTTPException(409, str(erro)) from erro
+            raise
+        if not migrada_antes:
+            # a raiz deixou de ser lida como v1 (agora é versoes/v1): só a chave dela sai do cache
+            with _trava:
+                for chave in [c for c in _prompts if c[0] == str(pasta_voz)]:
+                    del _prompts[chave]
         info_voz = V.info_versoes(pasta_voz, versao_de.split("/")[0])
         return {**meta, "nome": info_voz["nome"], "cliente": info_voz["cliente"], "voz_id": info_voz["voz_id"],
                 "ativa": info_voz["ativa"]}
@@ -392,18 +406,21 @@ def falar(pedido: PedidoFala) -> Response:
     idioma = _idioma(pedido.idioma)
     if pedido.cliente is not None and not V.cliente_valido(pedido.cliente):
         raise HTTPException(422, f"cliente inválido: {pedido.cliente!r} (minúsculas, números e hífen)")
-    # voz de outro dono = voz inexistente (mesma resposta: não confirma que ela existe)
-    pasta = V.resolver(VOZES_DIR, nome=pedido.voz, voz_id=pedido.voz_id, cliente=pedido.cliente)
-    if pasta is None or V.ler_voz(pasta) is None:
-        raise HTTPException(404, f"voz {pedido.voz!r} não existe")
-    achada = V.referencia(pasta, pedido.versao)  # sem versao: a ativa
-    if achada is None:
-        raise HTTPException(404, f"a voz {pedido.voz!r} não tem a versão {pedido.versao!r}")
-    pasta_ref, voz = achada
-    velocidade = V.velocidade_efetiva(pedido.velocidade, voz)
-    with _trava:
+    with _trava:  # resolve dentro da trava: renomear e apagar (que também a pegam) não correm no meio
+        # voz de outro dono = voz inexistente (mesma resposta: não confirma que ela existe)
+        pasta = V.resolver(VOZES_DIR, nome=pedido.voz, voz_id=pedido.voz_id, cliente=pedido.cliente)
+        if pasta is None or V.ler_voz(pasta) is None:
+            raise HTTPException(404, f"voz {pedido.voz!r} não existe")
+        achada = V.referencia(pasta, pedido.versao)  # sem versao: a ativa
+        if achada is None:
+            raise HTTPException(404, f"a voz {pedido.voz!r} não tem a versão {pedido.versao!r}")
+        pasta_ref, voz = achada
+        velocidade = V.velocidade_efetiva(pedido.velocidade, voz)
         modelo = _carregar()
-        chave = V.chave_prompt(pasta_ref)
+        try:
+            chave = V.chave_prompt(pasta_ref)
+        except FileNotFoundError as erro:  # a referência sumiu (pasta mexida fora do servidor)
+            raise HTTPException(404, f"voz {pedido.voz!r} não existe mais") from erro
         prompt = _prompts.get(chave)
         if prompt is None:
             for velha in [c for c in _prompts if c[0] == str(pasta_ref)]:  # referência trocada: não vale mais

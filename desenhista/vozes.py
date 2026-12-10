@@ -225,18 +225,32 @@ def _numero(versao: str) -> int:
     return int(versao[1:])
 
 
-def _tem_versoes(pasta: Path) -> bool:
-    return (pasta / VERSOES).is_dir()
-
-
-def versoes(pasta: Path) -> list[str]:
-    """As versões completas da voz, em ordem. Voz antiga (sem versoes/) = ["v1"]."""
-    if not _tem_versoes(pasta):
-        return ["v1"] if (pasta / "referencia.wav").is_file() else []
-    achadas = [p.name for p in (pasta / VERSOES).iterdir()
+def _vn_validas(pasta: Path) -> list[str]:
+    """As pastas versoes/vN completas (referencia.wav + voz.json), em ordem."""
+    try:
+        itens = list((pasta / VERSOES).iterdir())
+    except OSError:
+        return []
+    achadas = [p.name for p in itens
                if p.is_dir() and VERSAO.fullmatch(p.name) and (p / "referencia.wav").is_file()
                and (p / "voz.json").is_file()]
     return sorted(achadas, key=_numero)
+
+
+def _tem_versoes(pasta: Path) -> bool:
+    """Migrada = versoes/ com ao menos uma vN completa. versoes/ vazia ou só com sobras: vale a raiz (v1)."""
+    return bool(_vn_validas(pasta))
+
+
+def migrada(pasta: Path) -> bool:
+    return _tem_versoes(pasta)
+
+
+def versoes(pasta: Path) -> list[str]:
+    """As versões completas da voz, em ordem. Voz antiga (sem versoes/ válida) = ["v1"]."""
+    if not _tem_versoes(pasta):
+        return ["v1"] if (pasta / "referencia.wav").is_file() else []
+    return _vn_validas(pasta)
 
 
 def ativa(pasta: Path, raiz: dict | None = None) -> str | None:
@@ -319,6 +333,10 @@ def _migrar(pasta: Path) -> None:
     raiz = ler_voz(pasta)
     if raiz is None or not (pasta / "referencia.wav").is_file():
         raise ValueError(f"voz ilegível em {pasta}")
+    if (pasta / VERSOES).exists():  # versoes/ sem vN completa (sobra): fica de lado, escondida, e não se perde
+        quebrada = pasta / f".{VERSOES}.sobra-{uuid.uuid4().hex}"
+        os.rename(pasta / VERSOES, quebrada)
+        log.warning("voz %s tinha versoes/ sem versão completa; guardada em %s", pasta, quebrada.name)
     temporaria = pasta / f".{VERSOES}.tmp-{uuid.uuid4().hex}"
     try:
         (temporaria / "v1").mkdir(parents=True)
@@ -337,7 +355,9 @@ def nova_versao(pasta: Path, escrever: Callable[[Path], dict], ativar: bool = Tr
     Números de versões apagadas não voltam (ultima_versao na raiz). Devolve os metadados com `versao`."""
     with trava(pasta):
         _migrar(pasta)
-        raiz = ler_voz(pasta) or {}
+        raiz = ler_voz(pasta)
+        if raiz is None:  # regravar sem o nome apagaria a identidade da voz
+            raise ValueError(f"voz.json ilegível em {pasta}")
         existentes = [_numero(p.name) for p in (pasta / VERSOES).iterdir() if VERSAO.fullmatch(p.name)]
         versao = f"v{max([_ultima(raiz), *existentes]) + 1}"
         temporaria = pasta / VERSOES / f".{versao}.tmp-{uuid.uuid4().hex}"
@@ -392,6 +412,8 @@ def renomear(vozes_dir: Path, pasta: Path, novo_nome: str) -> Path:
         if alvo != pasta.name:
             if existe(vozes_dir, novo_nome):
                 raise FileExistsError(f"já existe a voz {novo_nome!r}")
+            if destino.exists():  # no Linux, os.rename troca uma pasta vazia de destino sem erro
+                raise FileExistsError(f"já existe a pasta {destino}")
             try:
                 os.rename(pasta, destino)
             except OSError as erro:

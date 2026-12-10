@@ -373,7 +373,8 @@ class MotorVoz(Motor):
                 if len(novo) > 100:
                     raise ErroDeJob("ENTRADA_INVALIDA", "novo_nome com mais de 100 caracteres")
                 self._conferir_nome_livre(novo, voz)
-                info = self._chamar(self.desenhista.renomear_voz, voz["voz_id"], novo, cliente)
+                info = self._chamar(self.desenhista.renomear_voz, voz["voz_id"], novo, cliente,
+                                    _nome_novo=True)
             else:
                 versao = _versao_param(p, obrigatorio=True)
                 atual = self._chamar(self.desenhista.versoes, voz["voz_id"], cliente)
@@ -453,7 +454,7 @@ class MotorVoz(Motor):
                     "cliente": v.get("cliente", COMPARTILHADAS),
                     **({"velocidade": vel} if (vel := _velocidade_padrao(v)) is not None else {}),
                     "origem": _origem(v),
-                    "ativa": v.get("ativa") or "v1",
+                    "ativa": v.get("ativa"),  # None = desenhista não disse (ou voz sem versão válida)
                     "versoes": v.get("versoes") if isinstance(v.get("versoes"), int) else 1,
                 } for v in omni if _permitida(v, cliente))
         destino = job.saida / "vozes.json"
@@ -715,7 +716,7 @@ class MotorVoz(Motor):
                 if versao_de:
                     extra.update(versao_de=alvo["voz_id"], ativar=ativar)
                 criada = self._chamar(self.desenhista.criar_voz, nome, wav, transcricao, texto_desc[:500], idioma,
-                                      dono, **extra)
+                                      dono, _nome_novo=not versao_de, **extra)
                 destino = job.saida / "voz.json"
                 destino.write_text(json.dumps({
                     "id": criada["nome"],
@@ -843,7 +844,7 @@ class MotorVoz(Motor):
             else:
                 dono = cliente or COMPARTILHADAS
                 criada = self._chamar(self.desenhista.criar_voz, nome, wavs[0], texto, desc, idioma, dono,
-                                      metadados=meta)
+                                      metadados=meta, _nome_novo=True)
             voz = {"id": criada["nome"], "nome": criada["nome"], "modelo_padrao": OMNIVOICE, "cliente": dono,
                    "versao": criada.get("versao"), "ativa": criada.get("ativa")}
 
@@ -1001,8 +1002,9 @@ class MotorVoz(Motor):
             log.exception("falha ao cancelar a geração %s no Voicebox", geracao_id)
 
     @staticmethod
-    def _chamar(funcao: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
-        """Chama o Voicebox e traduz os erros para códigos do cubo-studio."""
+    def _chamar(funcao: Callable[..., Any], *args: Any, _nome_novo: bool = False, **kwargs: Any) -> Any:
+        """Chama o Voicebox e traduz os erros para códigos do cubo-studio. `_nome_novo`: a chamada cria ou renomeia
+        uma voz, então o 409 do desenhista é nome já usado (VOZ_JA_EXISTE)."""
         try:
             return funcao(*args, **kwargs)
         except VoiceboxIndisponivel as erro:
@@ -1010,7 +1012,10 @@ class MotorVoz(Motor):
         except DesenhistaIndisponivel as erro:
             raise ErroDeJob("FALHA_FERRAMENTA", f"desenhista fora do ar: {erro}") from erro
         except ErroDesenhista as erro:
-            if erro.status in (409, 422):  # 409: nome já usado, versão ativa/única (corrida com outro pedido)
+            if erro.status == 409 and _nome_novo:
+                # nome já usado (corrida com outro pedido que criou/renomeou para o mesmo nome)
+                raise ErroDeJob("VOZ_JA_EXISTE", f"desenhista recusou: {erro.detalhe}") from erro
+            if erro.status in (409, 422):  # 409: versão ativa/única, voz.json ilegível (corrida com outro pedido)
                 raise ErroDeJob("ENTRADA_INVALIDA", f"desenhista recusou: {erro.detalhe}") from erro
             if erro.status == 404:
                 raise ErroDeJob("NAO_ENCONTRADO", f"desenhista: {erro.detalhe}") from erro
@@ -1216,13 +1221,15 @@ def _cortar_wav(wav: Path, segundos: float) -> None:
     if ffmpeg is None:
         raise ErroDeJob("FALHA_FERRAMENTA", "ffmpeg não encontrado para cortar a amostra")
     temporario = wav.with_name(f"{wav.stem}.corte.wav")
-    proc = _ffmpeg([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-t", f"{segundos:g}",
-                    "-af", f"afade=t=out:st={segundos - 0.05:g}:d=0.05", "-c:a", "pcm_s16le", str(temporario)],
-                   "cortar a amostra")
-    if proc.returncode != 0:
+    try:
+        proc = _ffmpeg([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", str(wav), "-t", f"{segundos:g}",
+                        "-af", f"afade=t=out:st={segundos - 0.05:g}:d=0.05", "-c:a", "pcm_s16le", str(temporario)],
+                       "cortar a amostra")
+        if proc.returncode != 0:
+            raise ErroDeJob("FALHA_FERRAMENTA", f"não deu para cortar a amostra: {proc.stderr.strip()[-500:]}")
+        os.replace(temporario, wav)
+    finally:  # ffmpeg travado (tempo limite) ou com erro: o temporário não fica para trás
         temporario.unlink(missing_ok=True)
-        raise ErroDeJob("FALHA_FERRAMENTA", f"não deu para cortar a amostra: {proc.stderr.strip()[-500:]}")
-    os.replace(temporario, wav)
 
 
 SUFIXO_CORTE = "amostra cortada em 15 s"

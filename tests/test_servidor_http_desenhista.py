@@ -172,3 +172,79 @@ def test_listar_traz_ativa_e_versoes(http):
     _criar(http, nome="x", versao_de="cubo/teste-lab", ativar="false")
     voz = next(v for v in http.get("/vozes").json()["vozes"] if v["nome"] == "Teste Lab")
     assert voz["ativa"] == "v1" and voz["versoes"] == 2
+
+
+# ---- revisão de 10/12: corridas com renomear/apagar, cache da raiz e travessia de pasta --------------------------
+
+def test_versao_de_voz_que_sumiu_no_meio_do_pedido_da_404(http, servidor, monkeypatch):
+    import shutil
+    _criar(http)
+    nova_versao = servidor.V.nova_versao
+
+    def sumir_antes(pasta, *args, **kwargs):  # outro pedido apagou (ou renomeou) a voz depois do da_dona
+        shutil.rmtree(pasta)
+        return nova_versao(pasta, *args, **kwargs)
+
+    monkeypatch.setattr(servidor.V, "nova_versao", sumir_antes)
+    r = _criar(http, nome="x", versao_de="cubo/teste-lab")
+    assert r.status_code == 404, r.text
+
+
+def test_versao_de_com_raiz_ilegivel_da_409(http, servidor):
+    _criar(http)
+    _criar(http, nome="x", versao_de="cubo/teste-lab")
+    (servidor.VOZES_DIR / "cubo" / "teste-lab" / "voz.json").write_text("{quebrado", encoding="utf-8")
+    r = _criar(http, nome="x", versao_de="cubo/teste-lab")
+    assert r.status_code == 409, r.text           # nova_versao recusa (não regrava a raiz sem o nome); nunca 500
+
+
+def test_falar_com_voz_que_sumiu_depois_de_resolvida_da_404(http, servidor, monkeypatch):
+    import shutil
+    _criar(http)
+    referencia = servidor.V.referencia
+
+    def sumir_depois(pasta, *args, **kwargs):
+        achada = referencia(pasta, *args, **kwargs)
+        shutil.rmtree(pasta)
+        return achada
+
+    monkeypatch.setattr(servidor.V, "referencia", sumir_depois)
+    r = http.post("/falar", json={"voz": "Teste Lab", "cliente": "cubo", "texto": "Olá.", "idioma": "pt",
+                                  "semente": 0})
+    assert r.status_code == 404, r.text
+
+
+def test_migracao_esquece_so_o_prompt_da_raiz(http, servidor):
+    _criar(http)
+    pedido = {"voz": "Teste Lab", "cliente": "cubo", "texto": "Olá.", "idioma": "pt", "semente": 0}
+    http.post("/falar", json=pedido)
+    pasta = str(servidor.VOZES_DIR / "cubo" / "teste-lab")
+    outra = ("C:/outra/voz", 1, 1)
+    servidor._prompts[outra] = "de outra voz"
+    assert any(c[0] == pasta for c in servidor._prompts)
+    assert _criar(http, nome="x", versao_de="cubo/teste-lab").status_code == 200
+    assert not any(c[0] == pasta for c in servidor._prompts)   # a raiz não é mais lida como v1
+    assert outra in servidor._prompts
+
+
+@pytest.mark.parametrize("metodo,caminho", [
+    ("get", "/vozes/%2E%2E/cubo/versoes"),
+    ("get", "/vozes/cubo/%2E%2E/versoes"),
+    ("get", "/vozes/Cubo!/teste-lab/versoes"),
+    ("delete", "/vozes/cubo/teste-lab/versoes/..%2F..%2Fcubo"),
+    ("delete", "/vozes/cubo/teste-lab/versoes/%2E%2E"),
+    ("delete", "/vozes/%2E%2E/vozes-omni/versoes/v1"),
+])
+def test_travessia_de_pasta_pelo_http_nao_acha_nada(http, servidor, metodo, caminho):
+    _criar(http)
+    _criar(http, nome="x", versao_de="cubo/teste-lab", ativar="false")
+    r = getattr(http, metodo)(caminho, params={"cliente": "cubo"})
+    assert r.status_code == 404, (r.status_code, r.text)
+    pasta = servidor.VOZES_DIR / "cubo" / "teste-lab"
+    assert (pasta / "versoes" / "v1").is_dir() and (pasta / "versoes" / "v2").is_dir()
+
+
+def test_ativar_com_grupo_invalido_da_404(http):
+    _criar(http)
+    assert http.post("/vozes/..%2Fcubo/teste-lab/ativar", json={"versao": "v1", "cliente": "cubo"}).status_code \
+        == 404

@@ -2,6 +2,7 @@
 import json
 import shutil
 import wave
+from pathlib import Path
 
 import httpx
 import pytest
@@ -652,6 +653,22 @@ def test_clonar_omnivoice_amostra_curta_fica_inteira(motor, cliente_falso, desen
     assert 4.9 <= medidas[0] <= 5.1 and "aviso" not in voz
     assert desenhista_falso.criadas[0]["texto_referencia"] == "Oi, sou a Ana."
     assert "transcrever" not in cliente_falso.chamadas
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="sem ffmpeg")
+def test_cortar_wav_com_ffmpeg_travado_nao_deixa_temporario(tmp_path, monkeypatch):
+    from motor import voz as modulo
+    wav = tmp_path / "referencia.wav"
+    escrever_wav(wav, segundos=1.0)
+
+    def travar(cmd, oque):  # o ffmpeg começa a escrever e passa do tempo limite
+        Path(cmd[-1]).write_bytes(b"pela metade")
+        raise ErroDeJob("FALHA_FERRAMENTA", f"ffmpeg passou do tempo limite ao {oque}")
+
+    monkeypatch.setattr(modulo, "_ffmpeg", travar)
+    with pytest.raises(ErroDeJob):
+        modulo._cortar_wav(wav, 0.5)
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["referencia.wav"]
 
 
 @pytest.mark.parametrize("nome", ["David", "Cubo Doce 1"])

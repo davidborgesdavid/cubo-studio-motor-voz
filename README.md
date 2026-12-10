@@ -117,7 +117,8 @@ Desde 10/12/2026 (laboratório de vozes do painel). As vozes do Voicebox não t�
   cada versão com os metadados e `ativa: true|false`):
   - `listar_versoes`: quem pode usar a voz;
   - `ativar` (`versao`), `renomear` (`novo_nome`, único entre todas as vozes, inclusive as do Voicebox quando ele
-    responde; muda a pasta) e `apagar_versao` (`versao`; recusa a ativa e a única; apagar a voz inteira não é por
+    responde; muda a pasta e, portanto, o `voz_id` `<grupo>/<slug>`: quem guardou o `voz_id` antigo precisa do novo,
+    que vem no `gerenciar.json`) e `apagar_versao` (`versao`; recusa a ativa e a única; apagar a voz inteira não é por
     aqui): só o dono.
 - **`falar`** com `versao` usa essa versão (e a velocidade padrão dela); sem `versao`, a ativa. O `fala.json`
   grava a `versao` usada.

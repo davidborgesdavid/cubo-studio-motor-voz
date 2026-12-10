@@ -64,9 +64,9 @@ def test_listar_vozes_traz_ativa_versoes_e_origem(motor, desenhista_falso, tmp_p
     vozes = {v["nome"]: v for v in _json(motor.processar(_job(tmp_path, "listar-vozes", {}), _p))["vozes"]}
     assert (vozes["Cubo Doce 1"]["ativa"], vozes["Cubo Doce 1"]["versoes"], vozes["Cubo Doce 1"]["origem"]) == (
         "v1", 1, "desenhada")
-    # desenhista sem os campos novos: v1, 1 versão e origem pelo prefixo da descrição
+    # desenhista sem os campos novos: ativa None, 1 versão e origem pelo prefixo da descrição
     assert (vozes["Antiga"]["ativa"], vozes["Antiga"]["versoes"], vozes["Antiga"]["origem"]) == (
-        "v1", 1, "desenhada")
+        None, 1, "desenhada")                       # ativa ausente vai como None (não mascara "v1")
     assert "origem" not in vozes["David"]  # Voicebox: sem versões
 
 
@@ -281,3 +281,33 @@ def test_cliente_http_versoes(tmp_path):
     assert vistos[-1][:3] == ("DELETE", "/vozes/cubo/x/versoes/v1", {"cliente": "cubo"})
     cliente.falar("X", "oi", "pt", 0, None, tmp_path / "a.wav", voz_id="cubo/x", cliente="cubo", versao="v3")
     assert json.loads(vistos[-1][3])["versao"] == "v3"
+
+
+# ---- revisão de 10/12: 409 do desenhista ------------------------------------------------------------------------
+
+def _recusar_409(desenhista_falso, monkeypatch, metodo, detalhe="já existe a voz"):
+    from motor.desenhista import ErroDesenhista
+
+    def recusar(*args, **kwargs):
+        raise ErroDesenhista(409, detalhe)
+
+    monkeypatch.setattr(desenhista_falso, metodo, recusar)
+
+
+def test_409_ao_criar_voz_vira_voz_ja_existe(motor, desenhista_falso, tmp_path, monkeypatch):
+    _recusar_409(desenhista_falso, monkeypatch, "criar_voz")   # corrida: outro pedido criou o mesmo nome
+    job = _job(tmp_path, "desenhar-voz", {"descricao": DESC, "nome": "Nome Novo", "semente": 5})
+    assert _erro(motor, job) == "VOZ_JA_EXISTE"
+
+
+def test_409_ao_renomear_vira_voz_ja_existe(motor, desenhista_falso, tmp_path, monkeypatch):
+    _recusar_409(desenhista_falso, monkeypatch, "renomear_voz")
+    job = _job(tmp_path, "gerenciar-voz", {"acao": "renomear", "voz": "Cubo Doce 1", "novo_nome": "Livre"})
+    assert _erro(motor, job) == "VOZ_JA_EXISTE"
+
+
+def test_409_ao_apagar_versao_continua_entrada_invalida(motor, desenhista_falso, tmp_path, monkeypatch):
+    desenhista_falso.adicionar_versao("compartilhadas/cubo-doce-1", ativar=False)
+    _recusar_409(desenhista_falso, monkeypatch, "apagar_versao", "v2 é a versão ativa")
+    job = _job(tmp_path, "gerenciar-voz", {"acao": "apagar_versao", "voz": "Cubo Doce 1", "versao": "v2"})
+    assert _erro(motor, job) == "ENTRADA_INVALIDA"
