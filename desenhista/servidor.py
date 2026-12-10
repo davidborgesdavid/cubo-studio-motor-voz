@@ -294,7 +294,7 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
     except Exception as erro:  # noqa: BLE001 - qualquer falha de leitura = áudio inválido
         raise HTTPException(422, f"áudio de referência ilegível (mande WAV): {erro}") from erro
     if not 2.0 <= info.duration <= 30.0:
-        raise HTTPException(422, f"referência com {info.duration:.1f}s (use de 3 a 15 s)")
+        raise HTTPException(422, f"referência com {info.duration:.1f} s (aceita de 2 a 30 s; o ideal é de 3 a 15 s)")
 
     def campos() -> dict:
         return V.estruturar({"idioma": idioma, "texto_referencia": texto_referencia.strip(),
