@@ -33,12 +33,12 @@ def _codigo(motor, job):
 
 def test_capacidades_e_faixas(motor):
     caps = {c.nome: c for c in motor.capacidades}
-    assert set(caps) == {"falar", "clonar-voz", "listar-vozes", "desenhar-voz", "pronuncia"}
+    assert set(caps) == {"falar", "clonar-voz", "listar-vozes", "desenhar-voz", "pronuncia", "gerenciar-voz"}
     assert caps["desenhar-voz"].pesada and caps["desenhar-voz"].parametros["required"] == ["descricao"]
     assert caps["falar"].pesada and caps["falar"].vram_mb > 0
     assert caps["clonar-voz"].pesada and caps["clonar-voz"].vram_mb > 0
     assert not caps["listar-vozes"].pesada and caps["listar-vozes"].vram_mb == 0
-    assert caps["clonar-voz"].parametros["required"] == ["nome", "consentimento"]
+    assert caps["clonar-voz"].parametros["required"] == ["consentimento"]  # nome ou versao_de
     assert caps["falar"].parametros["properties"]["idioma"]["default"] == "pt"
 
 
@@ -52,9 +52,11 @@ def test_listar_vozes(motor, tmp_path):
     assert vozes == [{"id": "p-david", "nome": "David", "idioma": "pt", "tipo": "cloned",
                       "modelo_padrao": "chatterbox", "amostras": 1, "descricao": None, "cliente": "compartilhadas"},
                      {"id": "Cubo Doce 1", "nome": "Cubo Doce 1", "idioma": "pt", "tipo": "omnivoice",
-                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "doce", "cliente": "compartilhadas"},
+                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "doce", "cliente": "compartilhadas",
+                      "origem": "desenhada", "ativa": "v1", "versoes": 1},
                      {"id": "Voz Orna", "nome": "Voz Orna", "idioma": "pt", "tipo": "omnivoice",
-                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "da loja", "cliente": "ornamentare"}]
+                      "modelo_padrao": "omnivoice", "amostras": 1, "descricao": "da loja", "cliente": "ornamentare",
+                      "origem": "clonada", "ativa": "v1", "versoes": 1}]
 
 
 def test_listar_vozes_sem_cliente_so_compartilhadas(motor, tmp_path):
@@ -547,7 +549,8 @@ def test_falar_com_voz_omnivoice(motor, cliente_falso, desenhista_falso, tmp_pat
     saidas = motor.processar(job, _progresso)
     assert [s.name for s in saidas] == ["fala.mp3", "fala.json"]
     assert desenhista_falso.falas == [{"voz": "Cubo Doce 1", "texto": "Oi, gente.", "idioma": "pt", "semente": 3,
-                                       "velocidade": 1.1, "voz_id": "compartilhadas/cubo-doce-1", "cliente": None}]
+                                       "velocidade": 1.1, "voz_id": "compartilhadas/cubo-doce-1", "cliente": None,
+                                       "versao": "v1"}]
     meta = json.loads(saidas[1].read_text(encoding="utf-8"))
     assert meta["modelo"] == "omnivoice" and meta["voz"]["nome"] == "Cubo Doce 1"
     assert "gerar" not in cliente_falso.chamadas

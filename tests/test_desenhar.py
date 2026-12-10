@@ -56,7 +56,7 @@ def test_salva_a_voz_no_desenhista_com_a_referencia(motor, cliente_falso, desenh
     assert "semente 7" in criada["descricao"]
     assert "criar_perfil" not in cliente_falso.chamadas and "transcrever" not in cliente_falso.chamadas
     assert meta["voz"] == {"id": "Locutor BR", "nome": "Locutor BR", "modelo_padrao": "omnivoice",
-                           "cliente": "compartilhadas"}
+                           "cliente": "compartilhadas", "versao": "v1", "ativa": "v1"}
     assert desenhista_falso.pedidos[0]["semente"] == 7
 
 

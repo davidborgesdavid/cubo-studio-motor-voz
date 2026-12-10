@@ -148,9 +148,13 @@ class DesenhistaFalso:
     def __init__(self) -> None:
         self.pedidos: list[dict[str, Any]] = []
         self.vozes: list[dict[str, Any]] = [{"nome": "Cubo Doce 1", "idioma": "pt", "descricao": "doce",
-                                               "cliente": "compartilhadas", "voz_id": "compartilhadas/cubo-doce-1"},
+                                               "cliente": "compartilhadas", "voz_id": "compartilhadas/cubo-doce-1",
+                                               "origem": "desenhada", "ativa": "v1", "versoes": 1},
                                               {"nome": "Voz Orna", "idioma": "pt", "descricao": "da loja",
-                                               "cliente": "ornamentare", "voz_id": "ornamentare/voz-orna"}]
+                                               "cliente": "ornamentare", "voz_id": "ornamentare/voz-orna",
+                                               "origem": "clonada", "ativa": "v1", "versoes": 1}]
+        self.historico: dict[str, list[dict[str, Any]]] = {}  # voz_id -> versões (criado na primeira consulta)
+        self.gestoes: list[tuple[Any, ...]] = []
         self.criadas: list[dict[str, Any]] = []
         self.falas: list[dict[str, Any]] = []
         self.descarregamentos = 0
@@ -169,22 +173,79 @@ class DesenhistaFalso:
         return list(self.vozes)
 
     def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
-                  idioma: str, cliente: str = "compartilhadas") -> dict[str, Any]:
+                  idioma: str, cliente: str = "compartilhadas", *, versao_de: str | None = None,
+                  ativar: bool = True, metadados: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.erro is not None:
             raise self.erro
         assert referencia.is_file()
+        self.criadas.append({"nome": nome, "cliente": cliente, "descricao": descricao, "referencia": referencia.name,
+                             "texto_referencia": texto_referencia, "versao_de": versao_de, "ativar": ativar,
+                             "metadados": metadados})
+        if versao_de is not None:
+            meta = self.adicionar_versao(versao_de, ativar=ativar, **(metadados or {}))
+            return {**self._voz(versao_de), "versao": meta["versao"]}
         voz = {"nome": nome, "idioma": idioma, "descricao": descricao, "cliente": cliente,
-               "voz_id": f"{cliente}/{'-'.join(nome.lower().split())}"}
-        self.criadas.append({**voz, "referencia": referencia.name, "texto_referencia": texto_referencia})
+               "voz_id": f"{cliente}/{'-'.join(nome.lower().split())}", "ativa": "v1", "versoes": 1,
+               "origem": (metadados or {}).get("origem")}
         self.vozes.append(voz)
-        return voz
+        return {**voz, "versao": "v1"}
+
+    # ---- versões ----
+
+    def _voz(self, voz_id: str) -> dict[str, Any]:
+        return next(v for v in self.vozes if v["voz_id"] == voz_id)
+
+    def _historico(self, voz: dict[str, Any]) -> list[dict[str, Any]]:
+        return self.historico.setdefault(voz["voz_id"], [{"versao": "v1", "origem": voz.get("origem"),
+                                                          "velocidade": voz.get("velocidade")}])
+
+    def adicionar_versao(self, voz_id: str, ativar: bool = True, **meta: Any) -> dict[str, Any]:
+        voz = self._voz(voz_id)
+        historico = self._historico(voz)
+        nova = {**meta, "versao": f"v{len(historico) + 1}"}
+        historico.append(nova)
+        voz["versoes"] = len(historico)
+        if ativar:
+            voz["ativa"] = nova["versao"]
+        return nova
+
+    def _info(self, voz: dict[str, Any]) -> dict[str, Any]:
+        ativa = voz.get("ativa", "v1")
+        return {"nome": voz["nome"], "cliente": voz["cliente"], "voz_id": voz["voz_id"], "ativa": ativa,
+                "versoes": [{**v, "ativa": v["versao"] == ativa} for v in self._historico(voz)]}
+
+    def versoes(self, voz_id: str, cliente: str | None = None) -> dict[str, Any]:
+        return self._info(self._voz(voz_id))
+
+    def ativar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]:
+        self.gestoes.append(("ativar", voz_id, versao, cliente))
+        voz = self._voz(voz_id)
+        voz["ativa"] = versao
+        return self._info(voz)
+
+    def apagar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]:
+        self.gestoes.append(("apagar_versao", voz_id, versao, cliente))
+        voz = self._voz(voz_id)
+        self.historico[voz_id] = [v for v in self._historico(voz) if v["versao"] != versao]
+        voz["versoes"] = len(self.historico[voz_id])
+        return self._info(voz)
+
+    def renomear_voz(self, voz_id: str, novo_nome: str, cliente: str | None = None) -> dict[str, Any]:
+        self.gestoes.append(("renomear", voz_id, novo_nome, cliente))
+        voz = self._voz(voz_id)
+        historico = self._historico(voz)
+        voz["nome"] = novo_nome
+        voz["voz_id"] = f"{voz['cliente']}/{'-'.join(novo_nome.lower().split())}"
+        self.historico[voz["voz_id"]] = historico
+        return self._info(voz)
 
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
-              destino: Path, voz_id: str | None = None, cliente: str | None = None) -> None:
+              destino: Path, voz_id: str | None = None, cliente: str | None = None,
+              versao: str | None = None) -> None:
         if self.erro is not None:
             raise self.erro
         self.falas.append({"voz": voz, "texto": texto, "idioma": idioma, "semente": semente,
-                           "velocidade": velocidade, "voz_id": voz_id, "cliente": cliente})
+                           "velocidade": velocidade, "voz_id": voz_id, "cliente": cliente, "versao": versao})
         escrever_wav(destino)
 
     def descarregar(self) -> None:
