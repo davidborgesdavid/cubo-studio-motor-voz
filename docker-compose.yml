@@ -62,7 +62,7 @@ services:
     # OmniVoice BR-PT (edwixx/omnivoice-brpt-v15): desenhar-voz e as vozes salvas com sotaque brasileiro. Trocou o
     # Qwen VoiceDesign em 04/12/2026 (o Qwen soou estrangeiro). Pesos CC-BY-NC: uso interno do time.
     # Imagem própria (transformers 5.x do OmniVoice não convive com o qwen-tts do Voicebox).
-    image: cubo-studio-desenhista:omnivoice-0.2.1
+    image: cubo-studio-desenhista:omnivoice-0.3.0
     build:
       context: ./desenhista
       dockerfile: Dockerfile
