@@ -6,6 +6,12 @@ Layout: VOZES_DIR/<grupo>/<slug>/ com voz.json + referencia.wav. O grupo é o cl
 "cubo") ou "compartilhadas" (de todos). A identidade de uma voz é "grupo/slug" (voz_id). Pastas antigas
 VOZES_DIR/<slug>/ com voz.json direto (de antes dos grupos) contam como compartilhadas.
 
+Versões (10/12/2026): <slug>/versoes/vN/{referencia.wav, voz.json} e `ativa: "vN"` no voz.json da raiz. Voz sem
+a pasta versoes/ (todas as de antes, e as recém-criadas) é lida como v1 direto da raiz. Na primeira versão nova ela é
+migrada: a raiz é COPIADA para versoes/v1 (a referencia.wav e os campos antigos da raiz nunca saem, então o código
+antigo continua falando a v1 se voltar). O nome fica só na raiz; os metadados (origem, atributos, semente...) ficam
+em cada versão. Gravações de JSON são atômicas (temp + os.replace) e cada voz tem a sua trava.
+
 Regra de acesso: quem manda `cliente` usa as vozes do grupo dele e as compartilhadas; sem `cliente`, só as
 compartilhadas. Voz fora disso é tratada como inexistente.
 """
@@ -21,6 +27,7 @@ import threading
 import unicodedata
 import uuid
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 
 log = logging.getLogger("desenhista")
@@ -29,8 +36,17 @@ COMPARTILHADAS = "compartilhadas"
 CLIENTE = re.compile(r"[a-z0-9][a-z0-9_-]{0,49}")  # sempre com fullmatch: "x" + quebra de linha não passa
 SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 VELOCIDADE_MIN, VELOCIDADE_MAX = 0.5, 2.0
+VERSAO = re.compile(r"v[1-9][0-9]{0,5}")
+VERSOES = "versoes"
+ORIGENS = ("desenhada", "clonada")
+PREFIXO_DESENHADA = "Voz desenhada ("  # descrição das vozes desenhadas antes dos metadados estruturados
+_DESCRICAO_DESENHADA = re.compile(r"Voz desenhada \(OmniVoice, semente (\d+)[^)]*\): (.*)", re.DOTALL)
+# campos que são da voz (raiz), não da versão
+_CAMPOS_RAIZ = {"nome", "ativa", "ultima_versao"}
 
 _trava_criacao = threading.Lock()
+_travas: dict[str, threading.Lock] = {}
+_trava_travas = threading.Lock()
 
 
 def cliente_valido(cliente: object) -> bool:
@@ -76,13 +92,18 @@ def pastas(vozes_dir: Path) -> list[tuple[str, Path]]:
 
 
 def listar(vozes_dir: Path) -> list[dict]:
+    """Cada voz com os metadados da versão ativa, mais `ativa`, `versoes` (contagem), cliente e voz_id."""
     vozes = []
     for grupo, pasta in pastas(vozes_dir):
         voz = ler_voz(pasta)
         if voz is None:
             continue
         nome = voz.get("nome") if isinstance(voz.get("nome"), str) else pasta.name
-        vozes.append({**voz, "nome": nome, "cliente": grupo, "voz_id": f"{grupo}/{pasta.name}"})
+        versao = ativa(pasta, voz)
+        meta = (meta_versao(pasta, versao, voz) if versao else None) or estruturar(voz)
+        meta.pop("versao", None)
+        vozes.append({**meta, "nome": nome, "cliente": grupo, "voz_id": f"{grupo}/{pasta.name}",
+                      "ativa": versao, "versoes": len(versoes(pasta))})
     return sorted(vozes, key=lambda v: (v["cliente"] != COMPARTILHADAS, v["cliente"], v["nome"].casefold()))
 
 
@@ -180,3 +201,222 @@ def velocidade_padrao(voz: dict) -> float | None:
 def velocidade_efetiva(pedida: float | None, voz: dict) -> float | None:
     """A do pedido; sem ela, a padrão da voz; sem nenhuma, None (ritmo natural)."""
     return pedida if pedida is not None else velocidade_padrao(voz)
+
+
+# ---- versões ---------------------------------------------------------------------------------------------------
+
+def gravar_json(caminho: Path, dados: dict) -> None:
+    """Grava inteiro ou nada: escreve num temporário ao lado e troca com os.replace (atômico no mesmo disco)."""
+    temporario = caminho.with_name(f".{caminho.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        temporario.write_text(json.dumps(dados, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(temporario, caminho)
+    finally:
+        temporario.unlink(missing_ok=True)
+
+
+def trava(pasta: Path) -> threading.Lock:
+    """A trava da voz (pelo slug, que é único entre todos os grupos)."""
+    with _trava_travas:
+        return _travas.setdefault(pasta.name, threading.Lock())
+
+
+def _numero(versao: str) -> int:
+    return int(versao[1:])
+
+
+def _tem_versoes(pasta: Path) -> bool:
+    return (pasta / VERSOES).is_dir()
+
+
+def versoes(pasta: Path) -> list[str]:
+    """As versões completas da voz, em ordem. Voz antiga (sem versoes/) = ["v1"]."""
+    if not _tem_versoes(pasta):
+        return ["v1"] if (pasta / "referencia.wav").is_file() else []
+    achadas = [p.name for p in (pasta / VERSOES).iterdir()
+               if p.is_dir() and VERSAO.fullmatch(p.name) and (p / "referencia.wav").is_file()
+               and (p / "voz.json").is_file()]
+    return sorted(achadas, key=_numero)
+
+
+def ativa(pasta: Path, raiz: dict | None = None) -> str | None:
+    """A versão ativa. `ativa` ausente ou apontando para versão que não existe: a mais nova (com aviso)."""
+    todas = versoes(pasta)
+    if not todas:
+        return None
+    if not _tem_versoes(pasta):
+        return "v1"
+    raiz = raiz if raiz is not None else (ler_voz(pasta) or {})
+    escolhida = raiz.get("ativa")
+    if escolhida in todas:
+        return escolhida
+    log.warning("voz %s com ativa %r inválida; vale a mais nova (%s)", pasta, escolhida, todas[-1])
+    return todas[-1]
+
+
+def pasta_versao(pasta: Path, versao: str) -> Path | None:
+    """Onde estão a referencia.wav e o voz.json da versão (voz antiga: a própria raiz, como v1)."""
+    if not isinstance(versao, str) or VERSAO.fullmatch(versao) is None or versao not in versoes(pasta):
+        return None
+    return pasta if not _tem_versoes(pasta) else pasta / VERSOES / versao
+
+
+def estruturar(meta: dict) -> dict:
+    """Metadados com os campos estruturados preenchidos. Vozes antigas: `origem` pelo prefixo da descrição
+    ("Voz desenhada (" = desenhada, senão clonada) e semente/atributos lidos dessa descrição."""
+    saida = {k: v for k, v in meta.items() if k not in _CAMPOS_RAIZ}
+    descricao = saida.get("descricao") if isinstance(saida.get("descricao"), str) else ""
+    achado = _DESCRICAO_DESENHADA.match(descricao)
+    if saida.get("origem") not in ORIGENS:
+        saida["origem"] = "desenhada" if descricao.startswith(PREFIXO_DESENHADA) else "clonada"
+    if saida.get("semente") is None:
+        saida["semente"] = int(achado.group(1)) if achado else None
+    if not saida.get("atributos"):
+        saida["atributos"] = achado.group(2).strip() if achado else None
+    for campo in ("texto_referencia", "velocidade", "idioma", "criada_em", "nota"):
+        saida.setdefault(campo, None)
+    return saida
+
+
+def meta_versao(pasta: Path, versao: str, raiz: dict | None = None) -> dict | None:
+    """Metadados estruturados da versão (com `versao`), ou None se ela não existe ou o voz.json é ilegível."""
+    onde = pasta_versao(pasta, versao)
+    if onde is None:
+        return None
+    if onde == pasta:
+        meta = raiz if raiz is not None else ler_voz(pasta)
+    else:
+        try:
+            meta = json.loads((onde / "voz.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+    if not isinstance(meta, dict):
+        return None
+    return {**estruturar(meta), "versao": versao}
+
+
+def referencia(pasta: Path, versao: str | None = None) -> tuple[Path, dict] | None:
+    """(pasta com a referencia.wav, metadados) da versão pedida ou da ativa; None se ela não existe."""
+    raiz = ler_voz(pasta)
+    if raiz is None:
+        return None
+    versao = versao or ativa(pasta, raiz)
+    meta = meta_versao(pasta, versao, raiz) if versao else None
+    if meta is None:
+        return None
+    return pasta_versao(pasta, versao), meta
+
+
+def _ultima(raiz: dict) -> int:
+    valor = raiz.get("ultima_versao")
+    return valor if isinstance(valor, int) and not isinstance(valor, bool) and valor > 0 else 0
+
+
+def _migrar(pasta: Path) -> None:
+    """Voz antiga -> versoes/v1 (cópia; a raiz fica como está). Chame com a trava da voz."""
+    if _tem_versoes(pasta):
+        return
+    raiz = ler_voz(pasta)
+    if raiz is None or not (pasta / "referencia.wav").is_file():
+        raise ValueError(f"voz ilegível em {pasta}")
+    temporaria = pasta / f".{VERSOES}.tmp-{uuid.uuid4().hex}"
+    try:
+        (temporaria / "v1").mkdir(parents=True)
+        shutil.copy2(pasta / "referencia.wav", temporaria / "v1" / "referencia.wav")
+        gravar_json(temporaria / "v1" / "voz.json", {**estruturar(raiz), "versao": "v1"})
+        os.rename(temporaria, pasta / VERSOES)
+    except BaseException:
+        shutil.rmtree(temporaria, ignore_errors=True)
+        raise
+    gravar_json(pasta / "voz.json", {**raiz, "ativa": "v1", "ultima_versao": max(1, _ultima(raiz))})
+    log.info("voz %s migrada para versões (v1)", pasta)
+
+
+def nova_versao(pasta: Path, escrever: Callable[[Path], dict], ativar: bool = True) -> dict:
+    """Cria a próxima versão: `escrever` grava a referencia.wav numa pasta temporária e devolve os metadados.
+    Números de versões apagadas não voltam (ultima_versao na raiz). Devolve os metadados com `versao`."""
+    with trava(pasta):
+        _migrar(pasta)
+        raiz = ler_voz(pasta) or {}
+        existentes = [_numero(p.name) for p in (pasta / VERSOES).iterdir() if VERSAO.fullmatch(p.name)]
+        versao = f"v{max([_ultima(raiz), *existentes]) + 1}"
+        temporaria = pasta / VERSOES / f".{versao}.tmp-{uuid.uuid4().hex}"
+        temporaria.mkdir()
+        try:
+            meta = estruturar(escrever(temporaria))
+            meta["criada_em"] = meta.get("criada_em") or datetime.now(UTC).isoformat(timespec="seconds")
+            meta["versao"] = versao
+            gravar_json(temporaria / "voz.json", meta)
+            os.rename(temporaria, pasta / VERSOES / versao)
+        except BaseException:
+            shutil.rmtree(temporaria, ignore_errors=True)
+            raise
+        gravar_json(pasta / "voz.json", {**raiz, "ultima_versao": _numero(versao),
+                                         **({"ativa": versao} if ativar else {})})
+        return meta
+
+
+def ativar(pasta: Path, versao: str) -> None:
+    """Troca a versão ativa. Versão que não existe: KeyError."""
+    with trava(pasta):
+        if pasta_versao(pasta, versao) is None:
+            raise KeyError(versao)
+        if not _tem_versoes(pasta):
+            return  # voz antiga: a única versão já é a ativa
+        gravar_json(pasta / "voz.json", {**(ler_voz(pasta) or {}), "ativa": versao})
+
+
+def apagar_versao(pasta: Path, versao: str) -> None:
+    """Apaga a pasta da versão. Inexistente: KeyError. A ativa ou a única: ValueError. A referencia.wav original
+    da raiz nunca é apagada."""
+    with trava(pasta):
+        if pasta_versao(pasta, versao) is None:
+            raise KeyError(versao)
+        if len(versoes(pasta)) == 1:
+            raise ValueError(f"{versao} é a única versão da voz")
+        if versao == ativa(pasta):
+            raise ValueError(f"{versao} é a versão ativa; ative outra antes de apagar")
+        shutil.rmtree(pasta / VERSOES / versao)
+
+
+def renomear(vozes_dir: Path, pasta: Path, novo_nome: str) -> Path:
+    """Troca o nome (e a pasta, se o slug mudar). O nome continua único entre todos os grupos: FileExistsError."""
+    alvo = slug(novo_nome)
+    if not alvo:
+        raise ValueError("nome sem letras ou números")
+    with _trava_criacao, trava(pasta):
+        raiz = ler_voz(pasta)
+        if raiz is None:
+            raise KeyError(pasta.name)
+        destino = pasta.parent / alvo
+        if alvo != pasta.name:
+            if existe(vozes_dir, novo_nome):
+                raise FileExistsError(f"já existe a voz {novo_nome!r}")
+            try:
+                os.rename(pasta, destino)
+            except OSError as erro:
+                raise FileExistsError(f"já existe a pasta {destino}") from erro
+        gravar_json(destino / "voz.json", {**raiz, "nome": novo_nome.strip()})
+    return destino
+
+
+def info_versoes(pasta: Path, grupo: str) -> dict:
+    """Histórico da voz: nome, voz_id, ativa e cada versão com os metadados e `ativa` (bool)."""
+    raiz = ler_voz(pasta) or {}
+    escolhida = ativa(pasta, raiz)
+    lista = []
+    for versao in versoes(pasta):
+        meta = meta_versao(pasta, versao, raiz)
+        if meta is not None:
+            lista.append({**meta, "ativa": versao == escolhida})
+    nome = raiz.get("nome") if isinstance(raiz.get("nome"), str) else pasta.name
+    return {"nome": nome, "cliente": grupo, "voz_id": f"{grupo}/{pasta.name}", "ativa": escolhida, "versoes": lista}
+
+
+def da_dona(vozes_dir: Path, voz_id: str, cliente: str | None) -> Path | None:
+    """A pasta da voz só se `cliente` for o dono (sem cliente: só as compartilhadas). Quem só pode usar uma
+    compartilhada não pode trocar a versão dela para todos."""
+    dono = cliente if cliente is not None else COMPARTILHADAS
+    if not isinstance(voz_id, str) or voz_id.split("/")[0] != dono:
+        return None
+    return resolver(vozes_dir, voz_id=voz_id, cliente=cliente)
