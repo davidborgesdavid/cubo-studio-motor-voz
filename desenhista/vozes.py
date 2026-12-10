@@ -413,6 +413,27 @@ def info_versoes(pasta: Path, grupo: str) -> dict:
     return {"nome": nome, "cliente": grupo, "voz_id": f"{grupo}/{pasta.name}", "ativa": escolhida, "versoes": lista}
 
 
+MAX_NOTA = 300
+
+
+def metadados(*, origem: str, atributos: str, semente: int | None, nota: str,
+              velocidade: float | None) -> dict:
+    """Campos estruturados vindos do pedido (POST /vozes). Vazio vira None (origem None = inferida depois).
+    Valor fora da faixa: ValueError."""
+    origem = (origem or "").strip() or None
+    if origem is not None and origem not in ORIGENS:
+        raise ValueError(f"origem inválida: {origem!r} (opções: {', '.join(ORIGENS)})")
+    if semente is not None and (isinstance(semente, bool) or not 0 <= semente <= 2**31 - 1):
+        raise ValueError("semente fora da faixa")
+    if velocidade is not None and not (math.isfinite(velocidade) and VELOCIDADE_MIN <= velocidade <= VELOCIDADE_MAX):
+        raise ValueError(f"velocidade fora de {VELOCIDADE_MIN}–{VELOCIDADE_MAX}")
+    nota = (nota or "").strip()
+    if len(nota) > MAX_NOTA:
+        raise ValueError(f"nota com mais de {MAX_NOTA} caracteres")
+    return {"origem": origem, "atributos": (atributos or "").strip() or None, "semente": semente,
+            "nota": nota or None, "velocidade": velocidade}
+
+
 def da_dona(vozes_dir: Path, voz_id: str, cliente: str | None) -> Path | None:
     """A pasta da voz só se `cliente` for o dono (sem cliente: só as compartilhadas). Quem só pode usar uma
     compartilhada não pode trocar a versão dela para todos."""

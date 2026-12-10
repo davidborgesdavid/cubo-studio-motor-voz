@@ -6,9 +6,15 @@ interno do time, nada comercial.
 
     POST   /desenhar       {"descricao", "texto", "idioma", "semente"} -> audio/wav  (voz nova por descrição)
     GET    /vozes          vozes salvas (cada uma com o "cliente" dono e o "voz_id" = "grupo/slug")
-    POST   /vozes          multipart: nome, texto_referencia, descricao, idioma, cliente, audio (WAV) -> cria a voz
+    POST   /vozes          multipart: nome, texto_referencia, descricao, idioma, cliente, audio (WAV), e opcionais
+                           origem, atributos, semente, nota, velocidade -> cria a voz; com versao_de="grupo/slug"
+                           (+ ativar) cria a próxima versão dessa voz (só o dono: cliente igual ao grupo)
     DELETE /vozes/{nome}
-    POST   /falar          {"voz", "voz_id"?, "cliente"?, "texto", "idioma", "semente", "velocidade"?} -> audio/wav
+    GET    /vozes/{grupo}/{slug}/versoes?cliente=           histórico (quem pode usar a voz)
+    POST   /vozes/{grupo}/{slug}/ativar      {"versao", "cliente"?}       (só o dono)
+    POST   /vozes/{grupo}/{slug}/renomear    {"novo_nome", "cliente"?}    (só o dono; nome único)
+    DELETE /vozes/{grupo}/{slug}/versoes/{versao}?cliente=  (só o dono; nem a ativa nem a única)
+    POST   /falar          {"voz", "voz_id"?, "cliente"?, "versao"?, "texto", "idioma", "semente", "velocidade"?}
     POST   /descarregar    tira o modelo da GPU
     GET    /health
 
@@ -23,7 +29,6 @@ from __future__ import annotations
 
 import gc
 import io
-import json
 import logging
 import os
 import shutil
@@ -115,6 +120,17 @@ class PedidoFala(BaseModel):
     velocidade: float | None = Field(default=None, ge=0.5, le=2.0)  # sem ela: a padrão do voz.json
     voz_id: str | None = Field(default=None, max_length=140)  # "grupo/slug", resolvido pelo motor
     cliente: str | None = Field(default=None, max_length=50)  # sem ele: só vozes compartilhadas
+    versao: str | None = Field(default=None, max_length=10)  # sem ela: a ativa
+
+
+class PedidoAtivar(BaseModel):
+    versao: str = Field(min_length=2, max_length=10)
+    cliente: str | None = Field(default=None, max_length=50)
+
+
+class PedidoRenomear(BaseModel):
+    novo_nome: str = Field(min_length=1, max_length=100)
+    cliente: str | None = Field(default=None, max_length=50)
 
 
 _trava = threading.Lock()
@@ -177,8 +193,24 @@ def _idioma(idioma: str) -> str:
 
 
 def _esquecer_prompts(pasta: Path) -> None:
-    for chave in [c for c in _prompts if c[0] == str(pasta)]:
+    """Tira do cache a voz inteira (a raiz e as pastas das versões, que ficam dentro dela)."""
+    raiz = str(pasta)
+    for chave in [c for c in _prompts if c[0] == raiz or c[0].startswith(raiz + os.sep)]:
         del _prompts[chave]
+
+
+def _cliente(cliente: str | None) -> str | None:
+    if cliente is not None and not V.cliente_valido(cliente):
+        raise HTTPException(422, f"cliente inválido: {cliente!r} (minúsculas, números e hífen)")
+    return cliente
+
+
+def _da_dona(grupo: str, voz: str, cliente: str | None) -> Path:
+    # voz de outro dono = voz inexistente (mesma resposta)
+    pasta = V.da_dona(VOZES_DIR, f"{grupo}/{voz}", _cliente(cliente))
+    if pasta is None:
+        raise HTTPException(404, f"voz {grupo}/{voz} não existe")
+    return pasta
 
 
 app = FastAPI(title="desenhista")
@@ -229,14 +261,33 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
           descricao: str = Form("", max_length=500),
           idioma: str = Form("pt"),
           cliente: str = Form(COMPARTILHADAS),
-          audio: UploadFile = File(...)) -> dict:
+          audio: UploadFile = File(...),
+          origem: str = Form(""),
+          atributos: str = Form("", max_length=300),
+          semente: int | None = Form(None),
+          nota: str = Form("", max_length=V.MAX_NOTA),
+          velocidade: float | None = Form(None),
+          versao_de: str | None = Form(None, max_length=140),
+          ativar: bool = Form(True)) -> dict:
     _idioma(idioma)
     if not V.cliente_valido(cliente):
         raise HTTPException(422, f"cliente inválido: {cliente!r} (minúsculas, números e hífen)")
-    if not V.slug(nome):
-        raise HTTPException(422, "nome sem letras ou números")
-    if V.existe(VOZES_DIR, nome):  # checagem rápida; a definitiva é dentro de V.criar, sob trava
-        raise HTTPException(409, f"já existe a voz {nome!r}")
+    try:
+        estruturados = V.metadados(origem=origem, atributos=atributos, semente=semente, nota=nota,
+                                   velocidade=velocidade)
+    except ValueError as erro:
+        raise HTTPException(422, str(erro)) from erro
+    pasta_voz = None
+    if versao_de:
+        # nova versão: a voz tem de ser deste cliente (compartilhadas = sem dono, cliente "compartilhadas")
+        pasta_voz = V.da_dona(VOZES_DIR, versao_de, None if cliente == COMPARTILHADAS else cliente)
+        if pasta_voz is None:
+            raise HTTPException(404, f"voz {versao_de!r} não existe")
+    else:
+        if not V.slug(nome):
+            raise HTTPException(422, "nome sem letras ou números")
+        if V.existe(VOZES_DIR, nome):  # checagem rápida; a definitiva é dentro de V.criar, sob trava
+            raise HTTPException(409, f"já existe a voz {nome!r}")
     dados = audio.file.read()
     try:
         info = sf.info(io.BytesIO(dados))
@@ -245,19 +296,80 @@ def criar(nome: str = Form(..., min_length=1, max_length=100),
     if not 2.0 <= info.duration <= 30.0:
         raise HTTPException(422, f"referência com {info.duration:.1f}s (use de 3 a 15 s)")
 
+    def campos() -> dict:
+        return V.estruturar({"idioma": idioma, "texto_referencia": texto_referencia.strip(),
+                             "descricao": descricao.strip(), "duracao_referencia_s": round(info.duration, 2),
+                             "modelo": MODELO, "criada_em": datetime.now(UTC).isoformat(timespec="seconds"),
+                             **estruturados})
+
+    if pasta_voz is not None:
+        def escrever_versao(pasta: Path) -> dict:
+            (pasta / "referencia.wav").write_bytes(dados)
+            return campos()
+
+        meta = V.nova_versao(pasta_voz, escrever_versao, ativar=ativar)
+        info_voz = V.info_versoes(pasta_voz, versao_de.split("/")[0])
+        return {**meta, "nome": info_voz["nome"], "cliente": info_voz["cliente"], "voz_id": info_voz["voz_id"],
+                "ativa": info_voz["ativa"]}
+
     def escrever(pasta: Path) -> dict:
+        # voz nova fica no layout plano (lida como v1): o código antigo continua lendo, se voltar
         (pasta / "referencia.wav").write_bytes(dados)
-        voz = {"nome": nome.strip(), "idioma": idioma, "texto_referencia": texto_referencia.strip(),
-               "descricao": descricao.strip(), "duracao_referencia_s": round(info.duration, 2),
-               "modelo": MODELO, "criada_em": datetime.now(UTC).isoformat(timespec="seconds")}
-        (pasta / "voz.json").write_text(json.dumps(voz, ensure_ascii=False, indent=2), encoding="utf-8")
+        voz = {"nome": nome.strip(), **campos()}
+        V.gravar_json(pasta / "voz.json", voz)
         return voz
 
     try:
         voz = V.criar(VOZES_DIR, cliente, nome, escrever)
     except FileExistsError as erro:
         raise HTTPException(409, f"já existe a voz {nome!r}") from erro
-    return {**voz, "cliente": cliente, "voz_id": f"{cliente}/{V.slug(nome)}"}
+    return {**voz, "cliente": cliente, "voz_id": f"{cliente}/{V.slug(nome)}", "versao": "v1", "ativa": "v1"}
+
+
+@app.get("/vozes/{grupo}/{voz}/versoes")
+def versoes(grupo: str, voz: str, cliente: str | None = None) -> dict:
+    pasta = V.resolver(VOZES_DIR, voz_id=f"{grupo}/{voz}", cliente=_cliente(cliente))
+    if pasta is None:
+        raise HTTPException(404, f"voz {grupo}/{voz} não existe")
+    return V.info_versoes(pasta, grupo)
+
+
+@app.post("/vozes/{grupo}/{voz}/ativar")
+def ativar_versao(grupo: str, voz: str, pedido: PedidoAtivar) -> dict:
+    pasta = _da_dona(grupo, voz, pedido.cliente)
+    try:
+        V.ativar(pasta, pedido.versao)
+    except KeyError as erro:
+        raise HTTPException(404, f"a voz {grupo}/{voz} não tem a versão {pedido.versao!r}") from erro
+    return V.info_versoes(pasta, grupo)
+
+
+@app.post("/vozes/{grupo}/{voz}/renomear")
+def renomear(grupo: str, voz: str, pedido: PedidoRenomear) -> dict:
+    pasta = _da_dona(grupo, voz, pedido.cliente)
+    try:
+        with _trava:  # o cache de prompt guarda o caminho antigo
+            nova = V.renomear(VOZES_DIR, pasta, pedido.novo_nome)
+            _esquecer_prompts(pasta)
+    except ValueError as erro:
+        raise HTTPException(422, str(erro)) from erro
+    except FileExistsError as erro:
+        raise HTTPException(409, f"já existe a voz {pedido.novo_nome!r}") from erro
+    return V.info_versoes(nova, grupo)
+
+
+@app.delete("/vozes/{grupo}/{voz}/versoes/{versao}")
+def apagar_versao(grupo: str, voz: str, versao: str, cliente: str | None = None) -> dict:
+    pasta = _da_dona(grupo, voz, cliente)
+    try:
+        with _trava:
+            V.apagar_versao(pasta, versao)
+            _esquecer_prompts(pasta / V.VERSOES / versao)
+    except KeyError as erro:
+        raise HTTPException(404, f"a voz {grupo}/{voz} não tem a versão {versao!r}") from erro
+    except ValueError as erro:
+        raise HTTPException(409, str(erro)) from erro
+    return V.info_versoes(pasta, grupo)
 
 
 @app.delete("/vozes/{nome}")
@@ -282,17 +394,21 @@ def falar(pedido: PedidoFala) -> Response:
         raise HTTPException(422, f"cliente inválido: {pedido.cliente!r} (minúsculas, números e hífen)")
     # voz de outro dono = voz inexistente (mesma resposta: não confirma que ela existe)
     pasta = V.resolver(VOZES_DIR, nome=pedido.voz, voz_id=pedido.voz_id, cliente=pedido.cliente)
-    voz = V.ler_voz(pasta) if pasta is not None else None
-    if voz is None:
+    if pasta is None or V.ler_voz(pasta) is None:
         raise HTTPException(404, f"voz {pedido.voz!r} não existe")
+    achada = V.referencia(pasta, pedido.versao)  # sem versao: a ativa
+    if achada is None:
+        raise HTTPException(404, f"a voz {pedido.voz!r} não tem a versão {pedido.versao!r}")
+    pasta_ref, voz = achada
     velocidade = V.velocidade_efetiva(pedido.velocidade, voz)
     with _trava:
         modelo = _carregar()
-        chave = V.chave_prompt(pasta)
+        chave = V.chave_prompt(pasta_ref)
         prompt = _prompts.get(chave)
         if prompt is None:
-            _esquecer_prompts(pasta)  # referência trocada: o prompt antigo não vale mais
-            prompt = modelo.create_voice_clone_prompt(ref_audio=str(pasta / "referencia.wav"),
+            for velha in [c for c in _prompts if c[0] == str(pasta_ref)]:  # referência trocada: não vale mais
+                del _prompts[velha]
+            prompt = modelo.create_voice_clone_prompt(ref_audio=str(pasta_ref / "referencia.wav"),
                                                       ref_text=voz["texto_referencia"])
             _prompts[chave] = prompt
         _semear(pedido.semente)

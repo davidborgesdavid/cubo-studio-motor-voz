@@ -248,6 +248,20 @@ def test_da_dona(raiz, voz_id, cliente, ok):
     assert (V.da_dona(raiz, voz_id, cliente) is not None) is ok
 
 
+def test_metadados_do_pedido():
+    assert V.metadados(origem="desenhada", atributos=" male ", semente=3, nota="", velocidade=None) == {
+        "origem": "desenhada", "atributos": "male", "semente": 3, "nota": None, "velocidade": None}
+    assert V.metadados(origem="", atributos="", semente=None, nota="x", velocidade=1.1)["origem"] is None
+
+
+@pytest.mark.parametrize("campos", [{"origem": "inventada"}, {"velocidade": 2.5}, {"semente": -1},
+                                    {"nota": "x" * 301}])
+def test_metadados_invalidos(campos):
+    base = {"origem": "clonada", "atributos": "", "semente": None, "nota": "", "velocidade": None}
+    with pytest.raises(ValueError):
+        V.metadados(**(base | campos))
+
+
 def test_gravar_json_e_atomico(tmp_path):
     destino = tmp_path / "x.json"
     V.gravar_json(destino, {"a": 1})
