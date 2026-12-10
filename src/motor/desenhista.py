@@ -24,9 +24,15 @@ class ClienteDesenhistaBase(Protocol):
     def desenhar(self, descricao: str, texto: str, idioma: str, semente: int, destino: Path) -> None: ...
     def listar_vozes(self) -> list[dict[str, Any]]: ...
     def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
-                  idioma: str, cliente: str = "compartilhadas") -> dict[str, Any]: ...
+                  idioma: str, cliente: str = "compartilhadas", *, versao_de: str | None = None,
+                  ativar: bool = True, metadados: dict[str, Any] | None = None) -> dict[str, Any]: ...
+    def versoes(self, voz_id: str, cliente: str | None = None) -> dict[str, Any]: ...
+    def ativar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]: ...
+    def renomear_voz(self, voz_id: str, novo_nome: str, cliente: str | None = None) -> dict[str, Any]: ...
+    def apagar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]: ...
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
-              destino: Path, voz_id: str | None = None, cliente: str | None = None) -> None: ...
+              destino: Path, voz_id: str | None = None, cliente: str | None = None,
+              versao: str | None = None) -> None: ...
     def descarregar(self) -> None: ...
     def saude(self, timeout_s: float | None = None) -> dict[str, Any]: ...
 
@@ -60,17 +66,42 @@ class ClienteDesenhista:
         return self._pedir("GET", "/vozes").json()["vozes"]
 
     def criar_voz(self, nome: str, referencia: Path, texto_referencia: str, descricao: str,
-                  idioma: str, cliente: str = "compartilhadas") -> dict[str, Any]:
+                  idioma: str, cliente: str = "compartilhadas", *, versao_de: str | None = None,
+                  ativar: bool = True, metadados: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Cria a voz; com `versao_de` ("grupo/slug"), cria a próxima versão dessa voz (ativa se `ativar`).
+        `metadados`: origem, atributos, semente, nota, velocidade (None não vai)."""
+        dados: dict[str, str] = {"nome": nome, "texto_referencia": texto_referencia, "descricao": descricao,
+                                 "idioma": idioma, "cliente": cliente}
+        dados.update({k: str(v) for k, v in (metadados or {}).items() if v is not None})
+        if versao_de is not None:
+            dados.update(versao_de=versao_de, ativar="true" if ativar else "false")
         with referencia.open("rb") as arquivo:
-            return self._pedir("POST", "/vozes", data={"nome": nome, "texto_referencia": texto_referencia,
-                                                       "descricao": descricao, "idioma": idioma,
-                                                       "cliente": cliente},
+            return self._pedir("POST", "/vozes", data=dados,
                                files={"audio": (referencia.name, arquivo, "audio/wav")}).json()
 
+    @staticmethod
+    def _cliente(cliente: str | None) -> dict[str, str]:
+        return {"cliente": cliente} if cliente is not None else {}
+
+    def versoes(self, voz_id: str, cliente: str | None = None) -> dict[str, Any]:
+        return self._pedir("GET", f"/vozes/{voz_id}/versoes", params=self._cliente(cliente)).json()
+
+    def ativar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]:
+        return self._pedir("POST", f"/vozes/{voz_id}/ativar", json={"versao": versao, **self._cliente(cliente)}).json()
+
+    def renomear_voz(self, voz_id: str, novo_nome: str, cliente: str | None = None) -> dict[str, Any]:
+        return self._pedir("POST", f"/vozes/{voz_id}/renomear",
+                           json={"novo_nome": novo_nome, **self._cliente(cliente)}).json()
+
+    def apagar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]:
+        return self._pedir("DELETE", f"/vozes/{voz_id}/versoes/{versao}", params=self._cliente(cliente)).json()
+
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
-              destino: Path, voz_id: str | None = None, cliente: str | None = None) -> None:
+              destino: Path, voz_id: str | None = None, cliente: str | None = None,
+              versao: str | None = None) -> None:
         """`voz_id` ("grupo/slug", do GET /vozes) diz exatamente qual pasta; `cliente` limita às vozes dele e às
-        compartilhadas. O desenhista confere os dois de novo (sem cliente, só compartilhadas)."""
+        compartilhadas. O desenhista confere os dois de novo (sem cliente, só compartilhadas). `versao`: sem ela,
+        a ativa."""
         corpo: dict[str, Any] = {"voz": voz, "texto": texto, "idioma": idioma, "semente": semente}
         if velocidade is not None:
             corpo["velocidade"] = velocidade
@@ -78,6 +109,8 @@ class ClienteDesenhista:
             corpo["voz_id"] = voz_id
         if cliente is not None:
             corpo["cliente"] = cliente
+        if versao is not None:
+            corpo["versao"] = versao
         destino.write_bytes(self._pedir("POST", "/falar", json=corpo).content)
 
     def descarregar(self) -> None:
