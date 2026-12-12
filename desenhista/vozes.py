@@ -39,6 +39,9 @@ VELOCIDADE_MIN, VELOCIDADE_MAX = 0.5, 2.0
 VERSAO = re.compile(r"v[1-9][0-9]{0,5}")
 VERSOES = "versoes"
 ORIGENS = ("desenhada", "clonada")
+# VOZES_DIR/amostras/<grupo>/<slug>/<versao>.wav: a frase padrão da biblioteca em cada voz (POST /amostras). O nome
+# é reservado: nenhum cliente pode se chamar "amostras" (a pasta não é grupo de vozes).
+PASTA_AMOSTRAS = "amostras"
 PREFIXO_DESENHADA = "Voz desenhada ("  # descrição das vozes desenhadas antes dos metadados estruturados
 _DESCRICAO_DESENHADA = re.compile(r"Voz desenhada \(OmniVoice, semente (\d+)[^)]*\): (.*)", re.DOTALL)
 # campos que são da voz (raiz), não da versão
@@ -50,7 +53,7 @@ _trava_travas = threading.Lock()
 
 
 def cliente_valido(cliente: object) -> bool:
-    return isinstance(cliente, str) and CLIENTE.fullmatch(cliente) is not None
+    return isinstance(cliente, str) and CLIENTE.fullmatch(cliente) is not None and cliente != PASTA_AMOSTRAS
 
 
 def slug(nome: str) -> str:
@@ -102,8 +105,10 @@ def listar(vozes_dir: Path) -> list[dict]:
         versao = ativa(pasta, voz)
         meta = (meta_versao(pasta, versao, voz) if versao else None) or estruturar(voz)
         meta.pop("versao", None)
+        amostra = caminho_amostra(vozes_dir, f"{grupo}/{pasta.name}", versao) if versao else None
         vozes.append({**meta, "nome": nome, "cliente": grupo, "voz_id": f"{grupo}/{pasta.name}",
-                      "ativa": versao, "versoes": len(versoes(pasta))})
+                      "ativa": versao, "versoes": len(versoes(pasta)),
+                      **({"amostra": amostra.relative_to(vozes_dir).as_posix()} if amostra and amostra.is_file() else {})})
     return sorted(vozes, key=lambda v: (v["cliente"] != COMPARTILHADAS, v["cliente"], v["nome"].casefold()))
 
 
@@ -201,6 +206,26 @@ def velocidade_padrao(voz: dict) -> float | None:
 def velocidade_efetiva(pedida: float | None, voz: dict) -> float | None:
     """A do pedido; sem ela, a padrão da voz; sem nenhuma, None (ritmo natural)."""
     return pedida if pedida is not None else velocidade_padrao(voz)
+
+
+def caminho_amostra(vozes_dir: Path, voz_id: str, versao: str) -> Path | None:
+    """Onde fica a amostra global da versão; None se o voz_id ("grupo/slug") ou a versão forem inválidos."""
+    partes = voz_id.split("/") if isinstance(voz_id, str) else []
+    if (len(partes) != 2 or not cliente_valido(partes[0]) or SLUG.fullmatch(partes[1]) is None
+            or not isinstance(versao, str) or VERSAO.fullmatch(versao) is None):
+        return None
+    return vozes_dir / PASTA_AMOSTRAS / partes[0] / partes[1] / f"{versao}.wav"
+
+
+def gravar_amostra(destino: Path, dados: bytes) -> None:
+    """Grava a amostra sem deixar arquivo pela metade (temporário + rename)."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    temporario = destino.with_name(f".{destino.name}.tmp-{uuid.uuid4().hex}")
+    try:
+        temporario.write_bytes(dados)
+        os.replace(temporario, destino)
+    finally:
+        temporario.unlink(missing_ok=True)
 
 
 # ---- versões ---------------------------------------------------------------------------------------------------

@@ -200,3 +200,29 @@ def test_velocidade_padrao(valor, efetiva):
 @pytest.mark.parametrize("pedida,esperada", [(None, 0.9), (1.3, 1.3)])
 def test_velocidade_do_pedido_vence_a_padrao(pedida, esperada):
     assert V.velocidade_efetiva(pedida, {"nome": "X", "velocidade": 0.9}) == esperada
+
+
+# ---- amostras globais (biblioteca de vozes, 12/12/2026) ---------------------------------------------------------
+
+def test_amostras_nao_e_grupo_de_vozes(raiz):
+    assert V.cliente_valido("amostras") is False
+    (raiz / "amostras" / "compartilhadas" / "cubo-doce-1").mkdir(parents=True)
+    assert "amostras" not in {g for g, _ in V.pastas(raiz)}
+
+
+def test_caminho_e_gravacao_da_amostra(raiz):
+    destino = V.caminho_amostra(raiz, "compartilhadas/cubo-doce-1", "v1")
+    assert destino == raiz / "amostras" / "compartilhadas" / "cubo-doce-1" / "v1.wav"
+    V.gravar_amostra(destino, b"RIFF")
+    assert destino.read_bytes() == b"RIFF" and not list(destino.parent.glob(".*"))
+    for voz_id, versao in [("../x", "v1"), ("compartilhadas/../x", "v1"), ("compartilhadas/x", "2"),
+                           ("amostras/x", "v1"), ("a/b/c", "v1"), ("Compartilhadas/x", "v1")]:
+        assert V.caminho_amostra(raiz, voz_id, versao) is None, voz_id
+
+
+def test_listar_traz_a_amostra_da_versao_ativa(raiz):
+    doce = next(v for v in V.listar(raiz) if v["voz_id"] == "compartilhadas/cubo-doce-1")
+    assert "amostra" not in doce
+    V.gravar_amostra(V.caminho_amostra(raiz, "compartilhadas/cubo-doce-1", "v1"), b"RIFF")
+    doce = next(v for v in V.listar(raiz) if v["voz_id"] == "compartilhadas/cubo-doce-1")
+    assert doce["amostra"] == "amostras/compartilhadas/cubo-doce-1/v1.wav"
