@@ -1,0 +1,31 @@
+# Laboratório do motor de voz (app cubo-studio-laboratorio-voz no Coolify). Só a rodada de testes do OmniVoice, na CPU:
+# sem GPU (a da produção fica intocada), 2 CPUs com prioridade baixa (liberação do Wellington, 12/12/2026), sem
+# porta, sem domínio, sem reinício. Vozes e pesos só leitura; grava só em trabalho/laboratorio/voz-<data-hora>/.
+services:
+  lab-voz:
+    build:
+      context: ./desenhista
+      dockerfile: laboratorio/Dockerfile
+    restart: "no"
+    user: "1001:1001"
+    environment:
+      - HOME=/tmp
+      - HF_HOME=/studio/pesos/huggingface
+      - HF_HUB_OFFLINE=1
+      - NUMBA_CACHE_DIR=/tmp/numba_cache
+      - USE_HUB_KERNELS=0
+      - OMP_NUM_THREADS=2
+      - CUDA_VISIBLE_DEVICES=
+      - DESENHISTA_VOZES=/studio/vozes-omni
+      - LAB_VOZES=${LAB_VOZES:-}
+      - LAB_SEMENTE=${LAB_SEMENTE:-42}
+    volumes:
+      - /data/david/cubo-studio/pesos:/studio/pesos:ro
+      - /data/david/cubo-studio/vozes-omni:/studio/vozes-omni:ro
+      - /data/david/cubo-studio/trabalho/laboratorio:/lab
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 6G
