@@ -1,0 +1,16 @@
+# Laboratório (app cubo-studio-laboratorio-voz): só a suíte pytest do motor-voz. 2 CPUs com prioridade baixa, sem porta,
+# sem domínio, sem reinício, sem pasta montada.
+services:
+  lab-voz:
+    build:
+      context: .
+      dockerfile: laboratorio/Dockerfile.suite
+    restart: "no"
+    healthcheck:
+      disable: true
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
