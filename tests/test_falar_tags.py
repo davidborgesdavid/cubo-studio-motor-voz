@@ -137,3 +137,55 @@ def test_manifest_explica_as_tags(motor_t):
     falar = next(c for c in motor_t.capacidades if c.nome == "falar")
     descricao = falar.parametros["properties"]["texto"]["description"]
     assert "[pausa]" in descricao and "[ôh!]" in descricao and "meio da frase" in descricao
+
+
+# ---- revisão da parte C (12/12/2026) ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("voz", ["David", "Cubo Doce 1"])
+def test_roteiro_com_mais_de_30_trechos_e_recusado(motor_t, cliente_falso, desenhista_falso, tmp_path, voz):
+    """I1: teto de 30 trechos por roteiro."""
+    texto = " [pausa] ".join(f"Frase {i}" for i in range(31))
+    with pytest.raises(ErroDeJob) as erro:
+        motor_t.processar(_job(tmp_path, {"voz": voz, "texto": texto}), _progresso)
+    assert erro.value.codigo == "ENTRADA_INVALIDA"
+    assert "31 trechos" in str(erro.value) and "máximo 30" in str(erro.value)
+    assert cliente_falso.pedidos == [] and desenhista_falso.falas == []
+
+
+def test_roteiro_com_30_trechos_passa(motor_t, desenhista_falso, tmp_path, monkeypatch):
+    from motor import voz as modulo
+    monkeypatch.setattr(modulo, "_duracao", lambda audio: 1.0)
+    texto = " [pausa] ".join(f"Frase {i}" for i in range(30))
+    motor_t.processar(_job(tmp_path, {"voz": "Cubo Doce 1", "texto": texto, "normalizar": False}), _progresso)
+    assert len(desenhista_falso.falas) == 30
+
+
+def test_pausas_seguidas_somam_no_audio(motor_t, desenhista_falso, tmp_path):
+    job = _job(tmp_path, {"voz": "Cubo Doce 1", "texto": "Oi [pausa][pausa] tchau"})
+    saidas = motor_t.processar(job, _progresso)
+    assert _quadros(saidas[0]) == 4800 + 12800 + 4800
+    assert _meta(job)["tags"]["pausas"] == [0.8]
+
+
+def test_trecho_so_com_som_nao_vai_ao_modelo(motor_t, desenhista_falso, tmp_path):
+    """M3: "[pausa] [risada] [pausa]" não manda "[laughter]" sozinho ao OmniVoice."""
+    job = _job(tmp_path, {"voz": "Cubo Doce 1", "texto": "Oi. [pausa] [risada] [pausa] Tchau."})
+    motor_t.processar(job, _progresso)
+    assert [f["texto"] for f in desenhista_falso.falas] == ["Oi.", "Tchau."]
+    meta = _meta(job)
+    assert meta["tags"] == {"pausas": [0.8], "sons": [], "pronuncias": 0}
+    assert any(a.startswith("[risada] sozinho") for a in meta["avisos"])
+
+
+def test_dicionario_com_colchete_nao_vaza(motor_t, desenhista_falso, tmp_path, monkeypatch):
+    """C2: a limpeza final roda depois da normalização (um dicionário com colchete também não passa)."""
+    from motor import voz as modulo
+    real = modulo.normalizar_texto
+
+    def normalizar(texto, dicionario):
+        resultado = real(texto, dicionario)
+        resultado.texto = resultado.texto.replace("mundo", "[mundo]")
+        return resultado
+    monkeypatch.setattr(modulo, "normalizar_texto", normalizar)
+    motor_t.processar(_job(tmp_path, {"voz": "Cubo Doce 1", "texto": "Olá [risada] mundo"}), _progresso)
+    assert desenhista_falso.falas[0]["texto"] == "Olá [laughter] mundo."

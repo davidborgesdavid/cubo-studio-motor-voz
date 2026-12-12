@@ -31,7 +31,8 @@ from .desenhista import ClienteDesenhistaBase, DesenhistaIndisponivel, ErroDesen
 from .emenda import emendar
 from .falado import normalizar as normalizar_texto
 from .pronuncia import Pronuncias, proibidas_no_texto, termos_globais
-from .tags import SONS_LIBERADOS, Pausa, analisar, catalogo, trocar_marcas
+from .tags import (AVISO_SIMBOLOS, MAX_TRECHOS, PAUSA_MAXIMA, SONS_LIBERADOS, Pausa, analisar, catalogo,
+                   limpar_simbolos, trocar_marcas)
 from .voicebox import ClienteVoiceboxBase, ErroVoicebox, ModeloBaixando, VoiceboxIndisponivel
 
 log = logging.getLogger(__name__)
@@ -118,7 +119,8 @@ PARAMETROS_FALAR = _esquema({
               "description": "texto a falar; sem ele, usa a entrada .txt. Tags: [pausa] (0,4 s), [pausa longa] (1 s), "
                              "{termo|pronúncia} (pronúncia só ali) e, só nas vozes OmniVoice, os sons não verbais "
                              "[risada], [suspiro], [ôh!], [ãh?], [hmm], sempre no meio da frase. Tag que não vale "
-                             "sai do texto e vira aviso no fala.json"},
+                             "sai do texto e vira aviso no fala.json. Pausas seguidas somam (até 3 s); no máximo "
+                             "30 trechos (pedaços entre pausas) por fala"},
     "modelo": {"type": "string", "enum": MODELOS,
                "description": "motor TTS do Voicebox; padrão: o do perfil. Vozes OmniVoice ignoram"},
     "tamanho_modelo": {"type": "string", "enum": TAMANHOS, "description": "só para qwen/tada (padrão 1.7B)"},
@@ -1004,14 +1006,25 @@ class MotorVoz(Motor):
                 falado = resultado.texto
                 substituicoes += [s for s in resultado.substituicoes if s not in substituicoes]
                 avisos += [a for a in resultado.avisos if a not in avisos]
-            tem_palavras = tem_palavras or re.search(r"\w", trocar_marcas(falado, sem_sons)) is not None
-            falado = trocar_marcas(falado, roteiro.marcas)
-            if falado.strip():
-                pedacos.append(falado)
+            # limpeza final, em qualquer idioma e normalizando ou não: colchete, chave e barra que sobraram (ou que o
+            # dicionário trouxe) saem ANTES de as marcas virarem os tokens do OmniVoice
+            falado, sujo = limpar_simbolos(falado)
+            if sujo and AVISO_SIMBOLOS not in avisos:
+                avisos.append(AVISO_SIMBOLOS)
+            sem_som = trocar_marcas(falado, sem_sons)
+            if re.search(r"\w", sem_som) is None:
+                continue  # só som (ou nada) depois da normalização: o modelo não recebe o token sozinho
+            tem_palavras = True
+            pedacos.append(trocar_marcas(falado, roteiro.marcas))
+        pedacos = _juntar_pausas(pedacos)
         falas = [p for p in pedacos if isinstance(p, str)]
         if not falas or not tem_palavras:
             raise ErroDeJob("ENTRADA_INVALIDA", "texto sem nada para falar depois da normalização e das tags "
                                                 "(só emojis, símbolos ou tags?)")
+        if len(falas) > MAX_TRECHOS:
+            raise ErroDeJob("ENTRADA_INVALIDA",
+                            f"roteiro com {len(falas)} trechos (máximo {MAX_TRECHOS}): cada [pausa] abre um trecho "
+                            "novo; use menos pausas ou divida o roteiro em mais de uma fala")
         texto_falado = "\n".join(falas)
         if len(texto_falado) > MAX_CARACTERES:
             raise ErroDeJob("ENTRADA_INVALIDA",
@@ -1129,6 +1142,17 @@ class MotorVoz(Motor):
             if erro.status == 404:
                 raise ErroDeJob("NAO_ENCONTRADO", f"Voicebox: {erro.detalhe}") from erro
             raise ErroDeJob("FALHA_FERRAMENTA", f"Voicebox HTTP {erro.status}: {erro.detalhe}") from erro
+
+
+def _juntar_pausas(pedacos: list[str | float]) -> list[str | float]:
+    """Silêncios seguidos (um trecho sumiu na normalização) viram um só, até PAUSA_MAXIMA."""
+    juntos: list[str | float] = []
+    for pedaco in pedacos:
+        if not isinstance(pedaco, str) and juntos and not isinstance(juntos[-1], str):
+            juntos[-1] = min(PAUSA_MAXIMA, round(juntos[-1] + pedaco, 3))
+        else:
+            juntos.append(pedaco)
+    return juntos
 
 
 def _whisper(nome: str) -> bool:

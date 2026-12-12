@@ -105,3 +105,64 @@ def test_catalogo():
     assert [s["tag"] for s in c["sons"]] == ["risada", "suspiro", "ôh!", "ãh?", "hmm"]
     assert c["emocoes"] == [{"tag": "animado", "disponivel": False}, {"tag": "calmo", "disponivel": False}]
     assert all(s["liberado"] for s in catalogo()["sons"])
+
+
+# ---- revisão da parte C (12/12/2026): entradas malucas -------------------------------------------------------
+
+@pytest.mark.parametrize("texto", ["Olá {a|[laughter]} mundo", "Olá {a|[pausa]} mundo", "Olá {[pausa]|x} mundo",
+                                   "Olá {a]|b} mundo"])
+@pytest.mark.parametrize("omnivoice", [True, False])
+def test_pronuncia_com_colchete_e_recusada(texto, omnivoice):
+    """C1: o lado falado (ou o termo) com colchete injetava tag crua no modelo."""
+    r = analisar(texto, omnivoice=omnivoice)
+    assert _falas(r) == ["Olá mundo"] and r.pronuncias == [] and r.marcas == {}
+    assert len(r.avisos) == 1 and r.avisos[0].startswith("pronúncia inválida")
+
+
+@pytest.mark.parametrize("texto,falado", [("Olá {SGT|} mundo", "Olá SGT mundo"), ("Olá {|ésse} mundo", "Olá ésse mundo"),
+                                          ("Olá { |ésse} mundo", "Olá ésse mundo"), ("Olá {|} mundo", "Olá mundo")])
+def test_pronuncia_com_lado_vazio_avisa_e_tira_as_chaves(texto, falado):
+    """M4: {SGT|} e {|x} são pronúncia inválida: aviso e sem chaves nem barra."""
+    r = analisar(texto, omnivoice=True)
+    assert _falas(r) == [falado] and r.pronuncias == []
+    assert len(r.avisos) == 1 and r.avisos[0].startswith("pronúncia inválida")
+
+
+@pytest.mark.parametrize("texto", ["Olá [sem fechar mundo", "Olá ] solto [ mundo", "Olá {a|b sem fechar",
+                                   "Olá {a|b|c} mundo", "Olá {a\n|b} mundo", "Olá [" + "x" * 90 + "] mundo"])
+def test_simbolo_solto_sai_do_trecho(texto):
+    """C2: colchete, chave e barra que sobraram não chegam ao modelo, normalizando ou não."""
+    r = analisar(texto, omnivoice=True)
+    assert r.trechos and not any(c in t for t in _falas(r) for c in "[]{}|")
+    assert "símbolos soltos ([ ] { } |) saíram do texto" in r.avisos
+
+
+def test_marca_escrita_a_mao_nao_vira_som():
+    r = analisar("Olá [risada] xqsomrisadaxq e xqproaxq mundo", omnivoice=True)
+    assert _falas(r) == ["Olá [laughter] e mundo"] and r.sons == ["risada"]
+
+
+@pytest.mark.parametrize("texto", ["Olá 【pausa】 mundo", "Olá ［pausa］ mundo"])
+def test_colchete_de_largura_cheia_vale_como_tag(texto):
+    assert analisar(texto, omnivoice=True).pedacos == [Trecho("Olá"), Pausa(0.4), Trecho("mundo")]
+
+
+@pytest.mark.parametrize("texto,segundos", [("A [pausa][pausa] B", 0.8), ("A [pausa] [pausa longa] B", 1.4),
+                                            ("A [pausa longa][pausa longa][pausa longa][pausa longa] B", 3.0),
+                                            ("A [pausa] [animado] [pausa] B", 0.8)])
+def test_pausas_seguidas_viram_uma_ate_3s(texto, segundos):
+    """I1: pausas seguidas somam (no máximo 3 s)."""
+    r = analisar(texto, omnivoice=True)
+    assert r.pedacos == [Trecho("A"), Pausa(segundos), Trecho("B")]
+    assert r.resumo()["pausas"] == [segundos]
+
+
+@pytest.mark.parametrize("omnivoice", [True, False])
+def test_trecho_so_com_som_nao_vai_sozinho(omnivoice):
+    """M3: "[pausa] [risada] [pausa]" não manda só o som ao modelo: sai com aviso e as pausas viram uma."""
+    r = analisar("Oi. [pausa] [risada] [pausa] Tchau.", omnivoice=omnivoice)
+    assert r.pedacos == [Trecho("Oi."), Pausa(0.8), Trecho("Tchau.")]
+    assert r.sons == []
+    if omnivoice:
+        assert "[risada] sozinho, sem palavras em volta, saiu do texto (o som precisa de texto antes e depois)" \
+            in r.avisos
