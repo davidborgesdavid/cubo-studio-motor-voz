@@ -114,7 +114,11 @@ _PARAMETROS_VERSAO = {
 
 PARAMETROS_FALAR = _esquema({
     "voz": {"type": "string", "description": "nome ou id do perfil de voz no Voicebox"},
-    "texto": {"type": "string", "description": "texto a falar; sem ele, usa a entrada .txt"},
+    "texto": {"type": "string",
+              "description": "texto a falar; sem ele, usa a entrada .txt. Tags: [pausa] (0,4 s), [pausa longa] (1 s), "
+                             "{termo|pronúncia} (pronúncia só ali) e, só nas vozes OmniVoice, os sons não verbais "
+                             "[risada], [suspiro], [ôh!], [ãh?], [hmm], sempre no meio da frase. Tag que não vale "
+                             "sai do texto e vira aviso no fala.json"},
     "modelo": {"type": "string", "enum": MODELOS,
                "description": "motor TTS do Voicebox; padrão: o do perfil. Vozes OmniVoice ignoram"},
     "tamanho_modelo": {"type": "string", "enum": TAMANHOS, "description": "só para qwen/tada (padrão 1.7B)"},
@@ -441,7 +445,7 @@ class MotorVoz(Motor):
             "descricao": p.get("description"),
             "cliente": COMPARTILHADAS,
         } for p in perfis]
-        resultado: dict[str, Any] = {"vozes": vozes}
+        resultado: dict[str, Any] = {"vozes": vozes, "tags": catalogo(self.sons_liberados)}
         if self.desenhista is not None:
             try:
                 omni = self._chamar(self.desenhista.listar_vozes)

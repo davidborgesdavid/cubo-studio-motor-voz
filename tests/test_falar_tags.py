@@ -114,3 +114,26 @@ def test_voicebox_sem_tags_continua_igual(motor_t, cliente_falso, tmp_path):
     assert [p["text"] for p in cliente_falso.pedidos] == ["Gere lides em São Paulo."]
     meta = _meta(job)
     assert meta["geracao_id"] == "g-1" and "geracoes" not in meta and meta["duracao_s"] == 0.3
+
+
+def test_listar_vozes_traz_as_tags_e_os_sons_ligados(motor_t, tmp_path):
+    job = Job(id="j2", capacidade="listar-vozes", entradas=[], parametros={}, pasta=tmp_path / "trabalho" / "j2")
+    (job.pasta / "saida").mkdir(parents=True)
+    tags = json.loads(motor_t.processar(job, _progresso)[0].read_text(encoding="utf-8"))["tags"]
+    assert {"tag": "risada", "nome": "risada", "omnivoice": "[laughter]", "liberado": True} in tags["sons"]
+    assert {"tag": "hmm", "nome": "desagrado", "omnivoice": "[dissatisfaction-hnn]", "liberado": False} in tags["sons"]
+    assert tags["pronuncia"] == "{termo|pronúncia}"
+
+
+def test_motor_padrao_liga_os_cinco_sons(motor, desenhista_falso, tmp_path):
+    job = _job(tmp_path, {"voz": "Cubo Doce 1", "texto": "Nossa [ôh!] que bom [ãh?] e [hmm] enfim [suspiro] tchau"})
+    motor.processar(job, _progresso)
+    assert desenhista_falso.falas[0]["texto"] == (
+        "Nossa [surprise-oh] que bom [question-ah] e [dissatisfaction-hnn] enfim [sigh] tchau.")
+    assert _meta(job)["tags"]["sons"] == ["surpresa", "pergunta", "desagrado", "suspiro"]
+
+
+def test_manifest_explica_as_tags(motor_t):
+    falar = next(c for c in motor_t.capacidades if c.nome == "falar")
+    descricao = falar.parametros["properties"]["texto"]["description"]
+    assert "[pausa]" in descricao and "[ôh!]" in descricao and "meio da frase" in descricao
