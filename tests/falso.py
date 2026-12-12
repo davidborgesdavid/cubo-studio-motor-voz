@@ -157,6 +157,7 @@ class DesenhistaFalso:
         self.gestoes: list[tuple[Any, ...]] = []
         self.criadas: list[dict[str, Any]] = []
         self.falas: list[dict[str, Any]] = []
+        self.amostras_pedidas: list[dict[str, Any]] = []
         self.descarregamentos = 0
         self.vram_mb = 0
         self.erro: Exception | None = None
@@ -247,6 +248,13 @@ class DesenhistaFalso:
         self.falas.append({"voz": voz, "texto": texto, "idioma": idioma, "semente": semente,
                            "velocidade": velocidade, "voz_id": voz_id, "cliente": cliente, "versao": versao})
         escrever_wav(destino)
+
+    def gerar_amostra(self, voz_id: str, versao: str | None = None, refazer: bool = False) -> dict[str, Any]:
+        if self.erro is not None:
+            raise self.erro
+        self.amostras_pedidas.append({"voz_id": voz_id, "versao": versao, "refazer": refazer})
+        versao = versao or self._voz(voz_id).get("ativa") or "v1"
+        return {"voz_id": voz_id, "versao": versao, "arquivo": f"amostras/{voz_id}/{versao}.wav", "gerada": True}
 
     def descarregar(self) -> None:
         self.descarregamentos += 1

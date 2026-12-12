@@ -30,6 +30,7 @@ class ClienteDesenhistaBase(Protocol):
     def ativar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]: ...
     def renomear_voz(self, voz_id: str, novo_nome: str, cliente: str | None = None) -> dict[str, Any]: ...
     def apagar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]: ...
+    def gerar_amostra(self, voz_id: str, versao: str | None = None, refazer: bool = False) -> dict[str, Any]: ...
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
               destino: Path, voz_id: str | None = None, cliente: str | None = None,
               versao: str | None = None) -> None: ...
@@ -95,6 +96,14 @@ class ClienteDesenhista:
 
     def apagar_versao(self, voz_id: str, versao: str, cliente: str | None = None) -> dict[str, Any]:
         return self._pedir("DELETE", f"/vozes/{voz_id}/versoes/{versao}", params=self._cliente(cliente)).json()
+
+    def gerar_amostra(self, voz_id: str, versao: str | None = None, refazer: bool = False) -> dict[str, Any]:
+        """POST /amostras: a frase padrão da biblioteca na voz (a versão pedida ou a ativa), guardada pelo desenhista
+        em amostras/<grupo>/<slug>/<versao>.wav. Já existindo (e sem refazer), não gera de novo."""
+        corpo: dict[str, Any] = {"voz_id": voz_id, "refazer": refazer}
+        if versao is not None:
+            corpo["versao"] = versao
+        return self._pedir("POST", "/amostras", json=corpo).json()
 
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
               destino: Path, voz_id: str | None = None, cliente: str | None = None,

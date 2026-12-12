@@ -221,6 +221,13 @@ PARAMETROS_GERENCIAR = _esquema({
                 "description": "dono da voz; sem ele, só as compartilhadas. Mudar (ativar, renomear, apagar) só "
                                "o dono: voz compartilhada só sem cliente"},
 }, ["acao", "voz"])
+VOZ_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,49}/[a-z0-9]+(?:-[a-z0-9]+)*")  # sempre com fullmatch
+PARAMETROS_AMOSTRA = _esquema({
+    "voz_id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,49}/[a-z0-9]+(?:-[a-z0-9]+)*$",
+               "description": "grupo/slug da voz OmniVoice (o voz_id do desenhista)"},
+    "versao": {**_VERSAO, "description": "a versão (padrão: a ativa)"},
+    "refazer": {"type": "boolean", "default": False, "description": "gera de novo mesmo se a amostra já existe"},
+}, ["voz_id"])
 
 
 class MotorVoz(Motor):
@@ -233,6 +240,7 @@ class MotorVoz(Motor):
         Capacidade(nome="desenhar-voz", pesada=True, vram_mb=VRAM_DESENHAR_MB, parametros=PARAMETROS_DESENHAR),
         Capacidade(nome="pronuncia", pesada=False, vram_mb=0, parametros=PARAMETROS_PRONUNCIA),
         Capacidade(nome="gerenciar-voz", pesada=False, vram_mb=0, parametros=PARAMETROS_GERENCIAR),
+        Capacidade(nome="amostra-voz", pesada=True, vram_mb=VRAM_DESENHAR_MB, parametros=PARAMETROS_AMOSTRA),
     ]
 
     def __init__(self, cliente: ClienteVoiceboxBase, timeout_s: float = 1800.0, intervalo_s: float = 1.0,
@@ -321,6 +329,8 @@ class MotorVoz(Motor):
             return self._pronuncia(job, progresso)
         if job.capacidade == "gerenciar-voz":
             return self._gerenciar(job, progresso)
+        if job.capacidade == "amostra-voz":
+            return self._amostra(job, progresso)
         raise ErroDeJob("ENTRADA_INVALIDA", f"capacidade desconhecida: {job.capacidade}")
 
     # ---- capacidades ---------------------------------------------------------------------------------------
@@ -406,6 +416,25 @@ class MotorVoz(Motor):
         progresso(1.0, acao)
         return [destino]
 
+    def _amostra(self, job: Job, progresso: Progresso) -> list[Path]:
+        """Amostra global da biblioteca: a frase padrão na voz, uma vez por versão, guardada pelo desenhista em
+        vozes-omni/amostras/<grupo>/<slug>/<versao>.wav (não expira; a central não conta na cota)."""
+        if self.desenhista is None:
+            raise ErroDeJob("FALHA_FERRAMENTA", "desenhista (OmniVoice) não configurado (DESENHISTA_URL)")
+        p = job.parametros
+        voz_id = p.get("voz_id")
+        if not isinstance(voz_id, str) or VOZ_ID_RE.fullmatch(voz_id) is None:
+            raise ErroDeJob("ENTRADA_INVALIDA", "voz_id no formato grupo/slug (ex.: compartilhadas/helena)")
+        versao = _versao_param(p)
+        refazer = _bool_param(p, "refazer", False)
+        self._liberar_voicebox()
+        progresso(0.1, "gerando a amostra (OmniVoice)")
+        resultado = self._chamar(self.desenhista.gerar_amostra, voz_id, versao, refazer)
+        destino = job.saida / "amostra.json"
+        destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
+        progresso(1.0, "amostra pronta" if resultado.get("gerada") else "amostra já existia")
+        return [destino]
+
     def _omni_existente(self, nome: str, cliente: str | None) -> dict[str, Any]:
         """A voz OmniVoice que `cliente` pode usar; senão VOZ_NAO_ENCONTRADA (de outro dono = inexistente)."""
         voz = self._achar_omni(nome, cliente)
@@ -465,6 +494,7 @@ class MotorVoz(Motor):
                     "origem": _origem(v),
                     "ativa": v.get("ativa"),  # None = desenhista não disse (ou voz sem versão válida)
                     "versoes": v.get("versoes") if isinstance(v.get("versoes"), int) else 1,
+                    **({"amostra": v["amostra"]} if isinstance(v.get("amostra"), str) else {}),
                 } for v in omni if _permitida(v, cliente))
         destino = job.saida / "vozes.json"
         destino.write_text(json.dumps(resultado, ensure_ascii=False, indent=2), encoding="utf-8")
