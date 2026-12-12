@@ -141,6 +141,43 @@ def test_manifest_explica_as_tags(motor_t):
 
 # ---- revisão da parte C (12/12/2026) ---------------------------------------------------------------------------
 
+def _atempo_falso(chamadas):
+    """Encolhe o WAV como o atempo faria (quadros / velocidade), sem ffmpeg."""
+    def atempo(wav, velocidade):
+        with wave.open(str(wav), "rb") as w:
+            params, quadros = w.getparams(), w.readframes(w.getnframes())
+        largura = params.sampwidth * params.nchannels
+        n = round(len(quadros) / largura / velocidade)
+        with wave.open(str(wav), "wb") as w:
+            w.setparams(params)
+            w.writeframes(quadros[:n * largura])
+        chamadas.append((wav.name, velocidade))
+    return atempo
+
+
+def test_voicebox_pausa_nao_encolhe_com_a_velocidade(motor_t, cliente_falso, tmp_path, monkeypatch):
+    """M2: a 1,3× a [pausa] continua com 0,4 s (a velocidade vale só para a fala de cada trecho)."""
+    from motor import voz as modulo
+    chamadas = []
+    monkeypatch.setattr(modulo, "_atempo", _atempo_falso(chamadas))
+    monkeypatch.setattr(modulo, "_duracao", lambda audio: 1.0)
+    job = _job(tmp_path, {"voz": "David", "texto": "Olá [pausa] mundo", "velocidade": 1.3})
+    saidas = motor_t.processar(job, _progresso)
+    assert _quadros(saidas[0]) == 2 * round(4800 / 1.3) + 6400
+    assert [v for _, v in chamadas] == [1.3, 1.3]
+    assert _meta(job)["velocidade"] == 1.3
+
+
+def test_voicebox_sem_pausa_ajusta_a_velocidade_uma_vez(motor_t, cliente_falso, tmp_path, monkeypatch):
+    from motor import voz as modulo
+    chamadas = []
+    monkeypatch.setattr(modulo, "_atempo", _atempo_falso(chamadas))
+    monkeypatch.setattr(modulo, "_duracao", lambda audio: 1.0)
+    job = _job(tmp_path, {"voz": "David", "texto": "Olá mundo", "velocidade": 1.3})
+    saidas = motor_t.processar(job, _progresso)
+    assert chamadas == [("fala.wav", 1.3)] and _quadros(saidas[0]) == round(4800 / 1.3)
+
+
 @pytest.mark.parametrize("voz", ["David", "Cubo Doce 1"])
 def test_roteiro_com_mais_de_30_trechos_e_recusado(motor_t, cliente_falso, desenhista_falso, tmp_path, voz):
     """I1: teto de 30 trechos por roteiro."""

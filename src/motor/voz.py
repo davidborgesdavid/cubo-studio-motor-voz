@@ -645,6 +645,8 @@ class MotorVoz(Motor):
 
         self._liberar_para_fala()
         falas = [p for p in pedacos if isinstance(p, str)]
+        # o Voicebox não tem velocidade: o atempo ajusta cada trecho ANTES da emenda, senão a [pausa] encolheria junto
+        vel = None if velocidade is None or abs(float(velocidade) - 1.0) < 1e-3 else float(velocidade)
         wav = job.saida / "fala.wav"
         partes: list[Path | float] = []
         finais: list[dict[str, Any]] = []
@@ -662,6 +664,9 @@ class MotorVoz(Motor):
                 self._chamar(self.cliente.baixar_audio, final["id"], destino)
                 finais.append(final)
                 partes.append(destino)
+                if vel is not None:
+                    progresso(0.9, "ajustando a velocidade")
+                    _atempo(destino, vel)
             if len(pedacos) > 1:
                 progresso(0.92, "emendando os trechos")
                 emendar(partes, wav, converter=_converter_wav)
@@ -669,10 +674,6 @@ class MotorVoz(Motor):
             for parte in partes:
                 if isinstance(parte, Path) and parte != wav:
                     parte.unlink(missing_ok=True)
-        vel = None if velocidade is None or abs(float(velocidade) - 1.0) < 1e-3 else float(velocidade)
-        if vel is not None:
-            progresso(0.95, "ajustando a velocidade")
-            _atempo(wav, vel)
         audio = wav
         if formato == "mp3":
             audio = job.saida / "fala.mp3"
