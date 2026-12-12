@@ -248,3 +248,33 @@ def test_ativar_com_grupo_invalido_da_404(http):
     _criar(http)
     assert http.post("/vozes/..%2Fcubo/teste-lab/ativar", json={"versao": "v1", "cliente": "cubo"}).status_code \
         == 404
+
+
+def test_amostra_gera_uma_vez_por_versao(http, servidor):
+    _criar(http)
+    r = http.post("/amostras", json={"voz_id": "cubo/teste-lab"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"voz_id": "cubo/teste-lab", "versao": "v1", "arquivo": "amostras/cubo/teste-lab/v1.wav",
+                        "gerada": True}
+    assert (servidor.VOZES_DIR / "amostras" / "cubo" / "teste-lab" / "v1.wav").is_file()
+    assert servidor.modelo_falso.geracoes[-1]["texto"] == servidor.FRASE_AMOSTRA
+    n = len(servidor.modelo_falso.geracoes)
+    assert http.post("/amostras", json={"voz_id": "cubo/teste-lab"}).json()["gerada"] is False
+    assert len(servidor.modelo_falso.geracoes) == n                       # já existia: não gera de novo
+    assert http.post("/amostras", json={"voz_id": "cubo/teste-lab", "refazer": True}).json()["gerada"] is True
+    _criar(http, nome="x", versao_de="cubo/teste-lab")                    # v2 ativa: amostra nova
+    r = http.post("/amostras", json={"voz_id": "cubo/teste-lab"}).json()
+    assert r["versao"] == "v2" and r["gerada"] is True
+    lista = http.get("/vozes").json()["vozes"]
+    assert next(v for v in lista if v["voz_id"] == "cubo/teste-lab")["amostra"] == "amostras/cubo/teste-lab/v2.wav"
+
+
+def test_amostra_de_voz_ou_versao_que_nao_existe_da_404(http):
+    _criar(http)
+    assert http.post("/amostras", json={"voz_id": "cubo/nao-existe"}).status_code == 404
+    assert http.post("/amostras", json={"voz_id": "cubo/teste-lab", "versao": "v9"}).status_code == 404
+    assert http.post("/amostras", json={"voz_id": "../teste-lab"}).status_code == 404
+
+
+def test_cliente_amostras_e_reservado(http):
+    assert _criar(http, cliente="amostras").status_code == 422

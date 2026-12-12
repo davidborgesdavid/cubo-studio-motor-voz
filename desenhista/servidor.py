@@ -55,6 +55,11 @@ VOZES_DIR = Path(os.environ.get("DESENHISTA_VOZES", "/studio/vozes-omni"))
 TAXA = 24000
 COMPARTILHADAS = V.COMPARTILHADAS
 IDIOMAS = {"pt", "en", "es", "fr", "de", "it", "ru", "ja", "ko", "zh"}
+# Frase padrão da biblioteca de vozes (a mesma do scripts/amostras-vozes.sh): escrita para ser falada (1ª frase com
+# ponto, frases curtas, vírgula = pausa, sem aspas). Semente 0: a amostra é repetível.
+FRASE_AMOSTRA = ("Olá. Essa é a minha voz, criada pelo Cubo Studio. Uma ferramenta de criação de conteúdo, capaz de "
+                 "produzir vozes. Isso aqui é um teste. E aí, o que achou? Clique no link, e confira as nossas "
+                 "novidades e promoções. Comenta, eu quero, que eu te mando o link agora!")
 
 # Atributos que o OmniVoice entende (omnivoice/utils/voice_design.py): lista fechada, separada por vírgula, no
 # máximo um por grupo. Aceita também os nomes em português abaixo.
@@ -131,6 +136,12 @@ class PedidoAtivar(BaseModel):
 class PedidoRenomear(BaseModel):
     novo_nome: str = Field(min_length=1, max_length=100)
     cliente: str | None = Field(default=None, max_length=50)
+
+
+class PedidoAmostra(BaseModel):
+    voz_id: str = Field(min_length=3, max_length=140)  # "grupo/slug"
+    versao: str | None = Field(default=None, max_length=10)  # sem ela: a ativa
+    refazer: bool = False
 
 
 _trava = threading.Lock()
@@ -433,6 +444,29 @@ def falar(pedido: PedidoFala) -> Response:
                                 speed=velocidade)[0]
         _ultimo_uso = time.monotonic()
     return _wav(audio)
+
+
+@app.post("/amostras")
+def amostra(pedido: PedidoAmostra) -> dict:
+    """A frase padrão na voz (versão pedida ou a ativa), guardada em VOZES_DIR/amostras/<grupo>/<slug>/<versao>.wav.
+    Já existindo (e sem refazer), devolve o caminho sem gerar. Global: a dona da voz é o grupo do voz_id."""
+    grupo = pedido.voz_id.split("/")[0]
+    pasta = V.resolver(VOZES_DIR, voz_id=pedido.voz_id, cliente=grupo)
+    voz = V.ler_voz(pasta) if pasta is not None else None
+    if pasta is None or voz is None:
+        raise HTTPException(404, f"voz {pedido.voz_id!r} não existe")
+    versao = pedido.versao or V.ativa(pasta, voz)
+    destino = V.caminho_amostra(VOZES_DIR, pedido.voz_id, versao) if versao else None
+    if destino is None or V.pasta_versao(pasta, versao) is None:
+        raise HTTPException(404, f"a voz {pedido.voz_id!r} não tem a versão {versao!r}")
+    resposta = {"voz_id": pedido.voz_id, "versao": versao, "arquivo": destino.relative_to(VOZES_DIR).as_posix()}
+    if destino.is_file() and not pedido.refazer:
+        return {**resposta, "gerada": False}
+    nome = voz.get("nome") if isinstance(voz.get("nome"), str) else pasta.name
+    audio = falar(PedidoFala(voz=nome[:100], voz_id=pedido.voz_id, cliente=grupo, versao=versao,
+                             texto=FRASE_AMOSTRA, idioma="pt", semente=0))
+    V.gravar_amostra(destino, audio.body)
+    return {**resposta, "gerada": True}
 
 
 @app.post("/descarregar")
