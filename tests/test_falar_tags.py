@@ -85,3 +85,32 @@ def test_sem_tags_continua_um_pedido_so(motor_t, desenhista_falso, tmp_path):
     motor_t.processar(job, _progresso)
     assert [f["texto"] for f in desenhista_falso.falas] == ["Laive às quinze horas!"]
     assert "tags" not in _meta(job)
+
+
+def test_voicebox_tira_som_e_emocao_mas_faz_a_pausa(motor_t, cliente_falso, tmp_path):
+    job = _job(tmp_path, {"voz": "David", "texto": "[animado]Oi[/animado] [risada] tudo [pausa longa] certo"})
+    saidas = motor_t.processar(job, _progresso)
+    assert [p["text"] for p in cliente_falso.pedidos] == ["Oi tudo.", "Certo."]
+    assert _quadros(saidas[0]) == 4800 + 16000 + 4800
+    meta = _meta(job)
+    assert meta["geracoes"] == ["g-1", "g-2"] and meta["geracao_id"] == "g-2"
+    assert "[risada] só funciona nas vozes OmniVoice; saiu do texto" in meta["avisos"]
+    assert "[animado] ainda não está disponível; o trecho saiu com a voz normal" in meta["avisos"]
+    assert not list(job.saida.glob("fala.parte-*"))
+
+
+@pytest.mark.parametrize("voz", ["David", "Cubo Doce 1"])
+def test_tag_desconhecida_nunca_chega_ao_modelo(motor_t, cliente_falso, desenhista_falso, tmp_path, voz):
+    job = _job(tmp_path, {"voz": voz, "texto": "Olá [xyz] mundo [/pausa] fim", "normalizar": False})
+    motor_t.processar(job, _progresso)
+    enviados = [p["text"] for p in cliente_falso.pedidos] + [f["texto"] for f in desenhista_falso.falas]
+    assert enviados == ["Olá mundo fim"]
+    assert "tag desconhecida [xyz] saiu do texto" in _meta(job)["avisos"]
+
+
+def test_voicebox_sem_tags_continua_igual(motor_t, cliente_falso, tmp_path):
+    job = _job(tmp_path, {"voz": "David", "texto": "Gere leads em SP"})
+    motor_t.processar(job, _progresso)
+    assert [p["text"] for p in cliente_falso.pedidos] == ["Gere lides em São Paulo."]
+    meta = _meta(job)
+    assert meta["geracao_id"] == "g-1" and "geracoes" not in meta and meta["duracao_s"] == 0.3

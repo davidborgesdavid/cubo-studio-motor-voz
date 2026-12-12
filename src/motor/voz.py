@@ -592,7 +592,6 @@ class MotorVoz(Motor):
         if perfil is None:
             raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"voz '{voz}' não existe (veja listar-vozes)")
         pedacos, campos = self._roteiro_falado(texto, idioma, dono_dicionario, normalizar, omnivoice=False)
-        texto_unico = "\n".join(p for p in pedacos if isinstance(p, str))  # provisório até a M4
         if _usa_receita_ptbr(perfil, modelo, idioma):
             # Receita aprovada de ouvido (04/12/2026) para as vozes prontas do Qwen em PT-BR (Cubo Ryan/Sohee).
             # Quem manda instrucao/semente próprias continua no controle.
@@ -600,7 +599,7 @@ class MotorVoz(Motor):
             semente = SEMENTE_PTBR if semente is None else semente
 
         # engine nulo explícito: o Voicebox usa o motor padrão do perfil (omitido, ele assumiria "qwen").
-        pedido: dict[str, Any] = {"profile_id": perfil["id"], "text": texto_unico, "language": idioma, "engine": modelo}
+        pedido: dict[str, Any] = {"profile_id": perfil["id"], "language": idioma, "engine": modelo}
         if tamanho:
             pedido["model_size"] = tamanho
         if semente is not None:
@@ -609,13 +608,31 @@ class MotorVoz(Motor):
             pedido["instruct"] = instrucao
 
         self._liberar_para_fala()
-        progresso(0.05, "enviando ao Voicebox")
-        geracao = self._chamar(self.cliente.gerar, pedido)
-        final = self._esperar_geracao(geracao["id"], progresso)
-
-        progresso(0.9, "baixando áudio")
+        falas = [p for p in pedacos if isinstance(p, str)]
         wav = job.saida / "fala.wav"
-        self._chamar(self.cliente.baixar_audio, final["id"], wav)
+        partes: list[Path | float] = []
+        finais: list[dict[str, Any]] = []
+        try:
+            for pedaco in pedacos:
+                if not isinstance(pedaco, str):
+                    partes.append(pedaco)
+                    continue
+                n = len(finais)
+                progresso(0.05, "enviando ao Voicebox" + (f" (trecho {n + 1} de {len(falas)})" if len(falas) > 1 else ""))
+                geracao = self._chamar(self.cliente.gerar, {**pedido, "text": pedaco})
+                final = self._esperar_geracao(geracao["id"], progresso)
+                progresso(0.9, "baixando áudio")
+                destino = wav if len(pedacos) == 1 else job.saida / f"fala.parte-{n + 1}.wav"
+                self._chamar(self.cliente.baixar_audio, final["id"], destino)
+                finais.append(final)
+                partes.append(destino)
+            if len(pedacos) > 1:
+                progresso(0.92, "emendando os trechos")
+                emendar(partes, wav, converter=_converter_wav)
+        finally:
+            for parte in partes:
+                if isinstance(parte, Path) and parte != wav:
+                    parte.unlink(missing_ok=True)
         vel = None if velocidade is None or abs(float(velocidade) - 1.0) < 1e-3 else float(velocidade)
         if vel is not None:
             progresso(0.95, "ajustando a velocidade")
@@ -626,18 +643,20 @@ class MotorVoz(Motor):
             _converter_mp3(wav, audio)
             wav.unlink(missing_ok=True)
 
+        final = finais[-1]
         meta = job.saida / "fala.json"
         meta.write_text(json.dumps({
             "voz": {"id": perfil["id"], "nome": perfil.get("name")},
             "geracao_id": final["id"],
+            **({"geracoes": [f["id"] for f in finais]} if len(finais) > 1 else {}),
             "modelo": final.get("engine"),
             "tamanho_modelo": final.get("model_size"),
             "idioma": idioma,
-            # com atempo, a duração do Voicebox é a de antes do ajuste: mede o arquivo final (wav ou mp3)
-            "duracao_s": _duracao(audio) if vel is not None else final.get("duration"),
+            # com atempo ou emenda, a duração do Voicebox não é a do arquivo final: mede o arquivo (wav ou mp3)
+            "duracao_s": _duracao(audio) if (vel is not None or len(pedacos) > 1) else final.get("duration"),
             "semente": final.get("seed"),
             "velocidade": vel,
-            "caracteres": len(texto_unico),
+            "caracteres": sum(len(f) for f in falas),
             "arquivo": audio.name,
             **campos,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
