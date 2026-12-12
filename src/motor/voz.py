@@ -28,8 +28,10 @@ from typing import Any
 from .base import ErroDeJob, Job, JobCancelado, Motor, Progresso
 from .contrato import Capacidade
 from .desenhista import ClienteDesenhistaBase, DesenhistaIndisponivel, ErroDesenhista
+from .emenda import emendar
 from .falado import normalizar as normalizar_texto
 from .pronuncia import Pronuncias, proibidas_no_texto, termos_globais
+from .tags import SONS_LIBERADOS, Pausa, analisar, catalogo, trocar_marcas
 from .voicebox import ClienteVoiceboxBase, ErroVoicebox, ModeloBaixando, VoiceboxIndisponivel
 
 log = logging.getLogger(__name__)
@@ -231,11 +233,14 @@ class MotorVoz(Motor):
 
     def __init__(self, cliente: ClienteVoiceboxBase, timeout_s: float = 1800.0, intervalo_s: float = 1.0,
                  dormir: Callable[[float], None] = time.sleep, relogio: Callable[[], float] = time.monotonic,
-                 desenhista: ClienteDesenhistaBase | None = None, pronuncia_dir: Path | None = None):
+                 desenhista: ClienteDesenhistaBase | None = None, pronuncia_dir: Path | None = None,
+                 sons_liberados: frozenset[str] = SONS_LIBERADOS):
         self.cliente = cliente
         self.desenhista = desenhista
         # dicionários de pronúncia por cliente (<pasta>/<cliente>.json); sem pasta, só o global do repo
         self.pronuncias = Pronuncias(pronuncia_dir)
+        # sons não verbais ligados (tags.SONS_LIBERADOS; os testes passam outra lista)
+        self.sons_liberados = frozenset(sons_liberados)
         self.timeout_s = timeout_s
         self.intervalo_s = intervalo_s
         self._dormir = dormir
@@ -485,18 +490,37 @@ class MotorVoz(Motor):
             raise ErroDeJob("VERSAO_NAO_ENCONTRADA", f"a voz '{voz['nome']}' não tem a versão {versao}")
         return _velocidade_padrao(meta)
 
-    def _falar_omni(self, job: Job, progresso: Progresso, voz: dict[str, Any], texto: str, idioma: str,
-                    formato: str, semente: int | None, velocidade: float | None,
-                    cliente: str | None, pronuncia: dict[str, Any], versao: str | None = None) -> list[Path]:
+    def _falar_omni(self, job: Job, progresso: Progresso, voz: dict[str, Any], pedacos: list[str | float],
+                    idioma: str, formato: str, semente: int | None, velocidade: float | None,
+                    cliente: str | None, campos: dict[str, Any], versao: str | None = None) -> list[Path]:
         assert self.desenhista is not None
         semente = 0 if semente is None else semente
         self._liberar_voicebox()
-        progresso(0.1, "gerando fala (OmniVoice)")
         wav = job.saida / "fala.wav"
-        # identidade exata (grupo/slug) + cliente: o desenhista resolve essa pasta e confere o dono de novo. A
-        # versão vai explícita (a ativa da lista), para o fala.json registrar a que falou mesmo se trocarem a ativa
-        self._chamar(self.desenhista.falar, voz["nome"], texto, idioma, semente, velocidade, wav,
-                     voz.get("voz_id"), cliente, versao=versao)
+        falas = [p for p in pedacos if isinstance(p, str)]
+        partes: list[Path | float] = []
+        try:
+            for pedaco in pedacos:
+                if not isinstance(pedaco, str):
+                    partes.append(pedaco)
+                    continue
+                n = sum(1 for p in partes if isinstance(p, Path))
+                progresso(0.1 + 0.8 * n / len(falas), "gerando fala (OmniVoice)"
+                          + (f", trecho {n + 1} de {len(falas)}" if len(falas) > 1 else ""))
+                destino = wav if len(pedacos) == 1 else job.saida / f"fala.parte-{n + 1}.wav"
+                # identidade exata (grupo/slug) + cliente: o desenhista resolve essa pasta e confere o dono de novo. A
+                # versão vai explícita (a ativa da lista), para o fala.json registrar a que falou mesmo se trocarem a
+                # ativa. Todos os trechos com a mesma semente: a voz não muda no meio
+                self._chamar(self.desenhista.falar, voz["nome"], pedaco, idioma, semente, velocidade, destino,
+                             voz.get("voz_id"), cliente, versao=versao)
+                partes.append(destino)
+            if len(pedacos) > 1:
+                progresso(0.92, "emendando os trechos")
+                emendar(partes, wav, converter=_converter_wav)
+        finally:
+            for parte in partes:
+                if isinstance(parte, Path) and parte != wav:
+                    parte.unlink(missing_ok=True)
         audio = wav
         if formato == "mp3":
             audio = job.saida / "fala.mp3"
@@ -511,9 +535,9 @@ class MotorVoz(Motor):
             "duracao_s": _duracao(audio),
             "semente": semente,
             "velocidade": velocidade,
-            "caracteres": len(texto),
+            "caracteres": sum(len(f) for f in falas),
             "arquivo": audio.name,
-            **pronuncia,
+            **campos,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, "concluído")
         return [audio, meta]
@@ -537,16 +561,20 @@ class MotorVoz(Motor):
         if velocidade is not None and (isinstance(velocidade, bool) or not isinstance(velocidade, int | float)
                                        or not 0.5 <= velocidade <= 2.0):
             raise ErroDeJob("ENTRADA_INVALIDA", "velocidade precisa ser número entre 0.5 e 2.0")
+        normalizar = p.get("normalizar", True)
+        if not isinstance(normalizar, bool):
+            raise ErroDeJob("ENTRADA_INVALIDA", "normalizar precisa ser true ou false")
         # o dicionário é o da marca (pronuncia_cliente); sem ela, o do dono das vozes
         dono_dicionario = _cliente_param(p, "pronuncia_cliente") or cliente
-        texto, pronuncia = self._texto_falado(p, texto, idioma, dono_dicionario)
 
-        # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox.
+        # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox. A voz
+        # vem antes do texto: as tags de som só valem no OmniVoice.
         versao = _versao_param(p)
         if modelo is None:
             # voz de outro dono = voz inexistente (mesma mensagem: não confirma que ela existe)
             omni = self._achar_omni(voz, cliente)
             if omni is not None:
+                pedacos, campos = self._roteiro_falado(texto, idioma, dono_dicionario, normalizar, omnivoice=True)
                 ativa = omni.get("ativa")
                 padrao = _velocidade_padrao(omni)
                 if versao is not None and versao != (ativa or "v1"):
@@ -554,8 +582,8 @@ class MotorVoz(Motor):
                 # sem velocidade no pedido: a padrão da versão (voz.json "velocidade", ex.: 0.9 = mais cadenciada)
                 if velocidade is None:
                     velocidade = padrao
-                return self._falar_omni(job, progresso, omni, texto, idioma, formato, semente,
-                                        None if velocidade is None else float(velocidade), cliente, pronuncia,
+                return self._falar_omni(job, progresso, omni, pedacos, idioma, formato, semente,
+                                        None if velocidade is None else float(velocidade), cliente, campos,
                                         versao or ativa)
 
         if versao is not None:
@@ -563,6 +591,8 @@ class MotorVoz(Motor):
         perfil = self._achar_perfil(voz)
         if perfil is None:
             raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"voz '{voz}' não existe (veja listar-vozes)")
+        pedacos, campos = self._roteiro_falado(texto, idioma, dono_dicionario, normalizar, omnivoice=False)
+        texto_unico = "\n".join(p for p in pedacos if isinstance(p, str))  # provisório até a M4
         if _usa_receita_ptbr(perfil, modelo, idioma):
             # Receita aprovada de ouvido (04/12/2026) para as vozes prontas do Qwen em PT-BR (Cubo Ryan/Sohee).
             # Quem manda instrucao/semente próprias continua no controle.
@@ -570,7 +600,7 @@ class MotorVoz(Motor):
             semente = SEMENTE_PTBR if semente is None else semente
 
         # engine nulo explícito: o Voicebox usa o motor padrão do perfil (omitido, ele assumiria "qwen").
-        pedido: dict[str, Any] = {"profile_id": perfil["id"], "text": texto, "language": idioma, "engine": modelo}
+        pedido: dict[str, Any] = {"profile_id": perfil["id"], "text": texto_unico, "language": idioma, "engine": modelo}
         if tamanho:
             pedido["model_size"] = tamanho
         if semente is not None:
@@ -607,9 +637,9 @@ class MotorVoz(Motor):
             "duracao_s": _duracao(audio) if vel is not None else final.get("duration"),
             "semente": final.get("seed"),
             "velocidade": vel,
-            "caracteres": len(texto),
+            "caracteres": len(texto_unico),
             "arquivo": audio.name,
-            **pronuncia,
+            **campos,
         }, ensure_ascii=False, indent=2), encoding="utf-8")
         progresso(1.0, "concluído")
         return [audio, meta]
@@ -895,33 +925,53 @@ class MotorVoz(Motor):
             raise ErroDeJob("ENTRADA_INVALIDA", f"texto com {len(texto)} caracteres (máximo {MAX_CARACTERES})")
         return texto
 
-    def _texto_falado(self, p: dict[str, Any], texto: str, idioma: str | None,
-                      cliente: str | None) -> tuple[str, dict[str, Any]]:
-        """O texto que vai para a voz (pt: normalizado com o dicionário do cliente) e os campos do fala.json.
-
-        As palavras proibidas do cliente são conferidas no texto falado, normalizado ou não."""
-        normalizar = p.get("normalizar", True)
-        if not isinstance(normalizar, bool):
-            raise ErroDeJob("ENTRADA_INVALIDA", "normalizar precisa ser true ou false")
+    def _roteiro_falado(self, texto: str, idioma: str | None, cliente: str | None, normalizar: bool, *,
+                        omnivoice: bool) -> tuple[list[str | float], dict[str, Any]]:
+        """Texto com tags -> pedaços (o texto falado de cada trecho ou os segundos de silêncio) e os campos do
+        fala.json. Cada trecho é normalizado sozinho (pt: dicionário do cliente); as marcas de som e de pronúncia
+        atravessam a normalização e só depois viram o texto final. As palavras proibidas do cliente são conferidas
+        no texto falado inteiro, normalizado ou não."""
+        roteiro = analisar(texto, omnivoice=omnivoice, sons_liberados=self.sons_liberados)
         # dicionário do cliente corrompido não derruba a fala: vale o global e o aviso vai para o fala.json
         dicionario, proibidas, avisos = self.pronuncias.dicionario_com_avisos(cliente)
+        avisos = [*avisos, *roteiro.avisos]
         normalizou = normalizar and idioma == "pt"
-        if normalizou:
-            resultado = normalizar_texto(texto, dicionario)
-            falado, substituicoes = resultado.texto, resultado.substituicoes
-            avisos = avisos + resultado.avisos
-        else:
-            falado, substituicoes = texto, []
-        if not falado.strip():
-            raise ErroDeJob("ENTRADA_INVALIDA", "texto sem nada para falar depois da normalização (só emojis/símbolos?)")
-        if len(falado) > MAX_CARACTERES:
-            raise ErroDeJob("ENTRADA_INVALIDA", f"texto falado com {len(falado)} caracteres (máximo {MAX_CARACTERES})")
-        if achadas := proibidas_no_texto(falado, proibidas):
+        substituicoes: list[dict[str, str]] = list(roteiro.pronuncias)
+        pedacos: list[str | float] = []
+        # só som não é fala: "[pausa] [risada]" não tem nada para falar (o som precisa de texto em volta)
+        sem_sons = {k: v for k, v in roteiro.marcas.items() if not k.startswith("som")}
+        tem_palavras = False
+        for pedaco in roteiro.pedacos:
+            if isinstance(pedaco, Pausa):
+                pedacos.append(pedaco.segundos)
+                continue
+            falado = pedaco.texto
+            if normalizou:
+                resultado = normalizar_texto(falado, dicionario)
+                falado = resultado.texto
+                substituicoes += [s for s in resultado.substituicoes if s not in substituicoes]
+                avisos += [a for a in resultado.avisos if a not in avisos]
+            tem_palavras = tem_palavras or re.search(r"\w", trocar_marcas(falado, sem_sons)) is not None
+            falado = trocar_marcas(falado, roteiro.marcas)
+            if falado.strip():
+                pedacos.append(falado)
+        falas = [p for p in pedacos if isinstance(p, str)]
+        if not falas or not tem_palavras:
+            raise ErroDeJob("ENTRADA_INVALIDA", "texto sem nada para falar depois da normalização e das tags "
+                                                "(só emojis, símbolos ou tags?)")
+        texto_falado = "\n".join(falas)
+        if len(texto_falado) > MAX_CARACTERES:
+            raise ErroDeJob("ENTRADA_INVALIDA",
+                            f"texto falado com {len(texto_falado)} caracteres (máximo {MAX_CARACTERES})")
+        if achadas := proibidas_no_texto(texto_falado, proibidas):
             raise ErroDeJob("ENTRADA_INVALIDA",
                             f"o texto falado tem palavra proibida para o cliente {cliente}: {', '.join(achadas)}. "
                             "Corrija o texto ou cadastre a pronúncia certa (capacidade pronuncia, acao adicionar)")
-        return falado, {"normalizado": normalizou, "texto": texto, "texto_falado": falado,
-                        "substituicoes": substituicoes, "avisos": avisos}
+        campos: dict[str, Any] = {"normalizado": normalizou, "texto": texto, "texto_falado": texto_falado,
+                                  "substituicoes": substituicoes, "avisos": avisos}
+        if roteiro.tem_tags():
+            campos["tags"] = roteiro.resumo()
+        return pedacos, campos
 
     def _achar_perfil(self, voz: str) -> dict[str, Any] | None:
         perfis = self._chamar(self.cliente.listar_perfis)
