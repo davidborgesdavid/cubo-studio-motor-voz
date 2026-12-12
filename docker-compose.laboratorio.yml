@@ -19,6 +19,7 @@ services:
       - DESENHISTA_VOZES=/studio/vozes-omni
       - LAB_VOZES=${LAB_VOZES:-}
       - LAB_SEMENTE=${LAB_SEMENTE:-42}
+      - LAB_MODO=${LAB_MODO:-}
     volumes:
       - /data/david/cubo-studio/pesos:/studio/pesos:ro
       - /data/david/cubo-studio/vozes-omni:/studio/vozes-omni:ro

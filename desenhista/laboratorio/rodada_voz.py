@@ -169,6 +169,38 @@ def main() -> None:
         (SAIDA / "indice.json").write_text(json.dumps(indice, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+ANIMADO_NEUTRO = "Últimas vagas com desconto. Chama a gente no WhatsApp agora mesmo."
+GRUPOS_CEGOS = [  # (grupo, frase, variantes [(rótulo verdadeiro, prefixo)])
+    ("animado", ANIMADO_NEUTRO, [("sem tag", ""), ("[excited]", "[excited] "), ("[happy]", "[happy] ")]),
+    ("calmo", CALMO, [("sem tag", ""), ("[calm]", "[calm] ")]),
+]
+
+
+def main_tags_inicio() -> None:
+    """Rodada 2: tag de emoção só no começo do trecho, 3 sementes, rótulos embaralhados (teste às cegas)."""
+    import random
+
+    from omnivoice import OmniVoice
+
+    global SEMENTE
+    modelo = OmniVoice.from_pretrained(MODELO, device_map="cpu", dtype=torch.float32)
+    v = escolher_vozes()[0]
+    pasta_ref, meta = V.referencia(V.resolver(VOZES_DIR, voz_id=v["voz_id"], cliente=v["cliente"]))
+    prompt = modelo.create_voice_clone_prompt(ref_audio=str(pasta_ref / "referencia.wav"), ref_text=meta["texto_referencia"])
+    nome = V.slug(v["nome"])
+    sorteio = random.Random(7)
+    for grupo, frase, variantes in GRUPOS_CEGOS:
+        for semente in (1, 2, 3):
+            SEMENTE = semente
+            letras = list("ABC"[: len(variantes)])
+            sorteio.shuffle(letras)
+            for (rotulo, prefixo), letra in zip(variantes, letras):
+                texto = prefixo + frase
+                caso(nome, f"{grupo}-s{semente}-{letra}", rotulo, texto,
+                     lambda t=texto: (semear(), mono(modelo.generate(text=t, language="pt", voice_clone_prompt=prompt)[0]))[1])
+        (SAIDA / "indice.json").write_text(json.dumps(indice, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def pagina() -> None:
     linhas = []
     for item in indice:
@@ -185,7 +217,7 @@ def pagina() -> None:
 if __name__ == "__main__":
     inicio = time.monotonic()
     try:
-        main()
+        main_tags_inicio() if os.environ.get("LAB_MODO") == "tags-inicio" else main()
         status = "ok"
     except Exception:
         log.error("rodada interrompida:\n%s", traceback.format_exc())
