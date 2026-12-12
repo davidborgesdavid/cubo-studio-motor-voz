@@ -1,0 +1,16 @@
+# Laboratório (app de laboratório do Cubo Studio): só as suítes pytest da central e do MCP. 2 CPUs com prioridade
+# baixa, sem porta, sem domínio, sem reinício, sem pasta montada.
+services:
+  lab:
+    build:
+      context: .
+      dockerfile: laboratorio/Dockerfile.suite
+    restart: "no"
+    healthcheck:
+      disable: true
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G

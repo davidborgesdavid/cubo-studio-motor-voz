@@ -1,0 +1,75 @@
+# Rede: no Coolify, ligar 'Connect to Predefined Network' e 'Consistent Container Names';
+# os outros apps acham este pelo nome <servico>-<uuid do app>.
+# Deploy no Coolify (build pack "Docker Compose"), sem porta no host.
+# A pasta de dados fica no host em /data/david/cubo-studio (dono: david, UID 1001 = USER do Dockerfile).
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - STUDIO_ROOT=/studio
+      - STUDIO_TOKEN=${STUDIO_TOKEN}
+      - STUDIO_TOKEN_VOZ=${STUDIO_TOKEN_VOZ:-}
+      - STUDIO_TOKEN_MCP=${STUDIO_TOKEN_MCP:-}
+      - STUDIO_MOTORES=${STUDIO_MOTORES}
+      - STUDIO_PADROES=${STUDIO_PADROES}
+      # dias da janela da produção (0=seg … 6=dom); "[]" desliga a janela (fase de testes, combinado com o Wellington em 07/12/2026)
+      - STUDIO_JANELA_DIAS=${STUDIO_JANELA_DIAS:-[0,1,2,3,4]}
+      # painel dos clientes em /painel (só leitura): SHA-256 da senha do usuário david; vazio = desligado
+      - STUDIO_PAINEL_SENHA_SHA256=${STUDIO_PAINEL_SENHA_SHA256:-}
+      # editor no Studio (peça 3): URL interna do motor-videos e a mesma chave de MOTOR_EDITOR_CHAVE (mín. 32 caracteres);
+      # qualquer uma vazia (ou o painel desligado) = editor desligado. As rotas de raiz /api, /assets, /icons e
+      # /favicon.svg passam a ser do Studio (só com o cookie do editor): não criar rotas da central nelas
+      - STUDIO_EDITOR_MOTOR_URL=${STUDIO_EDITOR_MOTOR_URL:-}
+      - STUDIO_EDITOR_CHAVE=${STUDIO_EDITOR_CHAVE:-}
+    volumes:
+      # Só as subpastas que este container usa (revisão do Wellington, 2026-12-03): todos rodam com uid 1001,
+      # então permissão de pasta não isola nada; clientes/, editor/, brutos/ etc. ficam de fora.
+      - /data/david/cubo-studio/entrada:/studio/entrada
+      - /data/david/cubo-studio/trabalho:/studio/trabalho
+      - /data/david/cubo-studio/saida:/studio/saida
+      - /data/david/cubo-studio/marcas:/studio/marcas
+      # só leitura, para o /painel mostrar marca, receitas, vídeos e vozes de cada cliente
+      - /data/david/cubo-studio/clientes:/studio/clientes:ro
+      - /data/david/cubo-studio/vozes-omni:/studio/vozes-omni:ro
+    expose:
+      - "8000"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"   # teto do Studio = 4 CPUs; a outra metade vai para o mcp
+          memory: 512M
+
+  # MCP do cubo-studio (ver mcp/README.md): domínio studio-mcp.cubosuite.com.br (túnel Cloudflare).
+  # Sem pasta montada: fala com a central pela rede interna, com o token restrito de cada área.
+  mcp:
+    build:
+      context: ./mcp
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - MCP_CENTRAL_URL=http://api:8000
+      - MCP_CENTRAL_TOKEN=${STUDIO_TOKEN_MCP}
+      - MCP_CLIENTES=${MCP_CLIENTES}
+      - MCP_SEGREDO_LINKS=${MCP_SEGREDO_LINKS}
+      - MCP_URL_PUBLICA=${MCP_URL_PUBLICA:-https://studio-mcp.cubosuite.com.br}
+      - MCP_HOSTS=${MCP_HOSTS:-}  # vazio = padrão do código (studio-mcp.cubosuite.com.br)
+      # OAuth com a senha do estúdio (claude.ai); vazio = desligado. Ver mcp/README.md, "Claude web: conector com senha"
+      - MCP_OAUTH_SENHA_SHA256=${MCP_OAUTH_SENHA_SHA256:-}
+      - MCP_OAUTH_IDENTIDADE=${MCP_OAUTH_IDENTIDADE:-}
+      - MCP_OAUTH_REDIRECTS=${MCP_OAUTH_REDIRECTS:-}
+      - MCP_OAUTH_DIR=/studio/mcp-oauth
+    volumes:
+      # só a subpasta do MCP; no host precisa existir com dono UID 1001
+      - /data/david/cubo-studio/mcp-oauth:/studio/mcp-oauth
+    expose:
+      - "8000"
+    depends_on:
+      - api
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M

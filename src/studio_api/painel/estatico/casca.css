@@ -1,0 +1,159 @@
+/* Casca do estúdio (painel/casca.py): trilho em dois níveis, topo, seletor de cliente, paleta, player fixo e barra
+   do celular. Só tokens do tema (tema.py); as cores dos clientes são os tokens --cli-0 a --cli-7 abaixo. */
+:root { --trilho:248px; --player:64px; --barra-cel:0px;
+  --cli-0:#2253F5; --cli-1:#1F7A5C; --cli-2:#B4467A; --cli-3:#9A5A0E; --cli-4:#5A4FCF; --cli-5:#0E7490;
+  --cli-6:#7A5C1F; --cli-7:#3F6212; }
+
+.casca { display:grid; grid-template-columns:var(--trilho) minmax(0,1fr); min-height:100vh; }
+.casca-area { min-width:0; display:flex; flex-direction:column; }
+
+/* ---- trilho (menu em dois níveis) ---- */
+.casca-trilho { position:sticky; top:0; height:100vh; overflow-y:auto; display:flex; flex-direction:column; gap:14px;
+  padding:16px 12px 24px; background:var(--cartao); border-right:1px solid var(--borda); }
+.casca-com-player .casca-trilho { padding-bottom:calc(var(--player) + 16px); }
+.casca-marca { display:flex; align-items:center; gap:10px; min-height:44px; padding:0 8px; color:var(--texto);
+  font-weight:600; letter-spacing:-.01em; }
+.casca-marca:hover { text-decoration:none; }
+.casca-marca svg { width:24px; height:27px; flex:none; fill:var(--marca); }
+.casca-marca small { display:block; font:500 10.5px/1.3 var(--mono); letter-spacing:.06em; text-transform:uppercase;
+  color:var(--suave); }
+.casca-atalho { display:flex; align-items:center; gap:8px; width:100%; min-height:44px; padding:0 10px;
+  border:1px solid var(--borda); border-radius:var(--raio-p); background:var(--fundo); color:var(--suave);
+  font-size:14px; text-align:left; }
+.casca-atalho svg, .casca-busca svg { width:16px; height:16px; flex:none; }
+.casca-atalho kbd, .casca-busca kbd, .casca-ent kbd { margin-left:auto; font:500 11px var(--mono); color:var(--suave);
+  border:1px solid var(--borda); border-radius:5px; padding:1px 5px; background:var(--cartao); }
+.casca-bloco { border:1px solid var(--borda); border-radius:var(--raio); padding:6px; background:var(--fundo); }
+.casca-seletor > summary { display:flex; align-items:center; gap:10px; min-height:48px; padding:6px 8px;
+  border-radius:var(--raio-p); cursor:pointer; list-style:none; }
+.casca-seletor > summary::-webkit-details-marker { display:none; }
+.casca-seletor > summary:hover { background:var(--elevado); }
+.casca-quem-e { min-width:0; }
+.casca-quem-e b { display:block; overflow:hidden; font-size:14px; white-space:nowrap; text-overflow:ellipsis; }
+.casca-sub { display:block; font-size:12px; color:var(--suave); }
+.casca-seta { width:16px; height:16px; margin-left:auto; flex:none; color:var(--suave); transition:transform .15s ease; }
+.casca-seletor[open] .casca-seta { transform:rotate(180deg); }
+.casca-av { width:30px; height:30px; flex:none; display:grid; place-items:center; border-radius:8px;
+  color:var(--sobre-primaria); font-size:12px; font-weight:700; }
+.casca-pop { margin-top:4px; padding:6px; max-height:50vh; overflow-y:auto; background:var(--cartao);
+  border:1px solid var(--borda); border-radius:var(--raio); box-shadow:var(--sombra); }
+.casca-pop button, .casca-pop a { display:flex; align-items:center; gap:10px; width:100%; min-height:44px; padding:6px 8px;
+  border:0; border-radius:var(--raio-p); background:transparent; color:var(--texto); font:inherit; font-size:14px;
+  text-align:left; cursor:pointer; }
+.casca-pop button:hover, .casca-pop a:hover, .casca-pop [aria-current="true"] { background:var(--elevado);
+  text-decoration:none; }
+.casca-pop .casca-av { width:26px; height:26px; font-size:11px; }
+.casca-pop hr { margin:6px 0; border:0; border-top:1px solid var(--borda); }
+.casca-nivel { display:flex; flex-direction:column; gap:2px; }
+.casca-nivel-tit { display:flex; align-items:center; gap:6px; padding:10px 10px 6px; font:500 10.5px var(--mono);
+  letter-spacing:.08em; text-transform:uppercase; color:var(--suave); }
+.casca-glob { font:500 10px var(--mono); letter-spacing:.04em; text-transform:none; border:1px solid var(--borda);
+  border-radius:99px; padding:0 6px; }
+.casca-item { display:flex; align-items:center; gap:10px; min-height:40px; padding:0 10px; border-radius:var(--raio-p);
+  color:var(--suave); font-size:15px; font-weight:500; }
+a.casca-item:hover { background:var(--elevado); color:var(--texto); text-decoration:none; }
+.casca-item[aria-current="page"] { background:var(--realce); color:var(--acento); font-weight:600; }
+.casca-item svg { width:18px; height:18px; flex:none; }
+.casca-em-breve { opacity:.6; cursor:default; }
+.casca-cont { margin-left:auto; font:500 11px var(--mono); color:var(--suave); white-space:nowrap; }
+.casca-alerta, .casca-cont.casca-alerta { color:var(--aviso); }
+.casca-cota { display:flex; flex-direction:column; gap:6px; padding:8px 10px 6px; font-size:12px; color:var(--suave); }
+.casca-barra { height:6px; overflow:hidden; border-radius:3px; background:var(--borda); }
+.casca-barra i { display:block; height:100%; background:var(--primaria); }
+.casca-cota.casca-alerta .casca-barra i { background:var(--aviso); }
+@media (pointer:coarse) { .casca-item { min-height:44px; } }
+
+/* ---- topo: <cliente> / <tela> ---- */
+.casca-topo { position:sticky; top:0; z-index:10; display:flex; align-items:center; gap:12px; height:var(--altura-barra);
+  padding:0 24px; background:var(--fundo); border-bottom:1px solid var(--borda); }
+.casca-migalha { display:flex; align-items:center; gap:8px; min-width:0; font-size:14px; color:var(--suave); }
+.casca-esc { display:inline-flex; align-items:center; gap:6px; max-width:40vw; padding:3px 10px 3px 4px; overflow:hidden;
+  border:1px solid var(--borda); border-radius:99px; background:var(--cartao); color:var(--texto); font-weight:600;
+  white-space:nowrap; text-overflow:ellipsis; }
+.casca-ponto { width:18px; height:18px; flex:none; border-radius:5px; }
+.casca-migalha h1 { margin:0; overflow:hidden; font-size:17px; letter-spacing:-.01em; white-space:nowrap;
+  text-overflow:ellipsis; }
+.casca-dir { margin-left:auto; display:flex; align-items:center; gap:8px; }
+.casca-busca { display:inline-flex; align-items:center; gap:8px; min-height:44px; padding:0 12px;
+  border:1px solid var(--borda); border-radius:var(--raio-p); background:var(--cartao); color:var(--suave); font-size:14px; }
+.casca-icone { width:44px; height:44px; flex:none; display:grid; place-items:center; padding:0; border:0;
+  border-radius:var(--raio-p); background:transparent; color:var(--suave); cursor:pointer; }
+.casca-icone:hover { background:var(--elevado); color:var(--texto); }
+.casca-icone svg { width:20px; height:20px; }
+.casca-so-cel { display:none; }
+
+/* ---- player fixo ---- */
+.casca-player { position:fixed; left:var(--trilho); right:0; bottom:var(--barra-cel); z-index:15; height:var(--player);
+  display:grid; grid-template-columns:minmax(0,260px) minmax(0,1fr) auto; align-items:center; gap:16px; padding:0 24px;
+  background:var(--cartao); border-top:1px solid var(--borda); }
+.casca-com-player main { padding-bottom:calc(var(--player) + 48px); }
+.casca-quem { display:flex; align-items:center; gap:10px; min-width:0; }
+.casca-pl-txt { min-width:0; }
+.casca-pl-txt b { display:block; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.casca-play { width:44px; height:44px; flex:none; display:grid; place-items:center; padding:0; border:0; border-radius:50%;
+  background:var(--primaria); color:var(--sobre-primaria); cursor:pointer; }
+.casca-play svg { width:16px; height:16px; }
+.casca-faixa { display:flex; align-items:center; gap:12px; min-width:0; }
+.casca-faixa canvas { flex:1; min-width:0; height:30px; cursor:pointer; }
+.casca-num { font-size:12px; color:var(--suave); font-variant-numeric:tabular-nums; }
+
+/* ---- paleta (Ctrl+K ou /) ---- */
+.casca-veu { position:fixed; inset:0; z-index:40; display:flex; align-items:flex-start; justify-content:center;
+  padding:12vh 16px 16px; background:var(--veu); }
+.casca-paleta { width:min(620px,100%); overflow:hidden; background:var(--cartao); border:1px solid var(--borda);
+  border-radius:16px; box-shadow:var(--sombra); }
+.casca-ent { display:flex; align-items:center; gap:10px; padding:14px 16px; border-bottom:1px solid var(--borda); }
+.casca-ent:focus-within { box-shadow:inset 0 -2px 0 var(--primaria); }
+.casca-ent svg { width:18px; height:18px; flex:none; color:var(--suave); }
+.casca-ent input { flex:1; min-width:0; border:0; outline:0; background:transparent; color:var(--texto); font:inherit;
+  font-size:16px; }
+.casca-res { max-height:52vh; overflow:auto; padding:6px; }
+.casca-grp { padding:10px 10px 4px; font:500 10.5px var(--mono); letter-spacing:.08em; text-transform:uppercase;
+  color:var(--suave); }
+.casca-op { display:flex; align-items:center; gap:10px; width:100%; min-height:44px; padding:8px 10px; border:0;
+  border-radius:var(--raio-p); background:transparent; color:var(--texto); font:inherit; text-align:left; cursor:pointer; }
+.casca-op .casca-sub { margin-left:auto; text-align:right; }
+.casca-op[aria-selected="true"], .casca-op:hover { background:var(--realce); }
+.casca-nada { margin:0; padding:14px 10px; color:var(--suave); font-size:14px; }
+.casca-veu-menu { position:fixed; inset:0; z-index:29; background:var(--veu); }
+
+/* ---- tabelas: rolam dentro do contêiner, a página nunca rola de lado ---- */
+.tabela-rolar { max-width:100%; overflow-x:auto; background:var(--cartao); border:1px solid var(--borda);
+  border-radius:var(--raio); }
+.tabela-rolar table { width:100%; min-width:640px; border-collapse:collapse; font-size:14px; }
+.tabela-rolar th { padding:10px 14px; border-bottom:1px solid var(--borda); font:500 11px/1.4 var(--mono);
+  letter-spacing:.08em; text-transform:uppercase; color:var(--suave); text-align:left; white-space:nowrap; }
+.tabela-rolar td { padding:10px 14px; border-bottom:1px solid var(--borda); vertical-align:middle; }
+.tabela-rolar tbody tr:last-child td { border-bottom:0; }
+
+/* ---- celular: o trilho vira gaveta ("Mais") e aparece a barra inferior ---- */
+.casca-barra-cel { display:none; }
+@media (max-width:760px) {
+  :root { --player:60px; --barra-cel:calc(57px + env(safe-area-inset-bottom)); }
+  .casca { grid-template-columns:minmax(0,1fr); }
+  .casca-trilho { position:fixed; left:0; top:0; bottom:0; z-index:30; width:min(300px,86vw); height:auto;
+    visibility:hidden; transform:translateX(-105%); transition:transform .25s ease, visibility 0s linear .25s;
+    box-shadow:var(--sombra); }
+  .casca-trilho.aberto { visibility:visible; transform:none; transition:transform .25s ease; }
+  .casca-so-cel { display:grid; }
+  .casca-topo { padding:0 8px 0 4px; }
+  .casca-busca { width:44px; padding:0; justify-content:center; }
+  .casca-busca span, .casca-busca kbd { display:none; }
+  .casca-esc { max-width:42vw; }
+  main { padding-bottom:calc(var(--barra-cel) + 32px); }
+  .casca-com-player main { padding-bottom:calc(var(--barra-cel) + var(--player) + 32px); }
+  .casca-player { left:0; padding:0 12px 0 16px; grid-template-columns:minmax(0,1fr) auto; }
+  .casca-faixa { display:none; }
+  .casca-barra-cel { position:fixed; left:0; right:0; bottom:0; z-index:16; display:flex; justify-content:space-around;
+    padding:4px 8px env(safe-area-inset-bottom); background:var(--cartao); border-top:1px solid var(--borda); }
+  .casca-barra-cel a, .casca-barra-cel button, .casca-barra-cel span { display:flex; flex-direction:column;
+    align-items:center; justify-content:center; gap:2px; min-width:56px; min-height:52px; padding:4px 6px; border:0;
+    border-radius:var(--raio-p); background:transparent; color:var(--suave); font:inherit; font-size:11px; cursor:pointer; }
+  .casca-barra-cel a:hover { color:var(--texto); text-decoration:none; }
+  .casca-barra-cel [aria-current="page"] { color:var(--acento); font-weight:600; }
+  .casca-barra-cel [aria-disabled="true"] { opacity:.5; cursor:default; }
+  .casca-barra-cel svg { width:22px; height:22px; }
+  .tocador { bottom:var(--barra-cel); }
+}
+/* o tocador do catálogo de vozes (estilo.py) não passa por baixo do trilho */
+@media (min-width:761px) { .tocador { left:var(--trilho); } }
