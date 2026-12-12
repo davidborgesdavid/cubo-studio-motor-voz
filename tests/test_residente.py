@@ -30,7 +30,8 @@ def test_health_informa_a_vram_residente_por_servico_e_por_capacidade(app_client
     corpo = app_cliente.get("/health").json()
     assert corpo["vram_servicos_mb"] == {"voicebox": 3900, "desenhista": 4100}
     # o motor reaproveita ou libera tudo o que segura antes de carregar outro modelo: conta a soma
-    assert corpo["vram_residente_mb"] == {"falar": 8000, "clonar-voz": 8000, "desenhar-voz": 8000}
+    assert corpo["vram_residente_mb"] == {"falar": 8000, "clonar-voz": 8000, "desenhar-voz": 8000,
+                                         "amostra-voz": 8000}
 
 
 def test_servico_fora_do_ar_conta_zero(app_cliente, cliente_falso, desenhista_falso):
