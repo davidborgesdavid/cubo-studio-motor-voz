@@ -217,6 +217,14 @@ def caminho_amostra(vozes_dir: Path, voz_id: str, versao: str) -> Path | None:
     return vozes_dir / PASTA_AMOSTRAS / partes[0] / partes[1] / f"{versao}.wav"
 
 
+def apagar_amostras(vozes_dir: Path, grupo: str, slug_voz: str) -> None:
+    """Apaga as amostras globais de uma voz (todas as versões). Chamado ao apagar a voz e ao renomear (o slug
+    antigo): uma voz nova com o mesmo nome não pode receber a amostra da velha."""
+    if not cliente_valido(grupo) or SLUG.fullmatch(slug_voz) is None:
+        return
+    shutil.rmtree(vozes_dir / PASTA_AMOSTRAS / grupo / slug_voz, ignore_errors=True)
+
+
 def gravar_amostra(destino: Path, dados: bytes) -> None:
     """Grava a amostra sem deixar arquivo pela metade (temporário + rename)."""
     destino.parent.mkdir(parents=True, exist_ok=True)
@@ -443,6 +451,7 @@ def renomear(vozes_dir: Path, pasta: Path, novo_nome: str) -> Path:
                 os.rename(pasta, destino)
             except OSError as erro:
                 raise FileExistsError(f"já existe a pasta {destino}") from erro
+            apagar_amostras(vozes_dir, pasta.parent.name, pasta.name)
         gravar_json(destino / "voz.json", {**raiz, "nome": novo_nome.strip()})
     return destino
 

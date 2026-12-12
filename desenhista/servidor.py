@@ -408,6 +408,7 @@ def apagar(nome: str) -> dict:
     with _trava:
         shutil.rmtree(pasta)
         _esquecer_prompts(pasta)
+        V.apagar_amostras(VOZES_DIR, pasta.parent.name, pasta.name)
     return {"apagada": nome}
 
 

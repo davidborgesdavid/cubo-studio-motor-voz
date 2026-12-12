@@ -278,3 +278,19 @@ def test_amostra_de_voz_ou_versao_que_nao_existe_da_404(http):
 
 def test_cliente_amostras_e_reservado(http):
     assert _criar(http, cliente="amostras").status_code == 422
+
+
+def test_apagar_e_renomear_levam_a_amostra_junto(http, servidor):
+    """Voz nova com o nome de uma apagada (ou renomeada) não herda a amostra velha (I2)."""
+    amostras = servidor.VOZES_DIR / "amostras" / "cubo"
+    _criar(http)
+    assert http.post("/amostras", json={"voz_id": "cubo/teste-lab"}).status_code == 200
+    assert (amostras / "teste-lab" / "v1.wav").is_file()
+    assert http.delete("/vozes/Teste Lab").status_code == 200
+    assert not (amostras / "teste-lab").exists()
+    _criar(http)
+    assert "amostra" not in next(v for v in http.get("/vozes").json()["vozes"] if v["voz_id"] == "cubo/teste-lab")
+    assert http.post("/amostras", json={"voz_id": "cubo/teste-lab"}).status_code == 200
+    r = http.post("/vozes/cubo/teste-lab/renomear", json={"novo_nome": "Teste Lab R", "cliente": "cubo"})
+    assert r.status_code == 200
+    assert not (amostras / "teste-lab").exists()

@@ -336,3 +336,26 @@ def test_queda_depois_do_rename_da_migracao_se_recupera(raiz):
     assert V.nova_versao(pasta, _escrever())["versao"] == "v2"
     raiz_json = _ler(pasta / "voz.json")
     assert raiz_json["ativa"] == "v2" and raiz_json["ultima_versao"] == 2 and raiz_json["nome"] == "Cubo Doce 1"
+
+
+def test_renomear_apaga_a_amostra_do_slug_antigo(raiz):
+    """A amostra velha não pode ser servida a uma voz nova que reuse o nome antigo (I2)."""
+    pasta = raiz / "compartilhadas" / "cubo-doce-1"
+    velha = raiz / V.PASTA_AMOSTRAS / "compartilhadas" / "cubo-doce-1"
+    velha.mkdir(parents=True)
+    (velha / "v1.wav").write_bytes(b"RIFF-amostra")
+    outra = raiz / V.PASTA_AMOSTRAS / "ornamentare" / "voz-orna"
+    outra.mkdir(parents=True)
+    (outra / "v1.wav").write_bytes(b"RIFF-outra")
+    V.renomear(raiz, pasta, "Cubo Doce Nova")
+    assert not velha.exists()
+    assert (outra / "v1.wav").is_file()
+
+
+def test_renomear_sem_trocar_o_slug_mantem_a_amostra(raiz):
+    pasta = raiz / "ornamentare" / "voz-orna"
+    amostra = raiz / V.PASTA_AMOSTRAS / "ornamentare" / "voz-orna"
+    amostra.mkdir(parents=True)
+    (amostra / "v1.wav").write_bytes(b"RIFF-amostra")
+    V.renomear(raiz, pasta, "VOZ ORNA")
+    assert (amostra / "v1.wav").is_file()
