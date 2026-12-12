@@ -85,7 +85,8 @@ def test_de_diferente_do_atual_da_409(loja):
 
 def test_escrita_atomica_nao_deixa_temporario(loja):
     loja.mover(CHAVE, "revisao", "david", agora=AGORA)
-    assert sorted(p.name for p in loja.pasta.iterdir()) == ["revisoes.json"]
+    # revisoes.lock fica de propósito no Linux (flock num arquivo fixo); temporário nenhum
+    assert sorted(p.name for p in loja.pasta.iterdir() if p.name != "revisoes.lock") == ["revisoes.json"]
     dados = json.loads((loja.pasta / "revisoes.json").read_text(encoding="utf-8"))
     assert dados["revisoes"][CHAVE]["status"] == "revisao"
 

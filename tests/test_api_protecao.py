@@ -53,7 +53,8 @@ def test_motor_sem_gpu_detectada_503(montar):
 def test_recusa_nao_cria_pasta_de_job(montar, root):
     cliente, _ = montar(transcricao(), agora=QUINTA_12H)
     cliente.post("/jobs", headers=AUTH, json=TRANSCREVER)
-    assert list((root / "trabalho").iterdir()) == []
+    # historico-inicio.json nasce na subida da central (carência do histórico), não é pasta de job
+    assert [p.name for p in (root / "trabalho").iterdir() if p.name != "historico-inicio.json"] == []
 
 
 def test_janela_tem_precedencia_sobre_vram(montar):

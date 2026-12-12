@@ -17,7 +17,7 @@ def resolver(raiz: Path, relativo: str) -> Path:
         or chr(0) in relativo
         or not partes.parts
         or partes.is_absolute()
-        or ".." in partes.parts
+        or any(set(p) == {"."} for p in partes.parts)  # ".." e também "..." (no Windows vira ".")
         or (len(normalizado) > 1 and normalizado[1] == ":")
     )
     if invalido:

@@ -348,7 +348,12 @@ def test_mover_nao_bloqueia_o_event_loop(painel, root, monkeypatch):
     monkeypatch.setattr(q, "TRAVA_ESPERA_S", 1.0)
     t = _csrf(painel)
     (root / "trabalho" / "revisao").mkdir(parents=True)
-    (root / "trabalho" / "revisao" / "revisoes.lock").write_text("outro processo")
+    trava = root / "trabalho" / "revisao" / "revisoes.lock"
+    trava.write_text("outro processo")
+    if q.fcntl is not None:  # Linux: a trava é flock, o arquivo sozinho não segura nada
+        segura = open(trava, "a+")
+        q.fcntl.flock(segura.fileno(), q.fcntl.LOCK_EX | q.fcntl.LOCK_NB)
+        monkeypatch.setattr(q, "_teste_trava_segura", segura, raising=False)
 
     async def rodar():
         transporte = httpx.ASGITransport(app=painel.app)
