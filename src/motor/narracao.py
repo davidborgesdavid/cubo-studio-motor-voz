@@ -385,8 +385,9 @@ class Narracao:
             if execucao.erro is not None:
                 raise ErroDeJob(execucao.erro.codigo, execucao.erro.mensagem)
             orc = self._abrir(projeto, orcamento)
+        gasto, incerto, resolvido = self._somar_agora(projeto, pular_sem_leitura=True)
         return {"orcamento": orcamento, "situacao": "pronto", **orc["resultado"],
-                "gasto_no_projeto": self._somar_agora(projeto, pular_sem_leitura=True)[0], "saldo": self._saldo_ou_nada(),
+                "gasto_no_projeto": gasto, "gasto_incerto": incerto + resolvido, "saldo": self._saldo_ou_nada(),
                 "cenas": [{"id": c["id"], "dur": self._versao(c["chave"], orc["escolhas"][c["id"]])["dur"]}
                           for c in orc["cenas"]]}
 

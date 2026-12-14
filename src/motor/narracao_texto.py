@@ -15,6 +15,7 @@ from motor.base import ErroDeJob
 
 MAX_CENAS = 30
 MAX_TEXTO = 1000
+MAX_PALAVRA = 200
 MAX_ROTEIRO = 3000  # o v3 aceita 5.000 por pedido; os anúncios prontos têm de 515 a 1.268
 FFMPEG_TIMEOUT_S = 60
 _ID = re.compile(r"[a-z0-9-]{1,40}")
@@ -31,8 +32,12 @@ def _sem_marcacao(texto: str) -> str:
     return re.sub(r"\[[^\]]*\]", "", texto)
 
 
+def _palavras_do_texto(texto: str) -> list[str]:
+    return [p for p in _sem_marcacao(texto).split() if _FALADA.search(p)]
+
+
 def _quantas_palavras(texto: str) -> int:
-    return sum(1 for p in _sem_marcacao(texto).split() if _FALADA.search(p))
+    return len(_palavras_do_texto(texto))
 
 
 def _colchetes_em_par(texto: str) -> bool:
@@ -66,6 +71,9 @@ def conferir_cenas(cenas: list[Cena]) -> None:
             raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": colchetes sem par ou aninhados.')
         if _quantas_palavras(c.texto) == 0:
             raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": não tem nenhuma palavra falada.')
+        # A central e a oficina recusam palavra maior no pacote: a voz sairia paga e nunca chegaria ao projeto.
+        if any(len(p) > MAX_PALAVRA for p in _palavras_do_texto(c.texto)):
+            raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": tem uma palavra com mais de {MAX_PALAVRA} caracteres.')
     if len(juntar(cenas)) > MAX_ROTEIRO:
         raise ErroDeJob("ENTRADA_INVALIDA", f"O roteiro passa de {MAX_ROTEIRO:,} caracteres.".replace(",", "."))
 

@@ -1362,3 +1362,49 @@ def test_falha_ao_listar_ou_conferir_vai_para_o_log(tmp_path, monkeypatch, caplo
     listar, conferir = [r.getMessage() for r in caplog.records]
     assert "orcamentos" in listar and "PermissionError" in listar
     assert "o_1-1.mp3" in conferir and "PermissionError" in conferir
+
+
+# --- revisão final ------------------------------------------------------------------------------------------------
+
+def test_pronto_informa_o_gasto_sem_confirmacao(nar, eleven, relogio, pasta):
+    """A fica incerto, B gera a mesma fala, A é repetido: pronto com gasto 0, mas até N podem ter sido cobrados."""
+    eleven.roteiro = [INCERTA]
+    a = nar.estimar("p1", TODAS)["orcamento"]
+    recusa("VOZ_INCERTA", nar.gerar, "p1", a, 30)
+    relogio.t += 10
+    _, rb = fazer(nar, projeto="p2")
+    assert rb["gasto_incerto"] == 0  # é o do projeto, não o do estúdio
+    r = nar.gerar("p1", a, 30)
+    assert (r["situacao"], r["gasto"], r["gasto_no_projeto"]) == ("pronto", 0, 0)
+    assert r["gasto_incerto"] == nar.conta("p1")["gasto_incerto"] == len(ROTEIRO)
+    alheio = nar.estimar("p3", [Cena(id="z", texto="Nada a ver.")])["orcamento"]
+    f = pasta / "orcamentos" / f"{alheio}.json"
+    f.chmod(0)
+    try:
+        assert nar.gerar("p1", a, 30) == r  # o que está registrado
+    finally:
+        f.chmod(0o644)
+
+
+def test_pronto_conta_o_incerto_de_outro_orcamento_do_projeto(nar, eleven):
+    """O incerto ainda em aberto também entra, não só o que já foi resolvido com a voz de outro orçamento."""
+    eleven.roteiro = [INCERTA]
+    a = nar.estimar("p1", TODAS)["orcamento"]
+    recusa("VOZ_INCERTA", nar.gerar, "p1", a, 30)
+    _, r = fazer(nar, [Cena(id="z", texto="Nada a ver.")])
+    assert r["situacao"] == "pronto" and r["gasto"] > 0
+    assert r["gasto_incerto"] == nar.conta("p1")["gasto_incerto"] == len(ROTEIRO)
+
+
+def test_gerando_nao_traz_conta(nar, eleven):
+    orc, soltar = em_voo(nar, eleven)
+    assert nar.gerar("p1", orc) == {"orcamento": orc, "situacao": "gerando"}
+    soltar()
+    assert nar.gerar("p1", orc, 30)["gasto_incerto"] == 0
+
+
+def test_palavra_longa_demais_nao_e_paga(nar, eleven, pasta):
+    e = recusa("ENTRADA_INVALIDA", nar.estimar, "p1", [TODAS[0], Cena(id="longa", texto="Oi " + "a" * 201)])
+    assert '"longa"' in e.mensagem and "aaa" not in e.mensagem
+    assert eleven.faladas == [] and not list((pasta / "orcamentos").iterdir())
+    assert nar.estimar("p1", [Cena(id="longa", texto="Oi " + "a" * 200)])["pedidos"] == 1

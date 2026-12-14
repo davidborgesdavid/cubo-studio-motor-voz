@@ -66,6 +66,11 @@ def erro(cenas):
     return e.value.mensagem
 
 
+def letras(n):
+    """n caracteres em palavras de uma letra (uma palavra só passaria do limite de 200)."""
+    return ("a " * n)[:n]
+
+
 def test_limites():
     conferir_cenas(CENAS)
     erro([])
@@ -76,15 +81,15 @@ def test_limites():
         assert "id" in msg and "Cena 2" in msg and (ruim == "" or ruim not in msg)
     assert "c1" in erro([Cena(id="c1", texto="oi"), Cena(id="c1", texto="ola")])
     assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="")])
-    assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="a" * 1001)])
-    conferir_cenas([Cena(id="c1", texto="a" * 1000)])
+    assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto=letras(1001))])
+    conferir_cenas([Cena(id="c1", texto=letras(1000))])
     assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="[animado] ... !")])
     assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="oi [animado")])
     assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="oi animado]")])
     assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="oi [a [b] c]")])
     # roteiro: 3 x 999 + 2 espaços = 2999 passa; 3 x 1000 + 2 = 3002 não
-    conferir_cenas([Cena(id=f"c{i}", texto="a" * 999) for i in range(3)])
-    assert "3.000" in erro([Cena(id=f"c{i}", texto="a" * 1000) for i in range(3)])
+    conferir_cenas([Cena(id=f"c{i}", texto=letras(999)) for i in range(3)])
+    assert "3.000" in erro([Cena(id=f"c{i}", texto=letras(1000)) for i in range(3)])
 
 
 def test_cena_e_estrita():
@@ -189,3 +194,24 @@ def test_dividir_limita_o_fim_da_ultima_palavra_a_duracao_da_cena():
     (a1, b1, _), (a2, b2, ps) = r
     assert b2 == total and ps[-1]["fim"] == round(b2 - a2, 3)
     assert all(p["fim"] <= round(b - a, 3) for a, b, ps in r for p in ps)
+
+
+@pytest.mark.parametrize("texto,passa", [
+    ("a" * 200, True), ("a" * 201, False),
+    ("Oi " + "é" * 200 + " fim.", True), ("Oi " + "é" * 201 + " fim.", False),  # caracteres, não bytes
+    ("a" * 199 + "!", True), ("a" * 200 + "!", False),                          # a pontuação colada conta
+    ("a" * 150 + "[rindo]" + "b" * 50, True), ("a" * 150 + "[rindo]" + "b" * 51, False),  # a marcação não separa
+    ("Oi [" + "x" * 300 + "]", True), ("Oi " + "." * 300, True),                # não são palavras
+])
+def test_palavra_de_ate_200_caracteres(texto, passa):
+    """A central e a oficina recusam palavra maior no pacote: a voz sairia paga e nunca chegaria ao projeto."""
+    cenas = [Cena(id="c1", texto="Oi."), Cena(id="c2", texto=texto)]
+    al = {"characters": list(texto), "character_start_times_seconds": [i / 100 for i in range(len(texto))],
+          "character_end_times_seconds": [(i + 1) / 100 for i in range(len(texto))]}
+    assert (max(len(p["texto"]) for p in palavras(al)) <= 200) == passa  # a mesma separação que gera os tempos
+    if passa:
+        conferir_cenas(cenas)
+        return
+    with pytest.raises(ErroDeJob) as e:
+        conferir_cenas(cenas)
+    assert e.value.codigo == "ENTRADA_INVALIDA" and '"c2"' in e.value.mensagem and "200" in e.value.mensagem
