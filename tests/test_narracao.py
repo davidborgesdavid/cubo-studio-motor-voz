@@ -1048,9 +1048,9 @@ def test_parar_no_meio_nao_envia_mais_nada_e_continua_depois(nar, eleven, pasta,
     cenas = [Cena(id="c0", texto="Base aqui."), *TODAS]
     orc, fila = nar.estimar("p1", cenas)["orcamento"], nar.estimar("p2", [Cena(id="z", texto="Na fila.")])["orcamento"]
     foi, livre = threading.Event(), threading.Event()
-    eleven.ao_falar = lambda: (foi.set(), livre.wait(ESPERA))
+    eleven.ao_falar = lambda: (foi.set(), livre.wait(3 * ESPERA))
     esperas = []
-    ts = [threading.Thread(target=lambda p=p, o=o: esperas.append(nar.gerar(p, o, ESPERA)))
+    ts = [threading.Thread(target=lambda p=p, o=o: esperas.append(nar.gerar(p, o, 3 * ESPERA)))  # bem mais que o join: só o parar() solta a tempo
           for p, o in (("p1", orc), ("p2", fila))]
     ts[0].start()
     assert foi.wait(ESPERA)
