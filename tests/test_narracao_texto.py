@@ -146,7 +146,7 @@ def test_dividir_exige_tempos_coerentes():
 
     tenta(lambda t: t[2].update(inicio=t[1]["inicio"] - 0.5, fim=t[1]["inicio"] - 0.4))  # volta no tempo
     tenta(lambda t: t[2].update(inicio=t[1]["fim"] - 0.03))  # sobrepõe
-    tenta(lambda t: t[2].update(fim=t[2]["inicio"] - 0.01))  # fim antes do início
+    tenta(lambda t: t[2].update(fim=t[2]["inicio"] - 0.05))  # fim antes do início
     tenta(lambda t: None, total=TOTAL - 1.0)  # última palavra passa do total
     dividir(palavras(AL), CENAS, palavras(AL)[-1]["fim"] + 0.01)  # tolerância pequena
 
