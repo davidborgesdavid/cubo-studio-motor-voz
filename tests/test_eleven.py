@@ -1,0 +1,172 @@
+"""Cliente da ElevenLabs: sempre com transporte simulado, nunca fala com a API de verdade."""
+import base64
+import json
+import logging
+
+import httpx
+import pytest
+from pydantic import SecretStr
+
+from motor.eleven import Eleven, ErroEleven, Fala, Saldo
+
+CHAVE = "sk_SENTINELA_123"
+TEXTO = "Texto secreto do roteiro [animado] com sentinela"
+ALINH = {"characters": ["a"], "character_start_times_seconds": [0.0], "character_end_times_seconds": [0.1]}
+
+
+def cliente(handler):
+    return Eleven(SecretStr(CHAVE), transporte=httpx.MockTransport(handler))
+
+
+def ok(custo=None, **extra):
+    corpo = {"audio_base64": base64.b64encode(b"MP3").decode(), "alignment": ALINH, **extra}
+    cab = {"character-cost": str(custo)} if custo is not None else {}
+    return httpx.Response(200, json=corpo, headers=cab)
+
+
+def test_falar_manda_o_pedido_certo_e_le_custo_do_cabecalho():
+    vistos = []
+
+    def handler(req):
+        vistos.append(req)
+        return ok(37, history_item_id="h1") if len(vistos) == 1 else ok()
+
+    c = cliente(handler)
+    fala = c.falar("Olá [animado]", "voz123", "eleven_v3")
+    assert isinstance(fala, Fala)
+    req = vistos[0]
+    assert str(req.url) == "https://api.elevenlabs.io/v1/text-to-speech/voz123/with-timestamps?output_format=mp3_44100_128"
+    assert req.method == "POST"
+    assert req.headers["xi-api-key"] == CHAVE
+    assert json.loads(req.content) == {"text": "Olá [animado]", "model_id": "eleven_v3", "language_code": "pt"}
+    assert fala.audio == b"MP3" and fala.custo == 37 and fala.alinhamento == ALINH
+    assert c.falar("x", "voz123", "eleven_v3").custo is None
+
+
+@pytest.mark.parametrize("status,codigo,cobrado", [
+    (401, "CHAVE_RECUSADA", "nao"), (403, "CHAVE_RECUSADA", "nao"),
+    (402, "SALDO_INSUFICIENTE", "nao"), (429, "VOZ_OCUPADA", "nao"),
+    (400, "ENTRADA_INVALIDA", "nao"), (422, "ENTRADA_INVALIDA", "nao"),
+    (500, "VOZ_INCERTA", "talvez"), (302, "VOZ_INCERTA", "talvez"),
+])
+def test_erro_diz_se_cobrou_por_status(status, codigo, cobrado):
+    c = cliente(lambda req: httpx.Response(status, json={"detail": "x"}))
+    with pytest.raises(ErroEleven) as e:
+        c.falar("oi", "v", "m")
+    assert (e.value.codigo, e.value.cobrado) == (codigo, cobrado)
+
+
+@pytest.mark.parametrize("exc,codigo,cobrado", [
+    (httpx.ConnectError("x"), "VOZ_OCUPADA", "nao"),
+    (httpx.ReadTimeout("x"), "VOZ_INCERTA", "talvez"),
+    (httpx.RemoteProtocolError("x"), "VOZ_INCERTA", "talvez"),
+])
+def test_erro_diz_se_cobrou_por_excecao(exc, codigo, cobrado):
+    def handler(req):
+        raise exc
+
+    with pytest.raises(ErroEleven) as e:
+        cliente(handler).falar("oi", "v", "m")
+    assert (e.value.codigo, e.value.cobrado) == (codigo, cobrado)
+
+
+@pytest.mark.parametrize("corpo", [
+    {"alignment": ALINH},
+    {"audio_base64": base64.b64encode(b"MP3").decode()},
+    {"audio_base64": "", "alignment": ALINH},
+])
+def test_200_sem_audio_ou_sem_alinhamento_e_incerto(corpo):
+    c = cliente(lambda req: httpx.Response(200, json=corpo))
+    with pytest.raises(ErroEleven) as e:
+        c.falar("oi", "v", "m")
+    assert (e.value.codigo, e.value.cobrado) == ("VOZ_INCERTA", "talvez")
+
+
+def test_200_que_nao_e_json_e_incerto():
+    c = cliente(lambda req: httpx.Response(200, content=b"<html>"))
+    with pytest.raises(ErroEleven) as e:
+        c.falar("oi", "v", "m")
+    assert e.value.cobrado == "talvez"
+
+
+@pytest.mark.parametrize("status", [400, 401])
+@pytest.mark.parametrize("marca", ["quota_exceeded", "insufficient_credits"])
+def test_400_de_saldo(status, marca):
+    c = cliente(lambda req: httpx.Response(status, json={"detail": {"status": marca}}))
+    with pytest.raises(ErroEleven) as e:
+        c.falar("oi", "v", "m")
+    assert (e.value.codigo, e.value.cobrado) == ("SALDO_INSUFICIENTE", "nao")
+
+
+def test_saldo():
+    def handler(req):
+        assert str(req.url) == "https://api.elevenlabs.io/v1/user/subscription"
+        return httpx.Response(200, json={"character_limit": 100000, "character_count": 2500,
+                                         "next_character_count_reset_unix": 1767225600})
+
+    s = cliente(handler).saldo()
+    assert s == Saldo(restante=97500, limite=100000, renova_em="2025-12-31T21:00:00-03:00")
+
+
+def test_saldo_erros():
+    with pytest.raises(ErroEleven) as e:
+        cliente(lambda req: httpx.Response(401, json={})).saldo()
+    assert e.value.codigo == "CHAVE_RECUSADA"
+    with pytest.raises(ErroEleven) as e:
+        cliente(lambda req: httpx.Response(500, json={})).saldo()
+    assert (e.value.codigo, e.value.cobrado) == ("SALDO_INDISPONIVEL", "nao")
+    with pytest.raises(ErroEleven) as e:
+        cliente(lambda req: httpx.Response(200, json={"x": 1})).saldo()
+    assert e.value.codigo == "SALDO_INDISPONIVEL"
+
+
+def _item(id, texto, alinh=True, de=100, ate=137):
+    d = {"history_item_id": id, "text": texto, "character_count_change_from": de, "character_count_change_to": ate}
+    if alinh:
+        d["alignments"] = ALINH
+    return d
+
+
+def test_procurar():
+    chamadas = []
+
+    def handler(req):
+        chamadas.append(req)
+        if req.url.path == "/v1/history":
+            return httpx.Response(200, json={"history": [
+                _item("outro", "texto diferente"), _item("usado", "oi"),
+                _item("semalinh", "oi", alinh=False), _item("bom", "oi")]})
+        assert req.url.path == "/v1/history/bom/audio"
+        return httpx.Response(200, content=b"AUDIO")
+
+    f = cliente(handler).procurar("oi", "voz1", "eleven_v3", 1700000000, {"usado"})
+    q = chamadas[0].url.params
+    assert (q["voice_id"], q["model_id"], q["source"], q["date_after_unix"]) == ("voz1", "eleven_v3", "TTS", "1700000000")
+    assert f == Fala(audio=b"AUDIO", alinhamento=ALINH, custo=37, historico_id="bom")
+
+
+def test_procurar_sem_resultado():
+    sem = lambda req: httpx.Response(200, json={"history": [_item("a", "oi", alinh=False)]})
+    assert cliente(sem).procurar("oi", "v", "m", 0, set()) is None
+    for st in (401, 403):
+        assert cliente(lambda req, st=st: httpx.Response(st, json={})).procurar("oi", "v", "m", 0, set()) is None
+
+
+def test_chave_e_corpo_nunca_aparecem(caplog):
+    vazamento = {"detail": {"message": f"chave {CHAVE} texto {TEXTO}"}}
+    caplog.set_level(logging.DEBUG)
+    for status in (400, 401, 403, 429, 500):
+        c = cliente(lambda req, s=status: httpx.Response(s, json=vazamento))
+        with pytest.raises(ErroEleven) as e:
+            c.falar(TEXTO, "v", "m")
+        for visto in (str(e.value), repr(e.value), e.value.mensagem, repr(e.value.__cause__)):
+            assert CHAVE not in visto and "sentinela" not in visto
+        assert CHAVE not in repr(c)
+
+    def cai(req):
+        raise httpx.ReadTimeout(f"{CHAVE} {TEXTO}")
+
+    with pytest.raises(ErroEleven) as e:
+        cliente(cai).falar(TEXTO, "v", "m")
+    assert CHAVE not in str(e.value) and repr(e.value.__cause__) == "None"
+    assert CHAVE not in caplog.text and "sentinela" not in caplog.text
