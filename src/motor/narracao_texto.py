@@ -118,6 +118,7 @@ def palavras(alinhamento: dict[str, list]) -> list[dict]:
 
 
 TOLERANCIA_S = 0.05  # quanto a última palavra pode passar do total
+FOLGA_S = 0.01  # arredondamento dos tempos: sobreposição entre palavras e fim logo antes do início
 
 
 def _conferir_tempos(todas: list[dict], total: float) -> None:
@@ -128,9 +129,9 @@ def _conferir_tempos(todas: list[dict], total: float) -> None:
     for p in todas:
         if not (_numero(p.get("inicio")) and _numero(p.get("fim"))):
             raise ruim
-        if p["inicio"] < anterior - 1e-6 or p["fim"] < p["inicio"]:
+        if p["inicio"] < anterior - FOLGA_S or p["fim"] < p["inicio"] - FOLGA_S:
             raise ruim
-        anterior = p["fim"]
+        anterior = max(anterior, p["fim"])
     if todas and todas[-1]["fim"] > total + TOLERANCIA_S:
         raise ruim
 
@@ -154,8 +155,14 @@ def dividir(todas: list[dict], cenas: list[Cena], total: float) -> list[tuple[fl
     saida = []
     for i, fatia in enumerate(fatias):
         a, b = cortes[i], cortes[i + 1]
-        rel = [{"texto": p["texto"], "inicio": round(p["inicio"] - a, 3), "fim": round(p["fim"] - a, 3)}
-               for p in fatia]
+        dur = round(b - a, 3)
+        rel = []
+        for p in fatia:
+            ini = min(max(round(p["inicio"] - a, 3), 0.0), dur)
+            fim = max(round(p["fim"] - a, 3), ini)
+            rel.append({"texto": p["texto"], "inicio": ini, "fim": fim})
+        if rel:  # a última palavra não passa do fim da cena
+            rel[-1]["fim"] = max(min(rel[-1]["fim"], dur), rel[-1]["inicio"])
         saida.append((a, b, rel))
     return saida
 

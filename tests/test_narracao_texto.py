@@ -149,3 +149,43 @@ def test_dividir_exige_tempos_coerentes():
     tenta(lambda t: t[2].update(fim=t[2]["inicio"] - 0.01))  # fim antes do início
     tenta(lambda t: None, total=TOTAL - 1.0)  # última palavra passa do total
     dividir(palavras(AL), CENAS, palavras(AL)[-1]["fim"] + 0.01)  # tolerância pequena
+
+
+def _com(sobra):
+    """Cena 1 termina e a 2 começa `sobra` s antes do fim da anterior (sobreposição)."""
+    todas = [dict(p) for p in palavras(AL)]
+    todas[4]["inicio"] = todas[3]["fim"] - sobra
+    todas[4]["fim"] = max(todas[4]["fim"], todas[4]["inicio"] + 0.1)
+    return todas
+
+
+@pytest.mark.parametrize("sobra", [0.001, 0.01])
+def test_dividir_aceita_sobreposicao_de_arredondamento(sobra):
+    r = dividir(_com(sobra), CENAS, TOTAL)
+    for _, _, ps in r:
+        for p in ps:
+            assert p["inicio"] >= 0 and p["fim"] >= p["inicio"]
+
+
+def test_dividir_recusa_sobreposicao_de_20_ms():
+    with pytest.raises(ErroDeJob) as e:
+        dividir(_com(0.02), CENAS, TOTAL)
+    assert e.value.codigo == "TEMPOS_INESPERADOS"
+
+
+def test_dividir_fim_um_pouco_antes_do_inicio_e_aceito_e_corrigido():
+    todas = [dict(p) for p in palavras(AL)]
+    todas[2]["fim"] = todas[2]["inicio"] - 0.005
+    r = dividir(todas, CENAS, TOTAL)
+    p = r[0][2][2]
+    assert p["fim"] >= p["inicio"] >= 0
+
+
+def test_dividir_limita_o_fim_da_ultima_palavra_a_duracao_da_cena():
+    todas = [dict(p) for p in palavras(AL)]
+    total = 1.451
+    todas = [{"texto": "a", "inicio": 0.2, "fim": 0.5}, {"texto": "b", "inicio": 1.2, "fim": 1.5}]
+    r = dividir(todas, [Cena(id="c1", texto="a"), Cena(id="c2", texto="b")], total)
+    (a1, b1, _), (a2, b2, ps) = r
+    assert b2 == total and ps[-1]["fim"] == round(b2 - a2, 3)
+    assert all(p["fim"] <= round(b - a, 3) for a, b, ps in r for p in ps)

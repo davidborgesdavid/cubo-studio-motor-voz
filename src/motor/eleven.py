@@ -77,19 +77,21 @@ class Eleven:
     def __repr__(self) -> str:
         return "Eleven()"
 
+    def _chave_valida(self) -> bool:
+        return bool(_CHAVE_VALIDA.fullmatch(self._chave.get_secret_value()))
+
     def _pedir(self, metodo: str, caminho: str, tempo: float, saldo: bool = False, **kw: Any) -> httpx.Response:
         """Um pedido; devolve a resposta qualquer que seja o status. Falha de rede vira ErroEleven.
 
         O erro é levantado fora do `except`, para não guardar a requisição (chave e roteiro) em `__context__`."""
-        chave = self._chave.get_secret_value()
-        if not _CHAVE_VALIDA.fullmatch(chave):
+        if not self._chave_valida():
             raise ErroEleven("CHAVE_RECUSADA", "A chave da ElevenLabs não é válida.", "nao")
         erro: ErroEleven | None = None
         resp: httpx.Response | None = None
         try:
             with httpx.Client(transport=self._transporte, trust_env=False, follow_redirects=False,
                               timeout=tempo) as c:
-                resp = c.request(metodo, BASE + caminho, headers={"xi-api-key": chave}, **kw)
+                resp = c.request(metodo, BASE + caminho, headers={"xi-api-key": self._chave.get_secret_value()}, **kw)
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.LocalProtocolError):
             erro = (ErroEleven("SALDO_INDISPONIVEL", "Não deu para ler o saldo da ElevenLabs.", "nao") if saldo
                     else ErroEleven("VOZ_OCUPADA", "Não deu para conectar à ElevenLabs.", "nao"))

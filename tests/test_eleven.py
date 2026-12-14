@@ -239,3 +239,25 @@ def test_404_e_entrada_invalida():
     with pytest.raises(ErroEleven) as e:
         c.falar("oi", "v", "m")
     assert (e.value.codigo, e.value.cobrado) == ("ENTRADA_INVALIDA", "nao")
+
+
+def test_chave_nao_fica_em_variavel_local_dos_quadros():
+    def cai(req):
+        raise httpx.ReadTimeout("x")
+
+    def sem_chave(erro):
+        tb = erro.__traceback__
+        while tb:
+            if tb.tb_frame.f_code.co_filename.endswith("eleven.py"):
+                for nome, v in tb.tb_frame.f_locals.items():
+                    assert CHAVE not in (v if isinstance(v, str) else repr(v) if not isinstance(v, SecretStr) else ""), nome
+            tb = tb.tb_next
+
+    c = cliente(cai)
+    for chamada in (lambda: c.falar("oi", "v", "m"), c.saldo, lambda: c._pedir("GET", "/x", 1.0)):
+        with pytest.raises(ErroEleven) as e:
+            chamada()
+        sem_chave(e.value)
+    with pytest.raises(ErroEleven) as e:
+        cliente(lambda req: httpx.Response(500, json={})).falar("oi", "v", "m")
+    sem_chave(e.value)
