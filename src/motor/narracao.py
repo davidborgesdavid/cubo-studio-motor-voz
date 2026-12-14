@@ -48,6 +48,7 @@ FOLGA_RELOGIO_S = 120  # entre o nosso relógio e o da ElevenLabs
 TEMPO_DO_PEDIDO_S = 180
 PAUSA_S = 0.18
 PAUSA_FINAL_S = 0.05
+TRECHO_MINIMO_S = 0.05
 FFPROBE_TIMEOUT_S = 30
 FFMPEG_TIMEOUT_S = 60
 SOBRA_VELHA_S = 600
@@ -63,8 +64,9 @@ class _Passageiro(ErroDeJob):
     """O sistema não deixou ler agora. Nunca conta como "não existe": isso faria pagar de novo."""
 
     def __init__(self) -> None:
-        super().__init__("NARRACAO_FALHOU", "O servidor não conseguiu ler os arquivos da narração agora. Nada foi "
-                                            "gasto; repita em instantes.")
+        super().__init__("NARRACAO_FALHOU", "O servidor não conseguiu ler os arquivos da narração agora. Repetir não "
+                                            "gasta de novo o que já foi pago. Se continuar, avise quem cuida do "
+                                            "servidor.")
 
 
 # --- disco -----------------------------------------------------------------------------------------------------
@@ -139,8 +141,8 @@ def _existe(caminho: Path) -> bool:
         return True
     except (FileNotFoundError, NotADirectoryError):
         return False
-    except OSError:
-        pass
+    except OSError as e:
+        log.error("narração: não deu para conferir %s (%s)", caminho.name, type(e).__name__)
     raise _Passageiro
 
 
@@ -150,7 +152,8 @@ def _listar(pasta: Path, padrao: str) -> list[Path]:
         nomes = os.listdir(pasta)
     except (FileNotFoundError, NotADirectoryError):
         return []
-    except OSError:
+    except OSError as e:
+        log.error("narração: não deu para listar a pasta %s (%s)", pasta.name, type(e).__name__)
         nomes = None
     if nomes is None:
         raise _Passageiro
@@ -383,7 +386,7 @@ class Narracao:
                 raise ErroDeJob(execucao.erro.codigo, execucao.erro.mensagem)
             orc = self._abrir(projeto, orcamento)
         return {"orcamento": orcamento, "situacao": "pronto", **orc["resultado"],
-                "gasto_no_projeto": self._somar_agora(projeto)[0], "saldo": self._saldo_ou_nada(),
+                "gasto_no_projeto": self._somar_agora(projeto, pular_sem_leitura=True)[0], "saldo": self._saldo_ou_nada(),
                 "cenas": [{"id": c["id"], "dur": self._versao(c["chave"], orc["escolhas"][c["id"]])["dur"]}
                           for c in orc["cenas"]]}
 
@@ -464,6 +467,7 @@ class Narracao:
                 continue
             except _Passageiro:
                 if pular_sem_leitura:
+                    log.warning("narração: seguindo sem conferir %s", caminho.stem)
                     continue
                 raise
             if not _orcamento_bom(orc, caminho.stem):
@@ -621,9 +625,12 @@ class Narracao:
                         gasto += self._custo(bruto, ped)[0]
         return gasto, incerto, resolvido
 
-    def _somar_agora(self, projeto: str) -> tuple[int, int, int]:
+    def _somar_agora(self, projeto: str, pular_sem_leitura: bool = False) -> tuple[int, int, int]:
+        """`pular_sem_leitura` é só para entregar uma voz já pronta: um arquivo alheio não pode prendê-la. A soma vira o
+        que está registrado em `gastos/`, e o log diz o que faltou conferir. `conta` não pula: erra em vez de mostrar
+        menos do que foi cobrado."""
         vivos = self._vivos()
-        orcs = self._ler_orcamentos()
+        orcs = self._ler_orcamentos(pular_sem_leitura)
         return self._somar(projeto, orcs, vivos | self._vivos())
 
     def _registrar(self, orc: dict, ped: dict, situacao: str, creditos: int, estimado: bool,
@@ -1063,6 +1070,15 @@ class Narracao:
         ped["estado"] = "pago"
         self._salvar(orc)
 
+    @staticmethod
+    def _conferir_trecho(cena: dict, dur: float) -> None:
+        """Tempos colados dão um trecho que o ffmpeg não corta. O defeito é da resposta, não do corte: repetir nunca
+        resolveria, e como falha do ffmpeg o texto ficaria preso para sempre."""
+        if dur < TRECHO_MINIMO_S:
+            raise ErroDeJob("TEMPOS_INESPERADOS", f'A voz veio com tempos que não separam a cena "{cena["id"]}". O áudio '
+                                                  "está guardado. Estime de novo: a estimativa avisa, e gerar paga "
+                                                  "outra vez.")
+
     def _fatiar(self, orc: dict, ped: dict, alinhamento: dict) -> list[tuple[list[dict], bytes, float, list[dict]]]:
         mp3 = self._arquivos_do_bruto(orc, ped)[0]
         cenas = self._cenas_do(orc, ped)
@@ -1071,13 +1087,16 @@ class Narracao:
         with tempfile.TemporaryDirectory(prefix="narracao-") as tmp:
             if ped["tipo"] == "tomada":
                 partes = dividir(todas, [Cena(id=c["id"], texto=c["texto"]) for c in cenas], _duracao(mp3))
+                for c, (a, b, _) in zip(cenas, partes, strict=True):
+                    self._conferir_trecho(c, b - a)
                 for i, (c, (a, b, tempos)) in enumerate(zip(cenas, partes, strict=True)):
                     alvo = Path(tmp) / f"{i}.mp3"
                     cortar_mp3(mp3, alvo, a, b)
                     feitas.append(([c], alvo.read_bytes(), _duracao(alvo), tempos))
             else:
                 c = cenas[0]
-                [(_, _, tempos)] = dividir(todas, [Cena(id=c["id"], texto=c["texto"])], _duracao(mp3))
+                [(a, b, tempos)] = dividir(todas, [Cena(id=c["id"], texto=c["texto"])], _duracao(mp3))
+                self._conferir_trecho(c, b - a)
                 entra = 0.0 if c["id"] == orc["cenas"][0]["id"] else PAUSA_S
                 sai = PAUSA_FINAL_S if c["id"] == orc["cenas"][-1]["id"] else PAUSA_S
                 alvo = Path(tmp) / "0.mp3"

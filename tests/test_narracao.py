@@ -1292,3 +1292,73 @@ def test_ruim_de_outro_texto_nao_avisa_nem_recusa(nar, pasta, eleven):
     assert nar.estimar("p3", [Cena(id="y", texto="Outra coisa.")])["avisos"] == []
     assert any("ilegível" in a for a in nar.estimar("p3", TODAS)["avisos"])
     assert nar.estimar("p3", [Cena(id="y", texto="Outra coisa.")])["avisos"] == []
+
+
+# --- ajustes finais: tempos colados e arquivo alheio não prendem voz já paga -------------------------------------
+
+def tempos_colados(texto, cena):
+    """Alinhamento em que todos os tempos de `cena` são o mesmo instante, colado nas vizinhas: o trecho tem 0 s."""
+    al = alinhar(texto)
+    i = texto.index(cena)
+    j = i + len(cena)
+    ini, fim = al["character_start_times_seconds"], al["character_end_times_seconds"]
+    t = fim[i - 2]  # fim da última letra da cena anterior; i - 1 e j são os espaços que juntam as cenas
+    for k in range(i - 1, j + 1):
+        ini[k] = fim[k] = t
+    ini[j + 1] = t
+    return al
+
+
+def test_tempos_colados_avisam_e_deixam_a_estimativa_nova_pagar(nar, eleven, pasta, relogio, monkeypatch):
+    antes = nar.estimar("p2", TODAS)["orcamento"]
+    fala_torta(eleven, alinhamento=tempos_colados(ROTEIRO, C2))
+    cortes, real = [], modulo.cortar_mp3
+    monkeypatch.setattr(modulo, "cortar_mp3", lambda o, d, a, b: cortes.append(b - a) or real(o, d, a, b))
+    orc = nar.estimar("p1", TODAS)["orcamento"]
+    for _ in range(2):
+        e = recusa("TEMPOS_INESPERADOS", nar.gerar, "p1", orc, 30)
+        assert '"c2"' in e.mensagem
+    assert cortes == []  # recusado antes de chamar o ffmpeg, sem cortar nem as cenas boas
+    assert no_disco(pasta, orc)["pedidos"][0]["estado"] == "recebido"
+    recusa("TEMPOS_INESPERADOS", nar.gerar, "p2", antes, 30)  # estimado antes: não foi avisado
+    assert len(eleven.faladas) == 1
+    relogio.t += 10
+    est = nar.estimar("p1", TODAS)
+    assert any("se não der para aproveitar, paga de novo" in a for a in est["avisos"])
+    assert nar.gerar("p1", est["orcamento"], 30)["gasto"] == len(ROTEIRO) and len(eleven.faladas) == 2
+    assert nar.gerar("p1", orc, 30)["situacao"] == "pronto" and len(eleven.faladas) == 2
+
+
+def test_pronto_entrega_mesmo_com_orcamento_alheio_sem_leitura(nar, eleven, pasta, caplog):
+    orc, r = fazer(nar)
+    novo = nar.estimar("p1", [Cena(id="n", texto="Fala nova.")])["orcamento"]
+    alheio = nar.estimar("p2", [Cena(id="z", texto="Nada a ver.")])["orcamento"]
+    f = pasta / "orcamentos" / f"{alheio}.json"
+    f.chmod(0)
+    try:
+        assert nar.gerar("p1", orc, 30) == r
+        assert len(nar.pacote("p1", orc)) == 3
+        # O total desta resposta é só o que já está registrado: o log diz que faltou conferir um orçamento.
+        assert "sem conferir" in caplog.text
+        for g in (lambda: nar.conta("p1"), lambda: nar.estimar("p1", TODAS), lambda: nar.gerar("p1", novo, 30)):
+            e = recusa("NARRACAO_FALHOU", g)
+            assert e.mensagem.endswith("Repetir não gasta de novo o que já foi pago. Se continuar, avise quem cuida "
+                                       "do servidor.")
+        assert len(eleven.faladas) == 1
+    finally:
+        f.chmod(0o644)
+    assert nar.gerar("p1", novo, 30)["situacao"] == "pronto"
+
+
+def test_falha_ao_listar_ou_conferir_vai_para_o_log(tmp_path, monkeypatch, caplog):
+    def negado(*a, **k):
+        raise PermissionError("x")
+    with monkeypatch.context() as m:
+        m.setattr(modulo.os, "listdir", negado)
+        recusa("NARRACAO_FALHOU", modulo._listar, tmp_path / "orcamentos", "*")
+    with monkeypatch.context() as m:
+        m.setattr(modulo.os, "stat", negado)
+        recusa("NARRACAO_FALHOU", modulo._existe, tmp_path / "bruto" / "o_1-1.mp3")
+    listar, conferir = [r.getMessage() for r in caplog.records]
+    assert "orcamentos" in listar and "PermissionError" in listar
+    assert "o_1-1.mp3" in conferir and "PermissionError" in conferir
