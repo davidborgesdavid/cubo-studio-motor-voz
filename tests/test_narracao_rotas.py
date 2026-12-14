@@ -1,0 +1,533 @@
+"""Rotas da narração. Nada aqui fala com a ElevenLabs: ou é um falso, ou o cliente real sobre transporte simulado."""
+import base64
+import fcntl
+import json
+import logging
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from motor import narracao as modulo
+from motor.app import criar_app
+from motor.base import ErroDeJob, Motor
+from motor.contrato import Capacidade
+from motor.eleven import Eleven
+from motor.narracao import Narracao
+from motor.narracao_rotas import abrir_narracao, ler_chaves
+from motor.testes import esperar_status, preparar_job
+
+CENTRAL = "c" * 40
+SENTINELA = "sk_SENTINELA_9f3a7c1d2b"
+H = {"x-narracao-chave": CENTRAL}
+CENAS = [{"id": "c1", "texto": "Oi gente."}, {"id": "c2", "texto": "Vem pro Cubo!"}]
+
+
+class MotorBloqueado(Motor):
+    nome = "motor-bloqueado"
+    versao = "0.0.1"
+    capacidades = [Capacidade(nome="esperar", pesada=False)]
+
+    def __init__(self):
+        self.liberar = threading.Event()
+
+    def processar(self, job, progresso):
+        self.liberar.wait(10)
+        return []
+
+
+@pytest.fixture(scope="session")
+def mp3_6s(tmp_path_factory):
+    alvo = tmp_path_factory.mktemp("mp3") / "a.mp3"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=330:duration=6",
+                    "-c:a", "libmp3lame", "-b:a", "128k", str(alvo)], check=True)
+    return alvo.read_bytes()
+
+
+def alinhar(texto):
+    n = len(texto)
+    passo = 5.5 / n
+    return {"characters": list(texto),
+            "character_start_times_seconds": [round(i * passo, 4) for i in range(n)],
+            "character_end_times_seconds": [round((i + 1) * passo, 4) for i in range(n)]}
+
+
+class ElevenFalso:
+    def __init__(self, mp3):
+        self.mp3, self.faladas = mp3, []
+
+    def falar(self, texto, voz_id, modelo):
+        from motor.eleven import Fala
+        self.faladas.append(texto)
+        return Fala(self.mp3, alinhar(texto), len(texto), f"h{len(self.faladas)}")
+
+    def saldo(self):
+        from motor.eleven import Saldo
+        return Saldo(10_000, 100_000, "2027-01-01T00:00:00-03:00")
+
+    def procurar(self, *a, **kw):
+        return None
+
+
+@pytest.fixture(autouse=True)
+def sem_espera(monkeypatch):
+    monkeypatch.setattr(modulo, "ESPERA_HISTORICO_S", 0)
+
+
+@pytest.fixture
+def motor():
+    m = MotorBloqueado()
+    yield m
+    m.liberar.set()
+
+
+def montar(motor, tmp_path, narracao, chave=SecretStr(CENTRAL)):
+    return criar_app(motor, tmp_path / "raiz", ocioso_s=0, max_simultaneos=2, vigia=False,
+                     narracao=narracao, narracao_chave=chave)
+
+
+@pytest.fixture
+def raiz(tmp_path):
+    (tmp_path / "raiz").mkdir()
+    return (tmp_path / "raiz").resolve()
+
+
+@pytest.fixture
+def cliente(motor, raiz, tmp_path, mp3_6s):
+    nar = Narracao(ElevenFalso(mp3_6s), tmp_path / "narracao")
+    app = montar(motor, tmp_path, nar)
+    with TestClient(app) as c:
+        yield c
+        motor.liberar.set()
+        app.state.executor.aguardar()
+
+
+# --- chave da central ----------------------------------------------------------------------------------------------
+
+ROTAS = [("post", "/narracao/p1/estimar", {"cenas": CENAS}), ("post", "/narracao/p1/gerar", {"orcamento": "o_x"}),
+         ("get", "/narracao/p1/pacote/o_x", None), ("get", "/narracao/p1", None)]
+
+
+@pytest.mark.parametrize("metodo,url,corpo", ROTAS)
+@pytest.mark.parametrize("cab", [{}, {"x-narracao-chave": "errada"}, {"x-narracao-chave": CENTRAL + "x"},
+                                 {"x-narracao-chave": ""}])
+def test_sem_chave_da_central_401(cliente, metodo, url, corpo, cab):
+    r = getattr(cliente, metodo)(url, headers=cab, **({"json": corpo} if corpo else {}))
+    assert r.status_code == 401
+    assert r.json()["codigo"] == "NAO_AUTORIZADO"
+
+
+def test_chave_e_comparada_em_tempo_constante(monkeypatch, cliente):
+    vistos = []
+    import hmac as h
+    original = h.compare_digest
+    monkeypatch.setattr("motor.narracao_rotas.hmac.compare_digest", lambda a, b: vistos.append(1) or original(a, b))
+    cliente.get("/narracao/p1", headers=H)
+    assert vistos
+
+
+def test_sem_NARRACAO_CHAVE_as_rotas_nao_existem(motor, raiz, tmp_path):
+    base = TestClient(criar_app(motor, raiz, ocioso_s=0, vigia=False))
+    sem = TestClient(criar_app(motor, raiz, ocioso_s=0, vigia=False, narracao=None, narracao_chave=None))
+    for metodo, url, corpo in ROTAS:
+        assert getattr(sem, metodo)(url, headers=H, **({"json": corpo} if corpo else {})).status_code == 404
+    assert sem.get("/health").json().keys() == base.get("/health").json().keys()
+    assert "narracao" not in sem.get("/health").json()
+    assert sem.get("/manifest").json() == base.get("/manifest").json()
+
+
+def test_health_ganha_so_a_narracao(cliente):
+    h = cliente.get("/health").json()
+    assert h["narracao"] == {"ligada": True, "gerando": False}
+
+
+# --- sem a chave da ElevenLabs ------------------------------------------------------------------------------------
+
+def test_sem_ELEVENLABS_API_KEY(motor, raiz, tmp_path):
+    nar = Narracao(None, tmp_path / "narracao")
+    with TestClient(montar(motor, tmp_path, nar)) as c:
+        for metodo, url, corpo in ROTAS:
+            r = getattr(c, metodo)(url, headers=H, **({"json": corpo} if corpo else {}))
+            assert r.status_code == 503, url
+            assert r.json()["codigo"] == "NARRACAO_DESLIGADA"
+            assert r.json()["mensagem"] == ("A voz da ElevenLabs não está ligada neste estúdio: falta a chave no "
+                                            "servidor. Quem cuida disso é o Wellington.")
+        assert c.get("/health").json()["narracao"] == {"ligada": False, "gerando": False}
+        assert c.get("/manifest").status_code == 200
+        job = preparar_job(raiz, "esperar", "motor-bloqueado", [], {})
+        assert c.post("/jobs", json={"job_id": job}).status_code == 202
+        motor.liberar.set()
+    assert not (tmp_path / "narracao").exists()
+
+
+def test_desligada_por_motivo_proprio(motor, raiz, tmp_path):
+    nar = Narracao(None, tmp_path / "narracao")
+    app = criar_app(motor, raiz, ocioso_s=0, vigia=False, narracao=nar, narracao_chave=SecretStr(CENTRAL),
+                    narracao_motivo="a pasta não está disponível")
+    r = TestClient(app).get("/narracao/p1", headers=H)
+    assert r.status_code == 503 and "a pasta não está disponível" in r.json()["mensagem"]
+
+
+# --- uso normal ----------------------------------------------------------------------------------------------------
+
+def test_ciclo_completo(cliente):
+    e = cliente.post("/narracao/p1/estimar", headers=H, json={"cenas": CENAS})
+    assert e.status_code == 200
+    orc = e.json()["orcamento"]
+    g = cliente.post("/narracao/p1/gerar", headers=H, json={"orcamento": orc, "espera_s": 30})
+    assert g.status_code == 200 and g.json()["situacao"] == "pronto"
+    p = cliente.get(f"/narracao/p1/pacote/{orc}", headers=H)
+    assert p.status_code == 200
+    cenas = p.json()["cenas"]
+    assert [c["id"] for c in cenas] == ["c1", "c2"]
+    assert base64.b64decode(cenas[0]["mp3"])[:3] in (b"ID3", b"\xff\xfb", b"\xff\xf3")
+    assert cenas[0]["arquivo"].startswith("c1-") and cenas[0]["arquivo"].endswith(".mp3")
+    conta = cliente.get("/narracao/p1", headers=H)
+    assert conta.status_code == 200 and conta.json()["gasto_no_projeto"] > 0
+
+
+def test_falar_rodando_nao_bloqueia_narracao(cliente, raiz, motor):
+    job = preparar_job(raiz, "esperar", "motor-bloqueado", [], {})
+    assert cliente.post("/jobs", json={"job_id": job}).status_code == 202
+    esperar_status(raiz, job, "rodando")
+    assert cliente.get("/health").json()["ocupado"] is not None
+    r = cliente.post("/narracao/p1/estimar", headers=H, json={"cenas": CENAS})
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("codigo,http,cobrado", [
+    ("ORCAMENTO_INVALIDO", 404, "nao"), ("SALDO_INSUFICIENTE", 402, "nao"), ("SALDO_INDISPONIVEL", 502, "nao"),
+    ("CHAVE_RECUSADA", 502, "nao"), ("VOZ_OCUPADA", 429, "nao"), ("VOZ_INCERTA", 502, "talvez"),
+    ("TEMPOS_INESPERADOS", 502, "sim"), ("FFMPEG_FALHOU", 502, "sim"), ("NARRACAO_FALHOU", 500, "talvez"),
+    ("ENTRADA_INVALIDA", 400, "nao"), ("NARRACAO_DESLIGADA", 503, "nao"),
+])
+def test_tabela_de_codigos(motor, raiz, tmp_path, codigo, http, cobrado):
+    class Quebrada:
+        ligada = True
+        gerando = False
+
+        def conta(self, projeto):
+            raise ErroDeJob(codigo, "mensagem do erro")
+
+    with TestClient(montar(motor, tmp_path, Quebrada())) as c:
+        r = c.get("/narracao/p1", headers=H)
+    assert r.status_code == http
+    corpo = r.json()
+    assert corpo["codigo"] == codigo and corpo["cobrado"] == cobrado
+    if codigo == "FFMPEG_FALHOU":
+        assert "guardada" in corpo["mensagem"] and "não gasta" in corpo["mensagem"]
+
+
+def test_erro_inesperado_e_500_sem_detalhe(motor, raiz, tmp_path, caplog):
+    class Quebrada:
+        ligada = True
+        gerando = False
+
+        def conta(self, projeto):
+            raise RuntimeError("segredo-do-erro")
+
+    with TestClient(montar(motor, tmp_path, Quebrada())) as c:
+        with caplog.at_level(logging.DEBUG):
+            r = c.get("/narracao/p1", headers=H)
+    assert r.status_code == 500 and r.json()["codigo"] == "NARRACAO_FALHOU"
+    assert "segredo-do-erro" not in r.text and "segredo-do-erro" not in caplog.text
+
+
+# --- entrada ------------------------------------------------------------------------------------------------------
+
+MARCA = "MARCA_UNICA_ENVIADA"
+
+
+@pytest.mark.parametrize("nome", ["Maiusculo" + MARCA, "-comeca", "_x", "x" * 101 + MARCA, "a%20b" + MARCA, "a.b" + MARCA])
+def test_projeto_invalido(cliente, nome):
+    r = cliente.get(f"/narracao/{nome}", headers=H)
+    assert r.status_code == 400 and r.json()["codigo"] == "ENTRADA_INVALIDA"
+    assert MARCA not in r.text and nome not in r.text
+    r = cliente.post(f"/narracao/{nome}/estimar", headers=H, json={"cenas": CENAS})
+    assert r.status_code == 400 and MARCA not in r.text
+
+
+@pytest.mark.parametrize("corpo", [
+    {"cenas": CENAS, "campo_a_mais_" + MARCA: 1},
+    {"cenas": [{"id": "c1", "texto": "oi", "extra" + MARCA: 1}]},
+    {"cenas": "texto" + MARCA},
+    {"cenas": CENAS, "inteira": "sim" + MARCA},
+    {"cenas": CENAS, "refazer": "c1" + MARCA},
+    ["lista" + MARCA],
+    {},
+])
+def test_corpo_de_estimar_invalido(cliente, corpo):
+    r = cliente.post("/narracao/p1/estimar", headers=H, json=corpo)
+    assert r.status_code == 400 and r.json()["codigo"] == "ENTRADA_INVALIDA"
+    assert MARCA not in r.text
+
+
+@pytest.mark.parametrize("corpo", [{"orcamento": "o_x", "espera_s": 46}, {"orcamento": "o_x", "espera_s": -1},
+                                   {"orcamento": "o_x", "espera_s": "5" + MARCA}, {"espera_s": 1},
+                                   {"orcamento": "o_x" + MARCA, "extra": 1}, {"orcamento": 7},
+                                   {"orcamento": "o_x", "espera_s": float("nan")}])
+def test_corpo_de_gerar_invalido(cliente, corpo):
+    r = cliente.post("/narracao/p1/gerar", headers=H, json=corpo) if corpo.get("espera_s") == corpo.get("espera_s") \
+        else cliente.post("/narracao/p1/gerar", headers=H, content=b'{"orcamento":"o_x","espera_s":NaN}')
+    assert r.status_code == 400 and MARCA not in r.text
+
+
+def test_corpo_que_nao_e_json_e_corpo_grande(cliente):
+    r = cliente.post("/narracao/p1/estimar", headers=H, content=b"{nao e json " + MARCA.encode())
+    assert r.status_code == 400 and MARCA not in r.text
+    r = cliente.post("/narracao/p1/estimar", headers=H, content=b"x" * 70_000 + MARCA.encode())
+    assert r.status_code == 400 and MARCA not in r.text
+    grande = '{"cenas":[{"id":"c1","texto":"' + "a" * 70_000 + '"}]}'
+    r = cliente.post("/narracao/p1/estimar", headers={**H, "content-type": "application/json"}, content=grande)
+    assert r.status_code == 400
+
+
+def test_corpo_grande_sem_content_length(cliente):
+    def pedaços():
+        for _ in range(80):
+            yield b" " * 1024
+    r = cliente.post("/narracao/p1/estimar", headers=H, content=pedaços())
+    assert r.status_code == 400
+
+
+def test_id_de_orcamento_invalido_e_404(cliente):
+    r = cliente.get("/narracao/p1/pacote/qualquer", headers=H)
+    assert r.status_code == 404 and r.json()["codigo"] == "ORCAMENTO_INVALIDO"
+
+
+# --- chave fora do ambiente ---------------------------------------------------------------------------------------
+
+def test_chave_some_do_ambiente(monkeypatch):
+    monkeypatch.setenv("ELEVENLABS_API_KEY", SENTINELA)
+    monkeypatch.setenv("NARRACAO_CHAVE", CENTRAL)
+    eleven, central = ler_chaves(os.environ)
+    assert eleven.get_secret_value() == SENTINELA and central.get_secret_value() == CENTRAL
+    assert "ELEVENLABS_API_KEY" not in os.environ and "NARRACAO_CHAVE" not in os.environ
+    assert SENTINELA not in repr(eleven) and SENTINELA not in str(eleven)
+    fora = subprocess.run([sys.executable, "-c", "import os;print(os.environ.get('ELEVENLABS_API_KEY'),"
+                           "os.environ.get('NARRACAO_CHAVE'), sorted(k for k in os.environ if 'ELEVEN' in k))"],
+                          capture_output=True, text=True).stdout
+    assert fora.strip() == "None None []"
+
+
+def test_ler_chaves_com_dicionario():
+    amb = {"ELEVENLABS_API_KEY": "  " + SENTINELA + "\n", "NARRACAO_CHAVE": CENTRAL, "OUTRA": "1"}
+    eleven, central = ler_chaves(amb)
+    assert amb == {"OUTRA": "1"}
+    assert eleven.get_secret_value() == SENTINELA
+
+
+@pytest.mark.parametrize("amb", [{}, {"ELEVENLABS_API_KEY": "", "NARRACAO_CHAVE": ""},
+                                 {"ELEVENLABS_API_KEY": "  ", "NARRACAO_CHAVE": "   "}])
+def test_vazio_e_ausente(amb):
+    assert ler_chaves(dict(amb)) == (None, None)
+
+
+def test_central_curta_impede_a_subida_e_nao_a_repete():
+    amb = {"ELEVENLABS_API_KEY": SENTINELA, "NARRACAO_CHAVE": "curta" * 3}
+    with pytest.raises(RuntimeError) as e:
+        ler_chaves(amb)
+    assert "curta" not in str(e.value) and SENTINELA not in str(e.value)
+    assert amb == {}  # as duas saem do ambiente mesmo assim
+
+
+# --- trava de processo e pasta ------------------------------------------------------------------------------------
+
+def test_segundo_processo_deixa_a_narracao_desligada(tmp_path, mp3_6s, caplog):
+    pasta = tmp_path / "narracao"
+    pasta.mkdir()
+    outro = os.open(pasta / ".trava", os.O_RDWR | os.O_CREAT, 0o600)  # "outro processo": outra descrição de arquivo
+    fcntl.flock(outro, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        with caplog.at_level(logging.WARNING):
+            nar, motivo = abrir_narracao(pasta, SecretStr(SENTINELA))
+        assert not nar.ligada and motivo
+        assert any("narração" in r.message.lower() for r in caplog.records)
+        assert SENTINELA not in caplog.text
+    finally:
+        os.close(outro)
+    nar, motivo = abrir_narracao(pasta, SecretStr(SENTINELA))
+    assert nar.ligada and motivo is None
+
+
+def test_trava_vale_entre_processos_de_verdade(tmp_path):
+    pasta = tmp_path / "narracao"
+    codigo = ("import sys,time;from pathlib import Path;from pydantic import SecretStr;"
+              "from motor.narracao_rotas import abrir_narracao;"
+              "n,m=abrir_narracao(Path(sys.argv[1]),SecretStr('k'*10));print(n.ligada,flush=True);time.sleep(30)")
+    p = subprocess.Popen([sys.executable, "-c", codigo, str(pasta)], stdout=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().strip() == "True"
+        nar, motivo = abrir_narracao(pasta, SecretStr(SENTINELA))
+        assert not nar.ligada and motivo
+    finally:
+        p.kill()
+        p.wait()
+    assert abrir_narracao(pasta, SecretStr(SENTINELA))[0].ligada
+
+
+def test_pasta_sem_permissao_desliga_sem_derrubar(tmp_path, caplog):
+    pai = tmp_path / "fechada"
+    pai.mkdir()
+    pai.chmod(0o500)
+    try:
+        if os.access(pai, os.W_OK):
+            pytest.skip("rodando como root")
+        with caplog.at_level(logging.WARNING):
+            nar, motivo = abrir_narracao(pai / "narracao", SecretStr(SENTINELA))
+        assert not nar.ligada and motivo and SENTINELA not in caplog.text
+    finally:
+        pai.chmod(0o700)
+
+
+def test_pasta_e_um_arquivo_desliga(tmp_path):
+    (tmp_path / "narracao").write_text("x")
+    nar, motivo = abrir_narracao(tmp_path / "narracao", SecretStr(SENTINELA))
+    assert not nar.ligada and motivo
+
+
+def test_sem_chave_da_eleven_nao_cria_pasta_nem_trava(tmp_path):
+    nar, motivo = abrir_narracao(tmp_path / "narracao", None)
+    assert not nar.ligada and not (tmp_path / "narracao").exists()
+
+
+# --- a chave nunca aparece ---------------------------------------------------------------------------------------
+
+def test_sentinela(motor, raiz, tmp_path, mp3_6s, caplog):
+    modo = {"v": "ok"}
+
+    def handler(req):
+        assert req.headers["xi-api-key"] == SENTINELA
+        if req.url.path.endswith("/subscription"):
+            return httpx.Response(200, json={"character_limit": 100000, "character_count": 10,
+                                             "next_character_count_reset_unix": 1800000000})
+        if req.url.path == "/v1/history":
+            return httpx.Response(200, json={"history": []})
+        m = modo["v"]
+        if m == "ok":
+            return httpx.Response(200, headers={"character-cost": "9"}, json={
+                "audio_base64": base64.b64encode(mp3_6s).decode(), "alignment": alinhar(json.loads(req.content)["text"]),
+                "history_item_id": "h1"})
+        if m == "timeout":
+            raise httpx.ReadTimeout(f"tempo esgotado {SENTINELA}")
+        if m == "conexao":
+            raise httpx.ConnectError(f"sem rota {SENTINELA}")
+        if m == "tempos":
+            return httpx.Response(200, json={"audio_base64": base64.b64encode(mp3_6s).decode(),
+                                             "alignment": alinhar("Outra coisa totalmente diferente aqui.")})
+        return httpx.Response(int(m), json={"detail": f"chave {SENTINELA} recusada"})
+
+    nar = Narracao(Eleven(SecretStr(SENTINELA), transporte=httpx.MockTransport(handler)), tmp_path / "narracao")
+    corpos = []
+    esperado = [("ok", 200), ("401", 502), ("403", 502), ("402", 402), ("429", 429), ("500", 502),
+                ("timeout", 502), ("conexao", 429), ("tempos", 502)]
+    with TestClient(montar(motor, tmp_path, nar)) as c, caplog.at_level(logging.DEBUG):
+        for i, (m, http) in enumerate(esperado):
+            modo["v"] = m
+            proj = f"proj{i}"
+            e = c.post(f"/narracao/{proj}/estimar", headers=H, json={"cenas": [{"id": "c1", "texto": f"Oi gente {i}."}]})
+            corpos.append(e.text)
+            assert e.status_code == 200, e.text
+            g = c.post(f"/narracao/{proj}/gerar", headers=H, json={"orcamento": e.json()["orcamento"], "espera_s": 30})
+            corpos.append(g.text)
+            assert g.status_code == http, (m, g.text)
+            if m == "ok":
+                corpos.append(c.get(f"/narracao/{proj}/pacote/{e.json()['orcamento']}", headers=H).text)
+            corpos.append(c.get(f"/narracao/{proj}", headers=H).text)
+            corpos.append(c.get("/health").text)
+        modo["v"] = "ok"
+    assert all(SENTINELA not in t for t in corpos)
+    assert SENTINELA not in caplog.text
+    for arq in tmp_path.rglob("*"):
+        if arq.is_file():
+            assert SENTINELA.encode() not in arq.read_bytes(), arq
+
+
+# --- parada ------------------------------------------------------------------------------------------------------
+
+PARADA = '''
+import os, sys, time, subprocess
+from pathlib import Path
+import uvicorn
+from pydantic import SecretStr
+from motor.app import criar_app
+from motor.base import Motor
+from motor.contrato import Capacidade
+from motor.eleven import Fala
+from motor.narracao import Narracao
+from motor import narracao as m
+m.ESPERA_HISTORICO_S = 0
+base = Path(sys.argv[1])
+mp3 = Path(sys.argv[2]).read_bytes()
+class E:
+    def falar(self, texto, voz_id, modelo):
+        (base / "falando").write_text("1")
+        time.sleep(3)
+        n = len(texto); p = 5.5 / n
+        al = {"characters": list(texto), "character_start_times_seconds": [round(i * p, 4) for i in range(n)],
+              "character_end_times_seconds": [round((i + 1) * p, 4) for i in range(n)]}
+        return Fala(mp3, al, n, "h1")
+    def saldo(self):
+        from motor.eleven import Saldo
+        return Saldo(10000, 100000, None)
+    def procurar(self, *a, **k):
+        return None
+class M(Motor):
+    nome = "m"; versao = "1"; capacidades = [Capacidade(nome="x", pesada=False)]
+    def processar(self, job, progresso): return []
+app = criar_app(M(), base / "raiz", vigia=False, narracao=Narracao(E(), base / "narracao"),
+                narracao_chave=SecretStr("c" * 40))
+uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[3]), log_level="warning")
+'''
+
+
+def test_parada_espera_a_voz_em_andamento(tmp_path, mp3_6s):
+    import socket
+    import urllib.request
+    (tmp_path / "raiz").mkdir()
+    arq_mp3 = tmp_path / "a.mp3"
+    arq_mp3.write_bytes(mp3_6s)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    porta = s.getsockname()[1]
+    s.close()
+    script = tmp_path / "parada.py"
+    script.write_text(PARADA)
+    p = subprocess.Popen([sys.executable, str(script), str(tmp_path), str(arq_mp3), str(porta)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def chamar(caminho, corpo=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{porta}{caminho}", headers={**H, "content-type": "application/json"},
+                                     data=json.dumps(corpo).encode() if corpo is not None else None)
+        return json.loads(urllib.request.urlopen(req, timeout=10).read())
+    try:
+        for _ in range(100):
+            try:
+                chamar("/health")
+                break
+            except OSError:
+                time.sleep(0.1)
+        orc = chamar("/narracao/p1/estimar", {"cenas": [{"id": "c1", "texto": "Oi gente."}]})["orcamento"]
+        assert chamar("/narracao/p1/gerar", {"orcamento": orc, "espera_s": 0})["situacao"] == "gerando"
+        for _ in range(100):
+            if (tmp_path / "falando").exists():
+                break
+            time.sleep(0.05)
+        inicio = time.time()
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=30)
+        assert p.returncode in (0, -signal.SIGTERM)
+        dados = json.loads((tmp_path / "narracao" / "orcamentos" / f"{orc}.json").read_text())
+        assert dados["estado"] == "pronto", (dados["estado"], time.time() - inicio)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()

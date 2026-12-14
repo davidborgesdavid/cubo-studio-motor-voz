@@ -6,6 +6,7 @@
 # a central acha o adaptador por motor-<uuid do app>:8000. Nenhuma porta publicada no host.
 # Pastas no host (dono: david, UID 1001), criar antes do primeiro deploy:
 #   /data/david/cubo-studio/vozes-omni (vozes salvas do OmniVoice; montar pasta inexistente a criaria como root).
+#   /data/david/cubo-studio/narracao (orçamentos e vozes pagas da narração; mesma regra).
 #   O Voicebox cria sozinho /data/david/cubo-studio/voicebox (banco, perfis, gerações) e
 #   /data/david/cubo-studio/pesos (pesos do Hugging Face, compartilhado com os outros motores)
 services:
@@ -114,12 +115,21 @@ services:
       - VOZ_DESCARREGAR_APOS_S=${VOZ_DESCARREGAR_APOS_S:-600}
       - MOTOR_OCIOSO_S=${MOTOR_OCIOSO_S:-120}
       - MOTOR_MAX_SIMULTANEOS=1
+      # Narração dos comerciais (ElevenLabs). A chave da ElevenLabs só existe neste serviço; NARRACAO_CHAVE (32+
+      # caracteres) é a que a central manda no cabeçalho x-narracao-chave. Vazias: a narração fica desligada.
+      - ELEVENLABS_API_KEY=${ELEVENLABS_API_KEY:-}
+      - NARRACAO_CHAVE=${NARRACAO_CHAVE:-}
     volumes:
       # Só as subpastas que este container usa (revisão do Wellington, 2026-12-03): todos rodam com uid 1001,
       # então permissão de pasta não isola nada; clientes/, editor/, brutos/ etc. ficam de fora.
       - /data/david/cubo-studio/entrada:/studio/entrada
       - /data/david/cubo-studio/trabalho:/studio/trabalho
       - /data/david/cubo-studio/saida:/studio/saida
+      # Orçamentos, voz guardada e gasto da narração: criar antes (dono david, UID 1001). NÃO apagar: é o que
+      # impede cobrar a mesma voz duas vezes. Um processo só usa esta pasta (trava de arquivo).
+      - /data/david/cubo-studio/narracao:/studio/narracao
+    # Uma voz em andamento (até 180 s) termina e é gravada antes de o contêiner parar.
+    stop_grace_period: 190s
     expose:
       - "8000"
     deploy:

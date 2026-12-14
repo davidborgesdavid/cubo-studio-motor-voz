@@ -1,20 +1,25 @@
 # src/motor/app.py
 from __future__ import annotations
 
+import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from .arquivos import ESTADOS_FINAIS, ID_JOB, ler_json
 from .base import Motor
 from .contrato import Manifest
 from .executor import Executor, JobJaAtivo, MotorOcupado
 from .gpu import info_gpu
+from .narracao import Narracao
+from . import narracao_rotas
+from .narracao_rotas import registrar_narracao
 
 
 class PedidoJob(BaseModel):
@@ -26,7 +31,8 @@ def _erro(status: int, codigo: str, mensagem: str) -> JSONResponse:
 
 
 def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos: int = 1,
-              vigia: bool = True) -> FastAPI:
+              vigia: bool = True, narracao: Narracao | None = None, narracao_chave: SecretStr | None = None,
+              narracao_motivo: str | None = None) -> FastAPI:
     raiz = Path(raiz).resolve()
     executor = Executor(motor, raiz, ocioso_s=ocioso_s, max_simultaneos=max_simultaneos)
     nomes = {c.nome for c in motor.capacidades}
@@ -35,6 +41,12 @@ def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos
     async def ciclo(_app: FastAPI):
         parar = executor.iniciar_vigia() if vigia else None
         yield
+        # A uvicorn encerra o processo ao fim do desligamento sem esperar a thread da geração: sem esta espera, uma
+        # voz já enviada e paga se perderia. Só espera quando há geração em curso.
+        if narracao is not None:
+            limite = time.monotonic() + narracao_rotas.ESPERA_PARADA_S
+            while narracao.gerando and time.monotonic() < limite:
+                await asyncio.sleep(0.2)
         if parar is not None:
             parar.set()
 
@@ -48,9 +60,15 @@ def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos
 
     @app.get("/health")
     def health() -> dict[str, Any]:
-        return {"ok": True, "modelo_carregado": executor.carregado, "ocupado": executor.ocupado, "gpu": info_gpu(),
+        saude = {"ok": True, "modelo_carregado": executor.carregado, "ocupado": executor.ocupado, "gpu": info_gpu(),
                 "jobs_ativos": executor.jobs_ativos(), "vram_residente_mb": motor.vram_residente_mb(),
                 "vram_servicos_mb": motor.vram_servicos_mb()}
+        if narracao is not None:
+            saude["narracao"] = {"ligada": narracao.ligada, "gerando": narracao.gerando}
+        return saude
+
+    if narracao is not None and narracao_chave is not None:
+        registrar_narracao(app, narracao, narracao_chave, narracao_motivo)
 
     @app.post("/jobs", status_code=202, response_model=None)
     def receber(pedido: PedidoJob) -> dict[str, Any] | JSONResponse:

@@ -5,12 +5,17 @@ from pathlib import Path
 
 from .app import criar_app
 from .desenhista import ClienteDesenhista
+from .narracao_rotas import abrir_narracao, ler_chaves
 from .pronuncia import pasta_pronuncia
 from .vigia_voicebox import VigiaVoicebox, descarregar_apos_s
 from .voicebox import ClienteVoicebox
 from .voz import MotorVoz
 
 logging.basicConfig(level=logging.INFO)
+
+# As chaves saem do ambiente já na subida: nenhum subprocesso (ffmpeg, ffprobe) as herda. Só esta variável
+# `_chave_eleven` as guarda, em SecretStr (não aparece em repr nem em log).
+_chave_eleven, _chave_narracao = ler_chaves(os.environ)
 
 cliente = ClienteVoicebox(os.environ.get("VOICEBOX_URL", "http://voicebox:17493"))
 # desenhar-voz (Qwen VoiceDesign). Vazio: a capacidade responde FALHA_FERRAMENTA.
@@ -21,12 +26,17 @@ _raiz = Path(os.environ.get("STUDIO_ROOT", "/studio"))
 # dicionários de pronúncia por cliente (capacidade pronuncia), em trabalho/pronuncia; o global vem no código
 _pronuncia_dir = pasta_pronuncia(dict(os.environ))
 
+# Narração (ElevenLabs): sem NARRACAO_CHAVE as rotas nem existem; sem ELEVENLABS_API_KEY respondem NARRACAO_DESLIGADA.
+# Um processo só por pasta (trava de arquivo): rode com 1 worker.
+_narracao, _motivo_narracao = (abrir_narracao(_raiz / "narracao", _chave_eleven) if _chave_narracao else (None, None))
+
 app = criar_app(
     MotorVoz(cliente, timeout_s=float(os.environ.get("VOICEBOX_TIMEOUT_S", "1800")), desenhista=desenhista,
              pronuncia_dir=_pronuncia_dir),
     _raiz,
     ocioso_s=float(os.environ.get("MOTOR_OCIOSO_S", "120")),
     max_simultaneos=int(os.environ.get("MOTOR_MAX_SIMULTANEOS", "1")),
+    narracao=_narracao, narracao_chave=_chave_narracao, narracao_motivo=_motivo_narracao,
 )
 
 # Descarrega os modelos do Voicebox também quando ele é usado direto pela UI (VOZ_DESCARREGAR_APOS_S). 0 desliga.

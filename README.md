@@ -315,6 +315,33 @@ mundo, inclusive `POST /shutdown` e `POST /models/migrate`.
 | `MOTOR_OCIOSO_S` | `120` | segundos sem job até o executor chamar `descarregar()` |
 | `MOTOR_MAX_SIMULTANEOS` | `1` | jobs simultâneos |
 | `PRONUNCIA_DIR` | `$STUDIO_ROOT/trabalho/pronuncia` | dicionários de pronúncia por cliente (`<cliente>.json`) |
+| `ELEVENLABS_API_KEY` | vazio | chave da ElevenLabs para a narração dos comerciais. **Só neste serviço.** Vazia: rotas respondem `NARRACAO_DESLIGADA` (503) |
+| `NARRACAO_CHAVE` | vazio | chave (32+ caracteres) que a central manda em `x-narracao-chave`. Vazia: as rotas `/narracao/*` nem existem. Curta demais: o serviço não sobe |
+
+As duas chaves saem do ambiente na subida (nenhum subprocesso as herda).
+
+## Narração dos comerciais (ElevenLabs)
+
+Rotas diretas, fora da fila de jobs e separadas do `falar`; todas pedem o cabeçalho `x-narracao-chave` (401 sem ele).
+Só a marca `cubo`, voz `elvis`. A estimativa não gasta; só `gerar` gasta, e só o que foi estimado.
+
+| Rota | Corpo | Resposta |
+|---|---|---|
+| `POST /narracao/{projeto}/estimar` | `{cenas: [{id, texto}], voz?, refazer?, inteira?}` | orçamento, teto de créditos, saldo |
+| `POST /narracao/{projeto}/gerar` | `{orcamento, espera_s?}` (0 a 45) | `pronto`, ou `gerando` (repetir até pronto) |
+| `GET /narracao/{projeto}/pacote/{orcamento}` | | `{cenas: [...]}` com `mp3` em base64 |
+| `GET /narracao/{projeto}` | | gasto do projeto e saldo |
+
+Erros: `{codigo, mensagem, cobrado}` (`nao`, `talvez` ou `sim`). HTTP: `NARRACAO_DESLIGADA` 503, `ORCAMENTO_INVALIDO` 404,
+`SALDO_INSUFICIENTE` 402, `SALDO_INDISPONIVEL` 502, `CHAVE_RECUSADA` 502, `VOZ_OCUPADA` 429, `VOZ_INCERTA` 502,
+`TEMPOS_INESPERADOS` 502, `FFMPEG_FALHOU` 502 (voz guardada, repetir não gasta), `NARRACAO_FALHOU` 500,
+`ENTRADA_INVALIDA` 400. `/health` ganha `narracao: {ligada, gerando}`.
+
+Estado em `/studio/narracao` (volume `/data/david/cubo-studio/narracao`, dono UID 1001, criar antes; não apagar: é o
+que evita cobrar a mesma voz duas vezes). **Um processo por pasta:** uma trava de arquivo deixa a narração desligada
+(com aviso no log) num segundo processo, e também se a pasta não estiver gravável; o resto do serviço sobe igual.
+Mantenha 1 worker e não faça deploy com dois contêineres do motor ao mesmo tempo. `stop_grace_period: 190s`: uma voz
+em andamento termina e é gravada na parada (o serviço espera até 185 s).
 
 ## Limitações
 
