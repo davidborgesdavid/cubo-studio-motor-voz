@@ -146,28 +146,39 @@ class Eleven:
             raise indisponivel
         return resultado
 
-    def procurar(self, texto: str, voz_id: str, modelo: str, desde: int, usados: set[str]) -> Fala | None:
-        """Acha no histórico uma voz já gerada com este texto (depois de uma resposta perdida). Só leitura."""
+    def procurar(self, texto: str, voz_id: str, modelo: str, desde: int, usados: set[str],
+                 ate: int | None = None) -> Fala | None:
+        """Acha no histórico uma voz já gerada com este texto, de `desde` até antes de `ate` (depois de uma resposta
+        perdida). Só leitura. Chave sem permissão é CHAVE_RECUSADA; qualquer outra falha é None."""
+        params = {"voice_id": voz_id, "model_id": modelo, "source": "TTS", "date_after_unix": str(desde),
+                  "page_size": "100"}
+        if ate is not None:
+            params["date_before_unix"] = str(ate)
+        recusada = False
         try:
-            resp = self._pedir("GET", "/v1/history", TEMPO_CURTO_S, params={
-                "voice_id": voz_id, "model_id": modelo, "source": "TTS",
-                "date_after_unix": str(desde), "page_size": "100"})
-            if resp.status_code != 200:
-                return None
-            for item in resp.json().get("history", []):
-                hid = item.get("history_item_id")
-                if item.get("text") != texto or not isinstance(hid, str) or hid in usados:
-                    continue
-                alinh = _alinhamento_do_historico(item.get("alignments"))
-                if alinh is None:
-                    continue
-                custo = item["character_count_change_to"] - item["character_count_change_from"]
-                audio = self._pedir("GET", f"/v1/history/{hid}/audio", TEMPO_FALAR_S)
-                if audio.status_code != 200 or not audio.content:
-                    return None
-                return Fala(audio.content, alinh, int(custo), hid)
+            resp = self._pedir("GET", "/v1/history", TEMPO_CURTO_S, params=params)
+            recusada = resp.status_code in (401, 403)
+            if resp.status_code == 200:
+                for item in resp.json().get("history", []):
+                    hid = item.get("history_item_id")
+                    if item.get("text") != texto or not isinstance(hid, str) or hid in usados:
+                        continue
+                    quando = item.get("date_unix")
+                    if ate is not None and isinstance(quando, int) and not desde <= quando < ate:
+                        continue
+                    alinh = _alinhamento_do_historico(item.get("alignments"))
+                    if alinh is None:
+                        continue
+                    custo = item["character_count_change_to"] - item["character_count_change_from"]
+                    audio = self._pedir("GET", f"/v1/history/{hid}/audio", TEMPO_FALAR_S)
+                    if audio.status_code == 200 and audio.content:
+                        return Fala(audio.content, alinh, int(custo), hid)
+                    recusada = audio.status_code in (401, 403)
+                    break
         except Exception:
             return None
+        if recusada:
+            raise ErroEleven("CHAVE_RECUSADA", "A ElevenLabs recusou a leitura do histórico.", "nao")
         return None
 
 

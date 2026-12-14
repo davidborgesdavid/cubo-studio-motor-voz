@@ -162,8 +162,31 @@ def test_procurar_alinhamento_defeituoso_nao_serve():
 def test_procurar_sem_resultado():
     sem = lambda req: httpx.Response(200, json={"history": [_item("a", "oi", alinh=False)]})
     assert cliente(sem).procurar("oi", "v", "m", 0, set()) is None
-    for st in (401, 403):
-        assert cliente(lambda req, st=st: httpx.Response(st, json={})).procurar("oi", "v", "m", 0, set()) is None
+    assert cliente(lambda req: httpx.Response(500, json={})).procurar("oi", "v", "m", 0, set()) is None
+
+
+@pytest.mark.parametrize("st", [401, 403])
+def test_procurar_sem_permissao_avisa_que_a_chave_foi_recusada(st):
+    with pytest.raises(ErroEleven) as e:
+        cliente(lambda req: httpx.Response(st, json={})).procurar("oi", "v", "m", 0, set())
+    assert (e.value.codigo, e.value.cobrado) == ("CHAVE_RECUSADA", "nao") and e.value.__context__ is None
+
+
+def test_procurar_com_limite_superior():
+    pedidos = []
+
+    def handler(req):
+        pedidos.append(req)
+        if req.url.path != "/v1/history":
+            return httpx.Response(200, content=b"AUDIO")
+        fora, dentro = _item("fora", "oi"), _item("dentro", "oi")
+        fora["date_unix"], dentro["date_unix"] = 300, 150
+        return httpx.Response(200, json={"history": [fora, dentro]})
+
+    assert cliente(handler).procurar("oi", "v", "m", 100, set(), ate=200).historico_id == "dentro"
+    assert pedidos[0].url.params["date_before_unix"] == "200"
+    assert cliente(handler).procurar("oi", "v", "m", 100, set()).historico_id == "fora"
+    assert "date_before_unix" not in pedidos[2].url.params
 
 
 def test_chave_e_corpo_nunca_aparecem(caplog):

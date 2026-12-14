@@ -5,7 +5,11 @@ e o gasto (com fsync) -> só então cortar. Um pedido achado em `enviado` sem re
 procura-se a voz no histórico e nunca se reenvia sozinho.
 
 Estados de um pedido: a_enviar -> enviado -> recebido (pago e no disco) -> pago (cortado e guardado);
-`incerto` (a resposta se perdeu) e `dispensado` (a voz apareceu por outro caminho).
+`incerto` (a resposta se perdeu), `perdido` (paga, mas o arquivo do bruto não se lê mais) e `dispensado` (a voz veio por
+outro caminho).
+
+Nenhum orçamento paga um texto que outro já pagou (ou talvez) sem que a estimativa dele tenha avisado: `estimar` grava em
+`avisados` os pedidos encerrados sem voz que mostrou, e `gerar` recusa diante de qualquer outro.
 
 Vale para um processo só: a trava é do processo, e dois motores na mesma pasta poderiam pagar o mesmo texto.
 """
@@ -25,7 +29,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from motor.arquivos import ler_json
 from motor.base import ErroDeJob
 from motor.eleven import FUSO, Eleven, ErroEleven, Fala, Saldo
 from motor.narracao_texto import Cena, conferir_cenas, cortar_mp3, dividir, juntar, palavras, por_pausas
@@ -37,12 +40,22 @@ VALIDADE_S = 24 * 3600
 SALDO_VALE_S = 60
 TENTATIVAS_HISTORICO = 3
 ESPERA_HISTORICO_S = 3.0
-FOLGA_RELOGIO_S = 2
+FOLGA_RELOGIO_S = 120  # entre o nosso relógio e o da ElevenLabs
+TEMPO_DO_PEDIDO_S = 180
 PAUSA_S = 0.18
 PAUSA_FINAL_S = 0.05
 FFPROBE_TIMEOUT_S = 30
+FFMPEG_TIMEOUT_S = 60
 _ID_ORCAMENTO = re.compile(r"o_[0-9a-f]{24}")
 _PROJETO = re.compile(r"[a-z0-9][a-z0-9_-]{0,99}")
+
+
+class _Parada(Exception):
+    """`parar()` foi chamado: larga o que falta, sem erro. Continua na próxima subida."""
+
+
+class _CorteRuim(ErroDeJob):
+    """O ffmpeg funciona, mas este áudio não se corta. Não impede uma estimativa nova, com aviso, de pagar."""
 
 
 # --- disco -----------------------------------------------------------------------------------------------------
@@ -90,6 +103,62 @@ def _acrescentar(caminho: Path, dados: dict[str, Any]) -> None:
         _fsync_pasta(caminho.parent)
 
 
+def _ler(caminho: Path) -> dict | None:
+    """JSON de um arquivo nosso; None se não se lê. Sem exceção: a do json carrega o conteúdo (o roteiro) junto.
+    `FileNotFoundError` passa."""
+    try:
+        d = json.loads(caminho.read_bytes())
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError, RecursionError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def _isolar(caminho: Path) -> None:
+    """Tira da frente um arquivo ilegível, sem apagar. O log leva só o nome."""
+    try:
+        os.replace(caminho, caminho.with_name(caminho.name + ".ruim"))
+        log.error("narração: %s/%s está ilegível e foi isolado", caminho.parent.name[:12], caminho.stem)
+    except OSError as e:
+        log.error("narração: %s está ilegível e não deu para isolar (%s)", caminho.stem, type(e).__name__)
+
+
+def _orcamento_bom(orc: dict | None, nome: str) -> bool:
+    try:
+        ids = {c["id"] for c in orc["cenas"] if c["chave"] and c["texto"] and c["forcar"] in (True, False)}
+        return (orc["id"] == nome and isinstance(orc["criado_em"], (int, float)) and isinstance(orc["escolhas"], dict)
+                and all(isinstance(orc[k], str) for k in ("projeto", "estado", "voz_id", "modelo"))
+                and all(p["estado"] and p["n"] and p["texto"] and p["teto"] and set(p["cenas"]) <= ids
+                        and "enviado_em" in p and "gasto" in p for p in orc["pedidos"]))
+    except (KeyError, TypeError):
+        return False
+
+
+def _rodar_ffmpeg(args: list[str]) -> int | None:
+    """Código de saída, ou None se o programa faltou ou passou do tempo."""
+    ambiente = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    try:
+        return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], capture_output=True,
+                              timeout=FFMPEG_TIMEOUT_S, env=ambiente).returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def _ffmpeg_funciona() -> bool:
+    """Corta um áudio feito na hora, pelo mesmo caminho: separa "o ffmpeg quebrou" de "este áudio é ruim"."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="narracao-") as tmp:
+            som, corte, pausa = (Path(tmp) / f"{n}.mp3" for n in ("som", "corte", "pausa"))
+            if _rodar_ffmpeg(["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "libmp3lame", str(som)]) != 0:
+                return False
+            cortar_mp3(som, corte, 0.0, 0.5)
+            por_pausas(som, pausa, 0.1, 0.1)
+            return _duracao(corte) > 0 and _duracao(pausa) > 0
+    except (OSError, ErroDeJob):
+        return False
+
+
 def _duracao(audio: Path) -> float:
     ambiente = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
     try:
@@ -110,6 +179,8 @@ def _chave(voz_id: str, modelo: str, texto: str) -> str:
 class _Execucao:
     def __init__(self) -> None:
         self.fim = threading.Event()
+        self.acordar = threading.Event()  # fim, ou parar(): solta quem espera
+        self.parada = False
         self.erro: ErroDeJob | None = None
 
 
@@ -121,7 +192,9 @@ class Narracao:
         self._orcamentos, self._bruto, self._vozes, self._gastos = (
             pasta / n for n in ("orcamentos", "bruto", "vozes", "gastos"))
         self._trava = threading.Lock()  # uma geração por vez, no processo inteiro
-        self._mutex = threading.Lock()  # só a lista de execuções
+        self._mutex = threading.Lock()  # a lista de execuções e o sinal de parada
+        self._parar = threading.Event()
+        self._outros: list[dict] | None = None  # orçamentos lidos nesta geração; só quem tem a trava usa
         self._execucoes: dict[str, _Execucao] = {}
         self._trava_saldo = threading.Lock()
         self._saldo_lido: Saldo | None = None
@@ -141,6 +214,25 @@ class Narracao:
         with self._mutex:
             return any(not e.fim.is_set() for e in self._execucoes.values())
 
+    def parar(self) -> None:
+        """Nenhum envio novo a partir daqui. O pedido no ar termina e é gravado; o resto continua na próxima subida.
+
+        O sinal muda sob o mesmo mutex em que `_passar` o confere antes de cada envio: quando isto volta, ou o
+        pedido já tinha passado (é o que está no ar) ou não passa mais."""
+        with self._mutex:
+            self._parar.set()
+            for e in self._execucoes.values():
+                e.acordar.set()
+
+    def _passar(self) -> None:
+        with self._mutex:
+            if self._parar.is_set():
+                raise _Parada
+
+    def _vivos(self) -> set[str]:
+        with self._mutex:
+            return {i for i, e in self._execucoes.items() if not e.fim.is_set()}
+
     # --- entradas públicas -------------------------------------------------------------------------------------
 
     def estimar(self, projeto: str, cenas: list[Cena], voz: str = "elvis", refazer: list[str] = [],
@@ -153,6 +245,11 @@ class Narracao:
         if set(refazer) - {c.id for c in cenas}:
             raise ErroDeJob("ENTRADA_INVALIDA", "`refazer` cita uma cena que não está no roteiro.")
         voz_id, modelo = VOZES[voz]
+        # Vivo antes OU depois da leitura: só é "encerrado" o que com certeza não mudou enquanto se lia.
+        vivos = self._vivos()
+        outros = self._ler_orcamentos()
+        vivos |= self._vivos()
+        indices_ruins = self._indices_ruins(voz_id, modelo, cenas)
         itens = []
         for c in cenas:
             chave = _chave(voz_id, modelo, c.texto)
@@ -172,16 +269,24 @@ class Narracao:
             pedidos = self._pedidos_por_cena(faltam)
         orc = {"id": f"o_{secrets.token_hex(12)}", "projeto": projeto, "criado_em": self._agora(), "estado": "aberto",
                "erro": None, "voz": voz, "voz_id": voz_id, "modelo": modelo, "inteira": inteira, "cenas": itens,
-               "pedidos": pedidos, "escolhas": {}, "resultado": None}
+               "pedidos": pedidos, "escolhas": {}, "resultado": None, "avisados": [],
+               "ruins_avisados": [f.name for f in self._ruins()]}
         teto = sum(p["teto"] for p in pedidos)
 
+        gasto, incerto = self._somar(projeto, outros, vivos)
         avisos = []
-        gasto, incerto = self._somar(projeto)
         if incerto:
             avisos.append(f"{incerto} créditos podem ter sido cobrados num pedido que ficou sem resposta.")
-        if any(x["estado"] == "recebido" for p in pedidos for _, x in self._pendentes(orc, p)):
-            avisos.append("Já há uma voz paga deste texto que não pôde ser cortada. Gerar este orçamento tenta "
-                          "aproveitá-la antes de gastar.")
+        for ped in pedidos:
+            for outro, p in self._pendentes(orc, ped, outros):
+                vivo = outro["id"] in vivos
+                if not vivo:
+                    orc["avisados"].append([outro["id"], p["n"]])
+                avisos.append(self._aviso_de(p, vivo, self._serve(orc, ped, outro, p)))
+        if orc["ruins_avisados"]:
+            avisos.append("Há orçamento ilegível, isolado no servidor: ele pode ter uma cobrança em aberto que esta "
+                          "estimativa não mostra.")
+        avisos += indices_ruins
         try:
             saldo = self._saldo()
         except ErroEleven:
@@ -190,6 +295,7 @@ class Narracao:
         if saldo and teto > saldo.restante:
             avisos.append(f"O saldo ({saldo.restante}) não cobre o teto deste orçamento ({teto}).")
         self._salvar(orc)
+        avisos = list(dict.fromkeys(avisos))
         return {"orcamento": orc["id"], "creditos_max": teto,
                 "cenas": [{"id": i["id"], "caracteres": len(i["texto"]), "situacao": i["situacao"],
                            "creditos_max": i["creditos_max"]} for i in itens],
@@ -202,28 +308,44 @@ class Narracao:
         with self._mutex:
             orc = self._abrir(projeto, orcamento)
             execucao = self._execucoes.get(orcamento)
-            if execucao is None:
-                if orc["estado"] == "aberto" and self._agora() - orc["criado_em"] > VALIDADE_S:
+            if execucao is None and orc["estado"] != "pronto":
+                # `falhou` sem nada pago nem incerto é como `aberto`: a estimativa envelheceu do mesmo jeito.
+                intacto = orc["estado"] == "aberto" or (orc["estado"] == "falhou" and all(
+                    p["estado"] in ("a_enviar", "dispensado") and p["gasto"] is None for p in orc["pedidos"]))
+                if intacto and self._agora() - orc["criado_em"] > VALIDADE_S:
                     raise ErroDeJob("ORCAMENTO_INVALIDO", "Este orçamento venceu (24 h). Estime de novo.")
-                if orc["estado"] != "pronto":
-                    execucao = self._execucoes[orcamento] = _Execucao()
-                    # Não é daemon: num desligamento normal, a voz que está sendo paga ainda chega ao disco.
-                    threading.Thread(target=self._rodar, args=(orcamento, execucao), name="narracao").start()
+                if self._parar.is_set():
+                    return {"orcamento": orcamento, "situacao": "gerando"}
+                execucao = self._comecar(orcamento)
         if execucao is not None:
-            if not execucao.fim.wait(max(0.0, espera_s)):
+            execucao.acordar.wait(max(0.0, espera_s))
+            if not execucao.fim.is_set():
                 return {"orcamento": orcamento, "situacao": "gerando"}
             # Quem recebe o fim tira a execução da lista. Uma falha sem ninguém esperando fica aqui até ser contada;
             # só o pedido seguinte tenta de novo.
             with self._mutex:
                 if self._execucoes.get(orcamento) is execucao:
                     del self._execucoes[orcamento]
+            if execucao.parada:
+                return {"orcamento": orcamento, "situacao": "gerando"}
             if execucao.erro is not None:
                 raise ErroDeJob(execucao.erro.codigo, execucao.erro.mensagem)
             orc = self._abrir(projeto, orcamento)
         return {"orcamento": orcamento, "situacao": "pronto", **orc["resultado"],
-                "gasto_no_projeto": self._somar(projeto)[0], "saldo": self._saldo_ou_nada(),
+                "gasto_no_projeto": self._somar_agora(projeto)[0], "saldo": self._saldo_ou_nada(),
                 "cenas": [{"id": c["id"], "dur": self._versao(c["chave"], orc["escolhas"][c["id"]])["dur"]}
                           for c in orc["cenas"]]}
+
+    def _comecar(self, orcamento: str) -> _Execucao:
+        """Com o mutex na mão."""
+        execucao = self._execucoes[orcamento] = _Execucao()
+        # Não é daemon: num desligamento normal, a voz que está sendo paga ainda chega ao disco.
+        try:
+            threading.Thread(target=self._rodar, args=(orcamento, execucao), name="narracao").start()
+            return execucao
+        except RuntimeError:
+            del self._execucoes[orcamento]
+        raise ErroDeJob("NARRACAO_FALHOU", "Não deu para começar a geração agora. Nada foi enviado; tente de novo.")
 
     def pacote(self, projeto: str, orcamento: str) -> list[dict]:
         orc = self._abrir(projeto, orcamento)
@@ -233,14 +355,20 @@ class Narracao:
         for c in orc["cenas"]:
             versao = orc["escolhas"][c["id"]]
             v = self._versao(c["chave"], versao)
+            try:
+                mp3 = (self._vozes / c["chave"] / f"{versao}.mp3").read_bytes()
+            except OSError:
+                mp3 = None
+            if mp3 is None:
+                raise self._sumiu(c["id"])
             saida.append({"id": c["id"], "dur": v["dur"], "texto": c["texto"], "palavras": v["palavras"],
                           "arquivo": f"{c['id']}-{versao}.mp3",
-                          "mp3": (self._vozes / c["chave"] / f"{versao}.mp3").read_bytes()})
+                          "mp3": mp3})
         return saida
 
     def conta(self, projeto: str) -> dict:
         self._conferir_projeto(projeto)
-        gasto, incerto = self._somar(projeto)
+        gasto, incerto = self._somar_agora(projeto)
         return {"gasto_no_projeto": gasto, "gasto_incerto": incerto, "saldo": self._saldo_ou_nada()}
 
     # --- orçamento ---------------------------------------------------------------------------------------------
@@ -258,16 +386,41 @@ class Narracao:
         invalido = ErroDeJob("ORCAMENTO_INVALIDO", "Orçamento não encontrado neste projeto. Estime de novo.")
         if not isinstance(orcamento, str) or not _ID_ORCAMENTO.fullmatch(orcamento):
             raise invalido
+        caminho = self._orcamentos / f"{orcamento}.json"
         try:
-            orc = ler_json(self._orcamentos / f"{orcamento}.json")
+            orc = _ler(caminho)
         except FileNotFoundError:
             raise invalido from None
+        if not _orcamento_bom(orc, orcamento):
+            _isolar(caminho)
+            raise invalido
         if orc["projeto"] != projeto:
             raise invalido
         return orc
 
     def _salvar(self, orc: dict) -> None:
         _gravar_json(self._orcamentos / f"{orc['id']}.json", orc)
+
+    def _ler_orcamentos(self) -> list[dict]:
+        """Todos, uma vez por chamada. Isola os ilegíveis e apaga os `aberto` vencidos, que nunca gastaram."""
+        lidos = []
+        vivos = self._vivos()
+        for caminho in sorted(self._orcamentos.glob("o_*.json")):
+            try:
+                orc = _ler(caminho)
+            except FileNotFoundError:
+                continue
+            if not _orcamento_bom(orc, caminho.stem):
+                _isolar(caminho)
+            elif (orc["estado"] == "aberto" and orc["id"] not in vivos
+                    and self._agora() - orc["criado_em"] > VALIDADE_S + 3600):
+                caminho.unlink(missing_ok=True)
+            else:
+                lidos.append(orc)
+        return lidos
+
+    def _ruins(self) -> list[Path]:
+        return sorted(self._orcamentos.glob("o_*.json.ruim"))
 
     @staticmethod
     def _pedido(n: int, tipo: str, cenas: list[dict], texto: str) -> dict:
@@ -291,21 +444,57 @@ class Narracao:
     # --- vozes guardadas ---------------------------------------------------------------------------------------
 
     def _indice(self, chave: str) -> dict:
+        """O índice da voz. Ilegível, é isolado e se refaz dos arquivos de cada versão, sem gastar."""
+        caminho = self._vozes / chave / "indice.json"
         try:
-            return ler_json(self._vozes / chave / "indice.json")
+            ind = _ler(caminho)
+            if ind is not None and isinstance(ind.get("versoes"), dict) and isinstance(ind.get("projetos"), dict):
+                return ind
+            _isolar(caminho)
         except FileNotFoundError:
-            return {"atual": None, "versoes": {}, "projetos": {}}
+            pass
+        versoes = {}
+        for f in (self._vozes / chave).glob("????????.json"):
+            try:
+                v = _ler(f)
+            except FileNotFoundError:
+                continue
+            if v is not None and {"dur", "texto", "palavras", "em"} <= v.keys():
+                versoes[f.stem] = v
+        return {"atual": max(versoes, key=lambda v: versoes[v]["em"], default=None), "versoes": versoes,
+                "projetos": {}}
+
+    def _indices_ruins(self, voz_id: str, modelo: str, cenas: list[Cena]) -> list[str]:
+        avisos = []
+        for c in cenas:
+            chave = _chave(voz_id, modelo, c.texto)
+            ruim = self._vozes / chave / "indice.json.ruim"
+            antes = ruim.exists()
+            vazio = not self._indice(chave)["versoes"]
+            if ruim.exists() and vazio:
+                avisos.append(f'A voz guardada da cena "{c.id}" ficou ilegível no servidor e terá de ser gerada de novo.')
+            elif ruim.exists() and not antes:
+                avisos.append(f'O índice da voz da cena "{c.id}" estava ilegível e foi refeito, sem gastar.')
+        return avisos
 
     def _guardada(self, chave: str, projeto: str, cena: str) -> str | None:
         """Versão que esta cena usa: a que o projeto já tem, senão a atual do texto."""
         ind = self._indice(chave)
-        for v in (ind["projetos"].get(f"{projeto}/{cena}"), ind["atual"]):
+        for v in (ind["projetos"].get(f"{projeto}/{cena}"), ind.get("atual")):
             if v in ind["versoes"] and (self._vozes / chave / f"{v}.mp3").is_file():
                 return v
         return None
 
     def _versao(self, chave: str, versao: str) -> dict:
-        return self._indice(chave)["versoes"][versao]
+        v = self._indice(chave)["versoes"].get(versao)
+        if v is None:
+            raise self._sumiu()
+        return v
+
+    @staticmethod
+    def _sumiu(cena: str | None = None) -> ErroDeJob:
+        qual = f' da cena "{cena}"' if cena else ""
+        return ErroDeJob("ORCAMENTO_INVALIDO", f"A voz guardada{qual} não está mais aqui. Estime de novo.")
 
     def _guardar_voz(self, chave: str, mp3: bytes, dur: float, tempos: list[dict], texto: str) -> str:
         pasta = self._vozes / chave
@@ -313,9 +502,11 @@ class Narracao:
             pasta.mkdir()
             _fsync_pasta(self._vozes)
         versao = hashlib.sha256(mp3).hexdigest()[:8]
+        dados = {"dur": dur, "texto": texto, "palavras": tempos, "em": self._agora()}
         _gravar_bytes(pasta / f"{versao}.mp3", mp3)
+        _gravar_json(pasta / f"{versao}.json", dados)  # o índice se refaz daqui se estragar
         ind = self._indice(chave)
-        ind["versoes"][versao] = {"dur": dur, "texto": texto, "palavras": tempos, "em": self._agora()}
+        ind["versoes"][versao] = dados
         ind["atual"] = versao
         _gravar_json(pasta / "indice.json", ind)
         return versao
@@ -332,15 +523,34 @@ class Narracao:
         for crua in texto.splitlines():
             try:
                 d = json.loads(crua)
-                linhas[(d["orcamento"], d["n"])] = d
+                if isinstance(d["creditos"], int) and d["situacao"]:
+                    linhas[(d["orcamento"], d["n"])] = d
             except (ValueError, KeyError, TypeError):
                 continue  # linha cortada por uma queda; `_retomar` a refaz a partir do bruto
         return linhas
 
-    def _somar(self, projeto: str) -> tuple[int, int]:
-        linhas = self._linhas(projeto).values()
-        return (sum(d["creditos"] for d in linhas if d["situacao"] == "pago"),
-                sum(d["creditos"] for d in linhas if d["situacao"] == "incerto"))
+    def _somar(self, projeto: str, orcs: list[dict], vivos: set[str]) -> tuple[int, int]:
+        """(gasto, incerto). Além das linhas, conta o pedido que parou em `enviado` e não chegou a ser registrado
+        (disco cheio depois da resposta): ninguém está cuidando dele, então já é incerto."""
+        linhas = self._linhas(projeto)
+        gasto, incerto = (sum(d["creditos"] for d in linhas.values() if d["situacao"] == s)
+                          for s in ("pago", "incerto"))
+        for orc in orcs:
+            if orc["projeto"] != projeto or orc["id"] in vivos:
+                continue
+            for ped in orc["pedidos"]:
+                if ped["estado"] == "enviado" and (orc["id"], ped["n"]) not in linhas:
+                    bruto = self._ler_bruto(orc, ped)
+                    if bruto is None:
+                        incerto += ped["teto"]
+                    else:
+                        gasto += self._custo(bruto, ped)[0]
+        return gasto, incerto
+
+    def _somar_agora(self, projeto: str) -> tuple[int, int]:
+        vivos = self._vivos()
+        orcs = self._ler_orcamentos()
+        return self._somar(projeto, orcs, vivos | self._vivos())
 
     def _registrar(self, orc: dict, ped: dict, situacao: str, creditos: int, estimado: bool,
                    historico_id: str | None) -> None:
@@ -384,9 +594,19 @@ class Narracao:
     def _rodar(self, orcamento: str, execucao: _Execucao) -> None:
         try:
             with self._trava:
-                orc = ler_json(self._orcamentos / f"{orcamento}.json")
+                self._passar()
+                caminho = self._orcamentos / f"{orcamento}.json"
+                orc = _ler(caminho)
+                if not _orcamento_bom(orc, orcamento):
+                    _isolar(caminho)
+                    raise ErroDeJob("ORCAMENTO_INVALIDO", "Orçamento ilegível. Estime de novo.")
                 if orc["estado"] != "pronto":
-                    self._processar(orc)
+                    try:
+                        self._processar(orc)
+                    finally:
+                        self._outros = None
+        except _Parada:
+            execucao.parada = True
         except ErroDeJob as e:
             execucao.erro = e
         except BaseException as e:  # noqa: BLE001 - quem espera precisa de uma resposta
@@ -396,6 +616,7 @@ class Narracao:
                                                          "orçamento não paga de novo o que já foi gerado.")
         finally:
             execucao.fim.set()
+            execucao.acordar.set()
 
     def _processar(self, orc: dict) -> None:
         try:
@@ -408,8 +629,12 @@ class Narracao:
                 if ped["estado"] == "a_enviar":
                     self._enviar(orc, ped)
                 if ped["estado"] == "recebido":
-                    self._cortar(orc, ped)
+                    self._cortar(orc, ped)  # mesmo depois de parar(): leva segundos e não gasta
+                if ped["estado"] == "perdido":
+                    raise self._erro_perdido()
             self._concluir(orc)
+        except _Parada:
+            raise  # no disco segue `gerando`, que a próxima subida retoma
         except Exception as e:
             erro = ErroDeJob(e.codigo, e.mensagem) if isinstance(e, ErroEleven) else e
             incerto = any(p["estado"] in ("enviado", "incerto") for p in orc["pedidos"])
@@ -450,41 +675,117 @@ class Narracao:
             if c["id"] in orc["escolhas"] or c["id"] in a_gerar:
                 continue
             if c["id"] not in prontas:
-                raise ErroDeJob("ORCAMENTO_INVALIDO", f'A voz guardada da cena "{c["id"]}" não está mais aqui. '
-                                                      "Estime de novo.")
+                raise self._sumiu(c["id"])
             orc["escolhas"][c["id"]] = prontas[c["id"]]
         self._salvar(orc)
 
-    def _pendentes(self, orc: dict, ped: dict) -> Iterator[tuple[dict, dict]]:
-        """Pedidos iguais de outros orçamentos que gastaram (ou talvez) e ainda não viraram voz guardada."""
-        chaves = [c["chave"] for c in self._cenas_do(orc, ped)]
-        for arquivo in sorted(self._orcamentos.glob("o_*.json")):
-            if arquivo.stem == orc["id"]:
+    def _pendentes(self, orc: dict, ped: dict, outros: list[dict]) -> Iterator[tuple[dict, dict]]:
+        """Pedidos de mesmo texto, de qualquer projeto, que gastaram (ou talvez) e não viraram voz guardada."""
+        for outro in outros:
+            if outro["id"] == orc["id"] or (outro["voz_id"], outro["modelo"]) != (orc["voz_id"], orc["modelo"]):
                 continue
-            outro = ler_json(arquivo)
             for p in outro["pedidos"]:
-                if (p["estado"] in ("enviado", "incerto", "recebido")
-                        and [c["chave"] for c in self._cenas_do(outro, p)] == chaves):
+                if p["estado"] in ("enviado", "incerto", "recebido", "perdido") and p["texto"] == ped["texto"]:
                     yield outro, p
 
+    def _serve(self, orc: dict, ped: dict, outro: dict, p: dict) -> bool:
+        """Se a voz de `p`, quando aparecer, atende `ped`. Para `refazer`, só outra regravação da mesma cena: a voz
+        que a pessoa já ouviu e recusou não serve."""
+        cenas, dele = self._cenas_do(orc, ped), self._cenas_do(outro, p)
+        if [c["chave"] for c in cenas] != [c["chave"] for c in dele]:
+            return False
+        return not any(c["forcar"] for c in cenas) or (
+            outro["projeto"] == orc["projeto"] and p["cenas"] == ped["cenas"] and any(c["forcar"] for c in dele))
+
+    @staticmethod
+    def _aviso_de(p: dict, vivo: bool, serve: bool) -> str:
+        if vivo:
+            return ("Um pedido com este mesmo texto está em andamento. Espere ele terminar e estime de novo: se ele não "
+                    "der voz, este orçamento será recusado.")
+        if p["estado"] == "recebido":
+            return ("Já há uma voz paga deste texto que não pôde ser cortada. " +
+                    ("Gerar este orçamento tenta aproveitá-la antes de gastar." if serve else
+                     "Ela não serve para este pedido, que gasta à parte."))
+        if p["estado"] == "perdido":
+            return "Uma voz já paga deste texto se perdeu no servidor. Gerar este orçamento paga de novo."
+        recusada = (" A última busca no histórico foi recusada (CHAVE_RECUSADA): a chave não tem essa permissão."
+                    if p.get("busca_recusada") else "")
+        return (f"Um pedido com este mesmo texto ficou sem resposta e pode ter sido cobrado (até {p['teto']} créditos). " +
+                ("Gerar procura essa voz antes; se não achar, paga de novo." if serve else
+                 "Gerar este orçamento paga de novo.") + recusada)
+
     def _aproveitar_pendentes(self, orc: dict, ped: dict) -> None:
+        """Antes de pagar um texto: aproveita o que já foi pago por ele e recusa o que a estimativa não avisou."""
+        if self._outros is None:
+            self._outros = [o for o in self._ler_orcamentos() if o["id"] != orc["id"]]
         cenas = self._cenas_do(orc, ped)
-        if any(c["forcar"] for c in cenas):
-            return  # pediu outra gravação de propósito
-        for outro, p in self._pendentes(orc, ped):
-            if all(self._guardada(c["chave"], orc["projeto"], c["id"]) for c in cenas):
+        forcado = any(c["forcar"] for c in cenas)
+        if ped.get("herda") and self._herdar(orc, ped):
+            return
+        avisados = {tuple(a) for a in orc.get("avisados", [])}
+        for outro, p in self._pendentes(orc, ped, self._outros):
+            if not forcado and all(self._guardada(c["chave"], orc["projeto"], c["id"]) for c in cenas):
                 return
+            self._passar()
+            codigo = "VOZ_INCERTA" if p["estado"] in ("enviado", "incerto") else "TEMPOS_INESPERADOS"
+            if self._serve(orc, ped, outro, p):
+                if forcado:
+                    # Antes de cortar: numa queda logo depois, é por aqui que se acha a voz já paga.
+                    ped["herda"] = [outro["id"], p["n"]]
+                    self._salvar(orc)
+                try:
+                    if p["estado"] in ("enviado", "incerto"):
+                        self._recuperar(outro, p)
+                    if p["estado"] == "recebido":
+                        self._cortar(outro, p)
+                except ErroDeJob as e:
+                    if e.codigo == "FFMPEG_FALHOU" and not isinstance(e, _CorteRuim):
+                        raise  # o corte não funciona: gerar agora só pagaria mais uma voz sem corte
+                    codigo = e.codigo
+                if p["estado"] in ("pago", "dispensado"):
+                    if forcado:
+                        self._herdar(orc, ped)
+                        return
+                    continue
+            if (outro["id"], p["n"]) not in avisados:
+                raise ErroDeJob(codigo, "Um pedido com este mesmo texto já foi ou pode ter sido cobrado e não deu voz, e "
+                                        "a estimativa deste orçamento não avisou disso. Estime de novo para decidir.")
+        ruins = [f for f in self._ruins() if f.name not in orc.get("ruins_avisados", [])]
+        for f in ruins:
             try:
-                if p["estado"] != "recebido":
-                    self._recuperar(outro, p)
-                if p["estado"] == "recebido":
-                    self._cortar(outro, p)
-            except ErroDeJob as e:
-                if e.codigo not in ("VOZ_INCERTA", "TEMPOS_INESPERADOS"):
-                    raise  # o corte não está funcionando: gerar agora só pagaria mais uma voz sem corte
-                if p["enviado_em"] >= orc["criado_em"]:
-                    raise ErroDeJob(e.codigo, "Um pedido igual a este, feito depois desta estimativa, já foi ou pode "
-                                              "ter sido cobrado e não deu voz. Estime de novo para decidir.") from None
+                cru = f.read_bytes()
+            except OSError:
+                continue
+            if any(c["chave"].encode() in cru for c in cenas):
+                raise ErroDeJob("VOZ_INCERTA", "Um orçamento com este mesmo texto ficou ilegível e pode ter sido "
+                                               "cobrado. Estime de novo para decidir.")
+
+    def _herdar(self, orc: dict, ped: dict) -> bool:
+        """Dá a `ped` a regravação que outro orçamento pagou e este aproveitou."""
+        for outro in self._outros or []:
+            for p in outro["pedidos"]:
+                if [outro["id"], p["n"]] == ped["herda"] and p["estado"] in ("pago", "dispensado"):
+                    orc["escolhas"].update({i: outro["escolhas"][i] for i in ped["cenas"]})
+                    ped["estado"] = "dispensado"
+                    self._salvar(orc)
+                    return True
+        return False
+
+    def _encerrar_pendentes(self, orc: dict, ped: dict) -> None:
+        """A voz saiu por este pedido: os iguais que ficaram sem voz passam a usá-la e deixam de ser pendência."""
+        if self._outros is None:
+            self._outros = [o for o in self._ler_orcamentos() if o["id"] != orc["id"]]
+        chaves = [c["chave"] for c in self._cenas_do(orc, ped)]
+        for outro, p in self._pendentes(orc, ped, self._outros):
+            if [c["chave"] for c in self._cenas_do(outro, p)] != chaves:
+                continue
+            if p["estado"] == "enviado" and self._adotar_bruto(outro, p):
+                continue  # pago e no disco: não é incerto; o próprio orçamento termina
+            if p["estado"] in ("enviado", "incerto"):
+                self._registrar(outro, p, "resolvido", 0, False, None)
+            outro["escolhas"].update({dele: orc["escolhas"][meu] for dele, meu in zip(p["cenas"], ped["cenas"])})
+            p["estado"] = "dispensado"
+            self._salvar(outro)
 
     def _enviar(self, orc: dict, ped: dict) -> None:
         falta = sum(p["teto"] for p in orc["pedidos"] if p["estado"] == "a_enviar")
@@ -497,6 +798,7 @@ class Narracao:
         if falta > saldo.restante:
             raise ErroDeJob("SALDO_INSUFICIENTE", f"Faltam créditos: este orçamento pode gastar até {falta} e o saldo "
                                                   f"é {saldo.restante}.")
+        self._passar()
         ped["estado"], ped["enviado_em"] = "enviado", self._agora()
         try:
             self._salvar(orc)
@@ -530,14 +832,27 @@ class Narracao:
                              "recebido_em": self._agora()})
         self._adotar_bruto(orc, ped)
 
+    def _ler_bruto(self, orc: dict, ped: dict) -> dict | None:
+        """Os dados da resposta guardada, ou None se ela não está inteira no disco."""
+        mp3, dados = self._arquivos_do_bruto(orc, ped)
+        try:
+            d = _ler(dados) if mp3.is_file() else None
+        except FileNotFoundError:
+            return None
+        return d if d is not None and {"alinhamento", "custo", "historico_id"} <= d.keys() else None
+
+    @staticmethod
+    def _custo(bruto: dict, ped: dict) -> tuple[int, bool]:
+        """(créditos, estimado): sem o custo na resposta, vale o teto do pedido."""
+        custo = bruto["custo"]
+        return (custo, False) if isinstance(custo, int) and custo >= 0 else (ped["teto"], True)
+
     def _adotar_bruto(self, orc: dict, ped: dict) -> bool:
         """Se a resposta está no disco, registra o gasto e marca `recebido`. Pode repetir sem somar de novo."""
-        mp3, dados = self._arquivos_do_bruto(orc, ped)
-        if not (dados.is_file() and mp3.is_file()):
+        d = self._ler_bruto(orc, ped)
+        if d is None:
             return False
-        d = ler_json(dados)
-        estimado = d["custo"] is None or d["custo"] < 0
-        creditos = ped["teto"] if estimado else d["custo"]
+        creditos, estimado = self._custo(d, ped)
         self._registrar(orc, ped, "pago", creditos, estimado, d["historico_id"])
         ped["estado"], ped["gasto"], ped["gasto_estimado"] = "recebido", creditos, estimado
         self._salvar(orc)
@@ -556,29 +871,105 @@ class Narracao:
         cenas = self._cenas_do(orc, ped)
         vozes = {c["id"]: self._guardada(c["chave"], orc["projeto"], c["id"]) for c in cenas}
         if all(vozes.values()) and not any(c["forcar"] for c in cenas):
-            # A mesma fala já foi gerada por outro orçamento. O gasto deste continua incerto na conta.
+            # A mesma fala já foi gerada por outro orçamento:
             orc["escolhas"].update(vozes)
+            # sai da conta de incertos (decisão do plano): a voz que faltava existe.
+            self._registrar(orc, ped, "resolvido", 0, False, None)
             ped["estado"] = "dispensado"
             self._salvar(orc)
             return
+        self._procurar(orc, ped)
+
+    def _procurar(self, orc: dict, ped: dict) -> None:
+        recusada = False
+        usados, conhecidos = self._ids_usados(), self._audios_guardados(orc, ped)
+        desde = int(ped["enviado_em"]) - FOLGA_RELOGIO_S
+        ate = int(ped["enviado_em"]) + TEMPO_DO_PEDIDO_S + FOLGA_RELOGIO_S
         for tentativa in range(TENTATIVAS_HISTORICO):
-            if tentativa:
-                time.sleep(ESPERA_HISTORICO_S)
-            fala = self._eleven.procurar(ped["texto"], orc["voz_id"], orc["modelo"],
-                                         int(ped["enviado_em"]) - FOLGA_RELOGIO_S, self._ids_usados())
+            if tentativa and self._parar.wait(ESPERA_HISTORICO_S):
+                raise _Parada
+            try:
+                fala = self._buscar_nova(orc, ped, desde, ate, usados, conhecidos)
+            except ErroEleven:
+                recusada = True
+                break
             if fala is not None:
                 self._receber(orc, ped, fala)
                 self._esquecer_saldo()
                 return
-        raise ErroDeJob("VOZ_INCERTA", f"A resposta da ElevenLabs se perdeu e a voz não apareceu no histórico. Até "
-                                       f"{ped['teto']} créditos podem ter sido cobrados. Repetir este orçamento só "
-                                       "procura de novo, não gasta.")
+        if ped.get("busca_recusada", False) != recusada:
+            ped["busca_recusada"] = recusada
+            self._salvar(orc)
+        faltam = any(p["estado"] == "a_enviar" for p in orc["pedidos"])
+        raise ErroDeJob("VOZ_INCERTA", (
+            "A resposta da ElevenLabs se perdeu e " +
+            ("a busca no histórico foi recusada (CHAVE_RECUSADA). " if recusada else "a voz não apareceu no histórico. ") +
+            f"Até {ped['teto']} créditos podem ter sido cobrados. " +
+            ("Repetir este orçamento procura de novo, sem reenviar este pedido; se a voz aparecer, os que faltam seguem, "
+             "dentro do teto aprovado." if faltam else "Repetir este orçamento só procura de novo, não gasta.")))
+
+    def _buscar_nova(self, orc: dict, ped: dict, desde: int, ate: int, usados: set[str],
+                     conhecidos: set[str]) -> Fala | None:
+        """A gravação do histórico que ainda não temos. A resposta normal pode vir sem o id do histórico, então uma
+        gravação anterior de mesmo texto só se reconhece pelo áudio."""
+        while True:
+            fala = self._eleven.procurar(ped["texto"], orc["voz_id"], orc["modelo"], desde, usados, ate=ate)
+            if fala is None or hashlib.sha256(fala.audio).hexdigest() not in conhecidos:
+                return fala
+            if fala.historico_id is None or fala.historico_id in usados:
+                return None
+            usados.add(fala.historico_id)
+
+    def _audios_guardados(self, orc: dict, ped: dict) -> set[str]:
+        meu = self._arquivos_do_bruto(orc, ped)[0]
+        hashes = set()
+        for f in self._bruto.glob("*.mp3"):
+            if f != meu:
+                try:
+                    hashes.add(hashlib.sha256(f.read_bytes()).hexdigest())
+                except OSError:
+                    continue
+        return hashes
+
+    @staticmethod
+    def _erro_perdido() -> ErroDeJob:
+        return ErroDeJob("TEMPOS_INESPERADOS", "A voz foi paga, mas o áudio guardado não pode ser usado. Estime de novo: "
+                                               "a estimativa avisa, e gerar paga outra vez.")
 
     def _cortar(self, orc: dict, ped: dict) -> None:
         """Passo 6: corta tudo antes de guardar qualquer cena. Se falhar, repetir refaz só isto."""
-        mp3, dados = self._arquivos_do_bruto(orc, ped)
+        bruto = self._ler_bruto(orc, ped)
+        feitas = None
+        erro: ErroDeJob | None = None
+        if bruto is not None:
+            try:
+                feitas = self._fatiar(orc, ped, bruto["alinhamento"])
+            except ErroDeJob as e:
+                erro = e
+            if erro is not None:
+                if erro.codigo != "FFMPEG_FALHOU" or not _ffmpeg_funciona():
+                    raise erro
+                # O ffmpeg vai bem. Só é perdido o áudio que nem se decodifica; o resto pode ter sido passageiro.
+                if _rodar_ffmpeg(["-i", str(self._arquivos_do_bruto(orc, ped)[0]), "-f", "null", "-"]) in (0, None):
+                    raise _CorteRuim(erro.codigo, erro.mensagem)
+        if feitas is None:
+            ped["estado"] = "perdido"
+            self._salvar(orc)
+            log.error("narração %s: o bruto do pedido %s não se lê mais", orc["id"], ped["n"])
+            raise self._erro_perdido()
+        for donas, audio, dur, tempos in feitas:
+            versao = self._guardar_voz(donas[0]["chave"], audio, dur, tempos, donas[0]["texto"])
+            for c in donas:
+                orc["escolhas"][c["id"]] = versao
+        self._encerrar_pendentes(orc, ped)
+        ped["estado"] = "pago"
+        self._salvar(orc)
+
+    def _fatiar(self, orc: dict, ped: dict, alinhamento: dict) -> list[tuple[list[dict], bytes, float, list[dict]]]:
+        mp3 = self._arquivos_do_bruto(orc, ped)[0]
         cenas = self._cenas_do(orc, ped)
-        todas = palavras(ler_json(dados)["alinhamento"])
+        todas = palavras(alinhamento)
+        feitas = []
         feitas = []
         with tempfile.TemporaryDirectory(prefix="narracao-") as tmp:
             if ped["tipo"] == "tomada":
@@ -597,12 +988,7 @@ class Narracao:
                 tempos = [{**p, "inicio": round(p["inicio"] + entra, 3), "fim": round(p["fim"] + entra, 3)}
                           for p in tempos]
                 feitas.append((cenas, alvo.read_bytes(), _duracao(alvo), tempos))
-        for donas, audio, dur, tempos in feitas:
-            versao = self._guardar_voz(donas[0]["chave"], audio, dur, tempos, donas[0]["texto"])
-            for c in donas:
-                orc["escolhas"][c["id"]] = versao
-        ped["estado"] = "pago"
-        self._salvar(orc)
+        return feitas
 
     def _concluir(self, orc: dict) -> None:
         for c in orc["cenas"]:
@@ -610,7 +996,7 @@ class Narracao:
             if ind["projetos"].get(dono) != versao:
                 ind["projetos"][dono] = versao
                 _gravar_json(self._vozes / c["chave"] / "indice.json", ind)
-        pagos = [p for p in orc["pedidos"] if p["estado"] == "pago"]
+        pagos = [p for p in orc["pedidos"] if p["gasto"] is not None]
         orc["resultado"] = {"gasto": sum(p["gasto"] for p in pagos),
                             "gasto_estimado": any(p["gasto_estimado"] for p in pagos)}
         orc["estado"] = "pronto"
@@ -621,9 +1007,10 @@ class Narracao:
     def _retomar(self) -> None:
         """Na subida, acerta a conta do que uma queda deixou no meio, sem rede e sem gerar nada: o gasto aparece
         mesmo que ninguém repita o orçamento."""
-        for arquivo in self._orcamentos.glob("o_*.json"):
+        for sobra in self._raiz.rglob(".*.tmp"):
+            sobra.unlink(missing_ok=True)
+        for orc in self._ler_orcamentos():
             try:
-                orc = ler_json(arquivo)
                 if orc["estado"] in ("aberto", "pronto"):
                     continue
                 for ped in orc["pedidos"]:
@@ -634,4 +1021,4 @@ class Narracao:
                     orc["estado"] = "incerto" if incerto else "falhou"
                     self._salvar(orc)
             except (OSError, ValueError, KeyError, TypeError) as e:
-                log.error("narração: não deu para retomar %s (%s)", arquivo.stem, type(e).__name__)
+                log.error("narração: não deu para retomar %s (%s)", orc["id"], type(e).__name__)
