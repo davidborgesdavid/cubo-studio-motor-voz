@@ -27,6 +27,7 @@ from motor.testes import esperar_status, preparar_job
 
 CENTRAL = "c" * 40
 SENTINELA = "sk_SENTINELA_9f3a7c1d2b"
+BLOQUEIO = "fora-deste-servico"
 H = {"x-narracao-chave": CENTRAL}
 CENAS = [{"id": "c1", "texto": "Oi gente."}, {"id": "c2", "texto": "Vem pro Cubo!"}]
 
@@ -214,6 +215,9 @@ def test_tabela_de_codigos(motor, raiz, tmp_path, codigo, http, cobrado):
         ligada = True
         gerando = False
 
+        def parar(self):
+            pass
+
         def conta(self, projeto):
             raise ErroDeJob(codigo, "mensagem do erro")
 
@@ -230,6 +234,9 @@ def test_erro_inesperado_e_500_sem_detalhe(motor, raiz, tmp_path, caplog):
     class Quebrada:
         ligada = True
         gerando = False
+
+        def parar(self):
+            pass
 
         def conta(self, projeto):
             raise RuntimeError("segredo-do-erro")
@@ -331,12 +338,46 @@ def test_vazio_e_ausente(amb):
     assert ler_chaves(dict(amb)) == (None, None)
 
 
-def test_central_curta_impede_a_subida_e_nao_a_repete():
+def test_central_curta_desliga_so_a_narracao_e_nao_a_repete(caplog):
     amb = {"ELEVENLABS_API_KEY": SENTINELA, "NARRACAO_CHAVE": "curta" * 3}
-    with pytest.raises(RuntimeError) as e:
-        ler_chaves(amb)
-    assert "curta" not in str(e.value) and SENTINELA not in str(e.value)
+    with caplog.at_level(logging.DEBUG):
+        eleven, central = ler_chaves(amb)
+    assert central is None
+    assert "curta" not in caplog.text and SENTINELA not in caplog.text
+    assert any(r.levelno == logging.ERROR for r in caplog.records)
     assert amb == {}  # as duas saem do ambiente mesmo assim
+
+
+def test_valor_de_bloqueio_do_compose_e_ausente():
+    amb = {"ELEVENLABS_API_KEY": BLOQUEIO, "NARRACAO_CHAVE": BLOQUEIO}
+    assert ler_chaves(amb) == (None, None)
+
+
+def _servicos_do_compose():
+    """Variáveis de `environment` de cada serviço do compose (sem biblioteca de yaml)."""
+    import re
+    servicos, atual, em_env = {}, None, False
+    for linha in (Path(__file__).parent.parent / "docker-compose.yml").read_text().splitlines():
+        if re.match(r"^  [A-Za-z0-9_-]+:\s*$", linha):
+            atual, em_env = linha.strip()[:-1], False
+            servicos[atual] = {}
+        elif re.match(r"^    \S", linha):
+            em_env = linha.strip() == "environment:"
+        elif atual and em_env and (m := re.match(r"^      - ([A-Z0-9_]+)=(.*)$", linha)):
+            servicos[atual][m.group(1)] = m.group(2)
+    return servicos
+
+
+def test_compose_bloqueia_as_chaves_fora_do_motor():
+    servicos = _servicos_do_compose()
+    assert {"motor", "voicebox", "desenhista"} <= set(servicos)
+    for nome, env in servicos.items():
+        if nome == "motor":
+            assert env["ELEVENLABS_API_KEY"] == "${ELEVENLABS_API_KEY:-}"
+            assert env["NARRACAO_CHAVE"] == "${NARRACAO_CHAVE:-}"
+            continue
+        for var in ("ELEVENLABS_API_KEY", "NARRACAO_CHAVE"):
+            assert env.get(var) == BLOQUEIO, (nome, var)
 
 
 # --- trava de processo e pasta ------------------------------------------------------------------------------------
@@ -527,6 +568,134 @@ def test_parada_espera_a_voz_em_andamento(tmp_path, mp3_6s):
         assert p.returncode in (0, -signal.SIGTERM)
         dados = json.loads((tmp_path / "narracao" / "orcamentos" / f"{orc}.json").read_text())
         assert dados["estado"] == "pronto", (dados["estado"], time.time() - inicio)
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+# --- parada e limite de esperas ----------------------------------------------------------------------------------
+
+class NarracaoFalsa:
+    ligada = True
+
+    def __init__(self):
+        self.chamadas = []
+        self.solta = threading.Event()
+        self.noar = 0
+
+    @property
+    def gerando(self):
+        self.chamadas.append("gerando")
+        return False
+
+    def parar(self):
+        self.chamadas.append("parar")
+
+    def gerar(self, projeto, orcamento, espera_s=0):
+        self.noar += 1
+        self.solta.wait(20)
+        return {"situacao": "gerando"}
+
+    def conta(self, projeto):
+        return {}
+
+
+def test_parar_vem_antes_de_esperar(motor, raiz, tmp_path):
+    n = NarracaoFalsa()
+    with TestClient(montar(motor, tmp_path, n)):
+        pass
+    assert n.chamadas[0] == "parar" and "gerando" in n.chamadas
+
+
+def test_vinte_gerar_esperando_nao_travam_o_servico(motor, raiz, tmp_path):
+    import asyncio
+    n = NarracaoFalsa()
+    app = montar(motor, tmp_path, n)
+
+    async def cenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            tarefas = [asyncio.create_task(c.post("/narracao/p1/gerar", headers=H,
+                                                  json={"orcamento": "o_x", "espera_s": 1})) for _ in range(20)]
+            for _ in range(100):
+                if n.noar == 8 and sum(t.done() for t in tarefas) == 12:
+                    break
+                await asyncio.sleep(0.05)
+            t0 = time.time()
+            assert (await c.get("/health")).status_code == 200
+            assert time.time() - t0 < 1
+            prontas = [t.result() for t in tarefas if t.done()]
+            assert n.noar == 8
+            assert [(r.status_code, r.json()["codigo"], r.json()["cobrado"]) for r in prontas] == \
+                [(429, "VOZ_OCUPADA", "nao")] * 12
+            n.solta.set()
+            await asyncio.gather(*tarefas)
+
+    asyncio.run(cenario())
+
+
+def test_parada_com_varios_pedidos_so_termina_o_que_esta_no_ar(tmp_path, mp3_6s):
+    """Três cenas já gravadas, uma trocada e outra nova: dois pedidos por cena. Na parada, o que está no ar termina,
+    o seguinte não é enviado e o orçamento fica retomável."""
+    import socket
+    import urllib.request
+    (tmp_path / "raiz").mkdir()
+    arq_mp3 = tmp_path / "a.mp3"
+    arq_mp3.write_bytes(mp3_6s)
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    porta = s.getsockname()[1]
+    s.close()
+    script = tmp_path / "parada.py"
+    script.write_text(PARADA)
+    p = subprocess.Popen([sys.executable, str(script), str(tmp_path), str(arq_mp3), str(porta)],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def chamar(caminho, corpo=None):
+        req = urllib.request.Request(f"http://127.0.0.1:{porta}{caminho}", headers={**H, "content-type": "application/json"},
+                                     data=json.dumps(corpo).encode() if corpo is not None else None)
+        return json.loads(urllib.request.urlopen(req, timeout=20).read())
+    try:
+        for _ in range(100):
+            try:
+                chamar("/health")
+                break
+            except OSError:
+                time.sleep(0.1)
+        cenas = [{"id": "c1", "texto": "Oi gente."}]
+        o1 = chamar("/narracao/p1/estimar", {"cenas": cenas})["orcamento"]
+        assert chamar("/narracao/p1/gerar", {"orcamento": o1, "espera_s": 30})["situacao"] == "pronto"
+        (tmp_path / "falando").unlink()
+        cenas2 = cenas + [{"id": "c2", "texto": "Segunda fala aqui."}, {"id": "c3", "texto": "Terceira fala aqui."}]
+        o2 = chamar("/narracao/p1/estimar", {"cenas": cenas2})
+        assert o2["pedidos"] == 2
+        orc = o2["orcamento"]
+        assert chamar("/narracao/p1/gerar", {"orcamento": orc, "espera_s": 0})["situacao"] == "gerando"
+        for _ in range(100):
+            if (tmp_path / "falando").exists():
+                break
+            time.sleep(0.05)
+        # um gerar ainda esperando na hora da parada
+        import threading as th
+        resp = {}
+
+        def esperando():
+            try:
+                resp["r"] = chamar("/narracao/p1/gerar", {"orcamento": orc, "espera_s": 45})
+            except Exception as e:  # noqa: BLE001
+                resp["e"] = e
+        t = th.Thread(target=esperando)
+        t.start()
+        time.sleep(0.3)
+        inicio = time.time()
+        p.send_signal(signal.SIGTERM)
+        p.wait(timeout=30)
+        t.join(timeout=5)
+        assert time.time() - inicio < 10  # o gerar esperando foi liberado logo, não ficou 45 s
+        dados = json.loads((tmp_path / "narracao" / "orcamentos" / f"{orc}.json").read_text())
+        estados = [x["estado"] for x in dados["pedidos"]]
+        assert estados.count("a_enviar") == 1 and dados["estado"] != "pronto", estados
+        assert not [x for x in dados["pedidos"] if x["estado"] in ("enviado", "incerto")], estados
     finally:
         if p.poll() is None:
             p.kill()

@@ -27,6 +27,10 @@ services:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
       - PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+      # Chaves da narração só existem no serviço motor. O Coolify entrega as variáveis do app a todos os serviços,
+      # então aqui elas são trocadas por um valor sem uso (vazio, o Coolify põe a chave de volta).
+      - ELEVENLABS_API_KEY=fora-deste-servico
+      - NARRACAO_CHAVE=fora-deste-servico
     volumes:
       # /app/data = diretório de dados do Voicebox (WORKDIR /app + "data", ver backend/config.py)
       # a raiz do estúdio já existe e é do david (UID 1001); o Voicebox cria voicebox/ e pesos/ dentro dela
@@ -80,6 +84,10 @@ services:
       - VOZ_DESCARREGAR_APOS_S=${VOZ_DESCARREGAR_APOS_S:-600}
       - DESENHISTA_VOZES=/studio/vozes-omni
       - USE_HUB_KERNELS=0
+      # Chaves da narração só existem no serviço motor. O Coolify entrega as variáveis do app a todos os serviços,
+      # então aqui elas são trocadas por um valor sem uso (vazio, o Coolify põe a chave de volta).
+      - ELEVENLABS_API_KEY=fora-deste-servico
+      - NARRACAO_CHAVE=fora-deste-servico
     volumes:
       # cache de pesos + as vozes salvas (referência + texto); o áudio gerado volta pela resposta HTTP
       - /data/david/cubo-studio/pesos:/studio/pesos

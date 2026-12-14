@@ -318,7 +318,7 @@ mundo, inclusive `POST /shutdown` e `POST /models/migrate`.
 | `ELEVENLABS_API_KEY` | vazio | chave da ElevenLabs para a narração dos comerciais. **Só neste serviço.** Vazia: rotas respondem `NARRACAO_DESLIGADA` (503) |
 | `NARRACAO_CHAVE` | vazio | chave (32+ caracteres) que a central manda em `x-narracao-chave`. Vazia: as rotas `/narracao/*` nem existem. Curta demais: o serviço não sobe |
 
-As duas chaves saem do ambiente na subida (nenhum subprocesso as herda).
+As duas chaves saem do ambiente na subida (nenhum subprocesso do motor as herda). Isso não as esconde de quem lê `/proc/1/environ` ou faz `docker inspect` no contêiner do motor. `NARRACAO_CHAVE` curta demais (menos de 32) desliga só a narração, com erro no log. No Coolify, as variáveis do app chegam a todos os serviços: por isso `voicebox` e `desenhista` trazem as duas com o valor `fora-deste-servico`, tratado como ausente (um teste exige isso em todo serviço que não seja o `motor`; serviço novo no compose precisa do mesmo bloqueio).
 
 ## Narração dos comerciais (ElevenLabs)
 
@@ -340,8 +340,7 @@ Erros: `{codigo, mensagem, cobrado}` (`nao`, `talvez` ou `sim`). HTTP: `NARRACAO
 Estado em `/studio/narracao` (volume `/data/david/cubo-studio/narracao`, dono UID 1001, criar antes; não apagar: é o
 que evita cobrar a mesma voz duas vezes). **Um processo por pasta:** uma trava de arquivo deixa a narração desligada
 (com aviso no log) num segundo processo, e também se a pasta não estiver gravável; o resto do serviço sobe igual.
-Mantenha 1 worker e não faça deploy com dois contêineres do motor ao mesmo tempo. `stop_grace_period: 190s`: uma voz
-em andamento termina e é gravada na parada (o serviço espera até 185 s).
+Mantenha 1 worker e não faça deploy com dois contêineres do motor ao mesmo tempo. Na parada, o serviço chama `Narracao.parar()` (nenhum pedido novo sai), espera até 140 s o que está no ar e grava; o resto fica `a_enviar`. O deploy usa o tempo de parada da configuração do app no Coolify (padrão 30 s), não o do compose: configure 190 s no app e confira `narracao.gerando` no `/health` antes de todo deploy. Até 8 esperas de `gerar` ao mesmo tempo; acima disso, `VOZ_OCUPADA` (429, cobrado `nao`).
 
 ## Limitações
 

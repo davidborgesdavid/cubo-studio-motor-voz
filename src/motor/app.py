@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import signal
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -30,6 +32,23 @@ def _erro(status: int, codigo: str, mensagem: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"codigo": codigo, "mensagem": mensagem})
 
 
+def _parar_ao_receber_sinal(narracao: Narracao) -> None:
+    """A uvicorn espera as conexões abertas antes de chamar o fim do lifespan: um `gerar` esperando seguraria a parada
+    e deixaria sair pedidos novos. Por isso `parar()` roda já no sinal (numa thread: o manipulador não pode pegar
+    o mutex da narração, que a thread principal pode estar segurando). Só na thread principal."""
+    if threading.current_thread() is not threading.main_thread():
+        return
+    for sinal in (signal.SIGTERM, signal.SIGINT):
+        anterior = signal.getsignal(sinal)
+        if not callable(anterior):
+            continue
+
+        def manipulador(num, quadro, anterior=anterior):
+            threading.Thread(target=narracao.parar, name="narracao-parar").start()
+            anterior(num, quadro)
+        signal.signal(sinal, manipulador)
+
+
 def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos: int = 1,
               vigia: bool = True, narracao: Narracao | None = None, narracao_chave: SecretStr | None = None,
               narracao_motivo: str | None = None) -> FastAPI:
@@ -40,10 +59,14 @@ def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos
     @asynccontextmanager
     async def ciclo(_app: FastAPI):
         parar = executor.iniciar_vigia() if vigia else None
+        if narracao is not None:
+            _parar_ao_receber_sinal(narracao)
         yield
         # A uvicorn encerra o processo ao fim do desligamento sem esperar a thread da geração: sem esta espera, uma
-        # voz já enviada e paga se perderia. Só espera quando há geração em curso.
+        # voz já enviada e paga se perderia. Primeiro `parar()`: nenhum pedido novo sai; o que está no ar termina e é
+        # gravado, o resto fica a enviar. Depois espera só se há geração em curso.
         if narracao is not None:
+            await asyncio.to_thread(narracao.parar)
             limite = time.monotonic() + narracao_rotas.ESPERA_PARADA_S
             while narracao.gerando and time.monotonic() < limite:
                 await asyncio.sleep(0.2)

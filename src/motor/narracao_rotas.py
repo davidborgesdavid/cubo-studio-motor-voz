@@ -15,8 +15,9 @@ from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any
 
+import anyio
+from anyio import to_thread
 from fastapi import FastAPI, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
@@ -29,7 +30,9 @@ log = logging.getLogger(__name__)
 
 CABECALHO = "x-narracao-chave"
 MAX_CORPO = 64 * 1024
-ESPERA_PARADA_S = 185.0  # menos que o stop_grace_period do compose (190 s)
+ESPERA_PARADA_S = 140.0  # uma voz (até 180 s) pode não caber: a que ficar sem resposta vira incerta e se recupera
+VAGAS = 8  # esperas de `gerar` ao mesmo tempo; o resto do serviço não depende delas
+BLOQUEIO = "fora-deste-servico"  # valor que o compose põe nos outros serviços (vazio, o Coolify troca)
 CHAVE_MIN = 32
 _PROJETO = re.compile(r"[a-z0-9][a-z0-9_-]{0,99}")
 _TRAVAS: list[int] = []  # descritores com a trava de processo; ficam abertos até o processo acabar
@@ -52,11 +55,15 @@ CODIGOS: dict[str, tuple[int, str]] = {
 
 def ler_chaves(ambiente: MutableMapping[str, str]) -> tuple[SecretStr | None, SecretStr | None]:
     """Tira ELEVENLABS_API_KEY e NARRACAO_CHAVE do ambiente (nenhum subprocesso as herda). Vazio = ausente.
-    Devolve (chave da ElevenLabs, chave da central). Central com menos de 32 caracteres impede a subida."""
+    Devolve (chave da ElevenLabs, chave da central). Central com menos de 32 caracteres vale como ausente (log de erro, sem o valor)."""
     eleven = (ambiente.pop("ELEVENLABS_API_KEY", None) or "").strip()
     central = (ambiente.pop("NARRACAO_CHAVE", None) or "").strip()
+    eleven = "" if eleven == BLOQUEIO else eleven
+    central = "" if central == BLOQUEIO else central
     if central and len(central) < CHAVE_MIN:
-        raise RuntimeError(f"NARRACAO_CHAVE precisa ter pelo menos {CHAVE_MIN} caracteres.")
+        # Só a narração fica desligada; o resto do motor de voz sobe igual.
+        log.error("NARRACAO_CHAVE precisa ter pelo menos %d caracteres: narração desligada.", CHAVE_MIN)
+        central = ""
     return (SecretStr(eleven) if eleven else None, SecretStr(central) if central else None)
 
 
@@ -152,14 +159,22 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
             return _invalido("Nome de projeto inválido.")
         return None
 
+    vagas = anyio.CapacityLimiter(VAGAS)
+
     async def executar(fn: Any, *args: Any) -> JSONResponse:
         try:
-            resultado = await run_in_threadpool(fn, *args)
+            vagas.acquire_nowait()
+        except anyio.WouldBlock:
+            return _erro("VOZ_OCUPADA", "A narração já tem pedidos demais esperando; tente de novo em instantes.")
+        try:
+            resultado = await to_thread.run_sync(fn, *args)
         except ErroDeJob as e:
             return _erro(e.codigo, e.mensagem)
         except Exception as e:  # noqa: BLE001 - sem detalhe: nada do pedido nem do erro vai para a resposta ou o log
             log.error("Erro inesperado na narração (%s).", type(e).__name__)
             return _erro("NARRACAO_FALHOU", "")
+        finally:
+            vagas.release()
         return JSONResponse(content=resultado)
 
     @app.post("/narracao/{projeto}/estimar")
