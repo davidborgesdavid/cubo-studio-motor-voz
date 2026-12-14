@@ -348,9 +348,13 @@ def test_central_curta_desliga_so_a_narracao_e_nao_a_repete(caplog):
     assert amb == {}  # as duas saem do ambiente mesmo assim
 
 
-def test_valor_de_bloqueio_do_compose_e_ausente():
+def test_valor_de_bloqueio_do_compose_e_ausente(caplog):
     amb = {"ELEVENLABS_API_KEY": BLOQUEIO, "NARRACAO_CHAVE": BLOQUEIO}
-    assert ler_chaves(amb) == (None, None)
+    with caplog.at_level(logging.DEBUG):
+        assert ler_chaves(amb) == (None, None)
+    avisos = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("ELEVENLABS_API_KEY" in m for m in avisos) and any("NARRACAO_CHAVE" in m for m in avisos)
+    assert BLOQUEIO not in caplog.text
 
 
 def _servicos_do_compose():
@@ -700,3 +704,65 @@ def test_parada_com_varios_pedidos_so_termina_o_que_esta_no_ar(tmp_path, mp3_6s)
         if p.poll() is None:
             p.kill()
             p.wait()
+
+
+# --- prazo da parada e sinal -------------------------------------------------------------------------------------
+
+@pytest.fixture
+def sinais():
+    antes = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    yield
+    for s, h in antes.items():
+        signal.signal(s, h)
+
+
+def test_prazo_da_parada_conta_do_sinal(monkeypatch):
+    import asyncio
+    from motor import app as app_mod
+
+    class Sempre:
+        gerando = True
+
+    monkeypatch.setattr(modulo, "ESPERA_HISTORICO_S", 0)
+    monkeypatch.setattr("motor.narracao_rotas.ESPERA_PARADA_S", 0.6)
+    parada = app_mod._Parada()
+    parada.desde = time.monotonic() - 0.5  # o sinal veio há 0,5 s
+    t0 = time.monotonic()
+    asyncio.run(app_mod._esperar_geracao(Sempre(), parada))
+    assert time.monotonic() - t0 < 0.45  # sobrava só 0,1 s
+    # sem sinal, conta do próprio lifespan
+    parada = app_mod._Parada()
+    t0 = time.monotonic()
+    asyncio.run(app_mod._esperar_geracao(Sempre(), parada))
+    assert 0.5 < time.monotonic() - t0 < 1.5
+
+
+def test_sinal_guarda_a_hora_so_na_primeira_vez(sinais):
+    from motor import app as app_mod
+    vistos = []
+    signal.signal(signal.SIGTERM, lambda n, q: vistos.append(n))
+    n = NarracaoFalsa()
+    parada = app_mod._Parada()
+    app_mod._parar_ao_receber_sinal(n, parada)
+    signal.raise_signal(signal.SIGTERM)
+    primeira = parada.desde
+    assert primeira is not None and vistos == [signal.SIGTERM]
+    time.sleep(0.05)
+    signal.raise_signal(signal.SIGTERM)
+    assert parada.desde == primeira
+
+
+def test_uvicorn_recebe_o_sinal_mesmo_se_a_thread_falhar(sinais, monkeypatch):
+    from motor import app as app_mod
+    vistos = []
+    signal.signal(signal.SIGTERM, lambda n, q: vistos.append(n))
+    parada = app_mod._Parada()
+    app_mod._parar_ao_receber_sinal(NarracaoFalsa(), parada)
+
+    class Falha:
+        def __init__(self, *a, **k):
+            raise RuntimeError("sem thread")
+    monkeypatch.setattr(app_mod.threading, "Thread", Falha)
+    with pytest.raises(RuntimeError):
+        signal.raise_signal(signal.SIGTERM)
+    assert vistos == [signal.SIGTERM] and parada.desde is not None

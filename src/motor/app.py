@@ -32,10 +32,17 @@ def _erro(status: int, codigo: str, mensagem: str) -> JSONResponse:
     return JSONResponse(status_code=status, content={"codigo": codigo, "mensagem": mensagem})
 
 
-def _parar_ao_receber_sinal(narracao: Narracao) -> None:
+class _Parada:
+    """Hora (relógio monotônico) do primeiro sinal de parada, se veio um."""
+    desde: float | None = None
+
+
+def _parar_ao_receber_sinal(narracao: Narracao, parada: _Parada) -> None:
     """A uvicorn espera as conexões abertas antes de chamar o fim do lifespan: um `gerar` esperando seguraria a parada
     e deixaria sair pedidos novos. Por isso `parar()` roda já no sinal (numa thread: o manipulador não pode pegar
-    o mutex da narração, que a thread principal pode estar segurando). Só na thread principal."""
+    o mutex da narração, que a thread principal pode estar segurando) e a hora do sinal é guardada: o prazo da espera
+    conta dela, não do fim do lifespan. A uvicorn recebe o sinal mesmo se a thread não puder ser criada.
+    Só na thread principal."""
     if threading.current_thread() is not threading.main_thread():
         return
     for sinal in (signal.SIGTERM, signal.SIGINT):
@@ -44,9 +51,21 @@ def _parar_ao_receber_sinal(narracao: Narracao) -> None:
             continue
 
         def manipulador(num, quadro, anterior=anterior):
-            threading.Thread(target=narracao.parar, name="narracao-parar").start()
-            anterior(num, quadro)
+            if parada.desde is None:
+                parada.desde = time.monotonic()
+            try:
+                threading.Thread(target=narracao.parar, name="narracao-parar").start()
+            finally:
+                anterior(num, quadro)
         signal.signal(sinal, manipulador)
+
+
+async def _esperar_geracao(narracao: Narracao, parada: _Parada) -> None:
+    """Espera a geração em curso, até ESPERA_PARADA_S depois do sinal (sem sinal, depois de agora). O total tem de
+    caber no stop_grace_period do compose (190 s)."""
+    limite = (parada.desde if parada.desde is not None else time.monotonic()) + narracao_rotas.ESPERA_PARADA_S
+    while narracao.gerando and time.monotonic() < limite:
+        await asyncio.sleep(0.2)
 
 
 def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos: int = 1,
@@ -59,17 +78,16 @@ def criar_app(motor: Motor, raiz: Path, ocioso_s: float = 120.0, max_simultaneos
     @asynccontextmanager
     async def ciclo(_app: FastAPI):
         parar = executor.iniciar_vigia() if vigia else None
+        parada = _Parada()
         if narracao is not None:
-            _parar_ao_receber_sinal(narracao)
+            _parar_ao_receber_sinal(narracao, parada)
         yield
         # A uvicorn encerra o processo ao fim do desligamento sem esperar a thread da geração: sem esta espera, uma
         # voz já enviada e paga se perderia. Primeiro `parar()`: nenhum pedido novo sai; o que está no ar termina e é
         # gravado, o resto fica a enviar. Depois espera só se há geração em curso.
         if narracao is not None:
             await asyncio.to_thread(narracao.parar)
-            limite = time.monotonic() + narracao_rotas.ESPERA_PARADA_S
-            while narracao.gerando and time.monotonic() < limite:
-                await asyncio.sleep(0.2)
+            await _esperar_geracao(narracao, parada)
         if parar is not None:
             parar.set()
 

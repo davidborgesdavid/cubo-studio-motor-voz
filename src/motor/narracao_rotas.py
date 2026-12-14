@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 
 CABECALHO = "x-narracao-chave"
 MAX_CORPO = 64 * 1024
-ESPERA_PARADA_S = 140.0  # uma voz (até 180 s) pode não caber: a que ficar sem resposta vira incerta e se recupera
+ESPERA_PARADA_S = 175.0  # contada do sinal de parada; cabe nos 190 s do compose. Uma voz (até 180 s) pode não caber: a sem resposta vira incerta e se recupera
 VAGAS = 8  # esperas de `gerar` ao mesmo tempo; o resto do serviço não depende delas
 BLOQUEIO = "fora-deste-servico"  # valor que o compose põe nos outros serviços (vazio, o Coolify troca)
 CHAVE_MIN = 32
@@ -58,6 +58,9 @@ def ler_chaves(ambiente: MutableMapping[str, str]) -> tuple[SecretStr | None, Se
     Devolve (chave da ElevenLabs, chave da central). Central com menos de 32 caracteres vale como ausente (log de erro, sem o valor)."""
     eleven = (ambiente.pop("ELEVENLABS_API_KEY", None) or "").strip()
     central = (ambiente.pop("NARRACAO_CHAVE", None) or "").strip()
+    for nome, valor in (("ELEVENLABS_API_KEY", eleven), ("NARRACAO_CHAVE", central)):
+        if valor == BLOQUEIO:
+            log.warning("%s veio com o valor de bloqueio do compose: tratada como ausente.", nome)
     eleven = "" if eleven == BLOQUEIO else eleven
     central = "" if central == BLOQUEIO else central
     if central and len(central) < CHAVE_MIN:
