@@ -41,7 +41,7 @@ class MotorBloqueado(Motor):
         self.liberar = threading.Event()
 
     def processar(self, job, progresso):
-        self.liberar.wait(10)
+        self.liberar.wait(120)
         return []
 
 
@@ -407,7 +407,7 @@ def test_trava_vale_entre_processos_de_verdade(tmp_path):
     pasta = tmp_path / "narracao"
     codigo = ("import sys,time;from pathlib import Path;from pydantic import SecretStr;"
               "from motor.narracao_rotas import abrir_narracao;"
-              "n,m=abrir_narracao(Path(sys.argv[1]),SecretStr('k'*10));print(n.ligada,flush=True);time.sleep(30)")
+              "n,m=abrir_narracao(Path(sys.argv[1]),SecretStr('k'*10));print(n.ligada,flush=True);time.sleep(300)")
     p = subprocess.Popen([sys.executable, "-c", codigo, str(pasta)], stdout=subprocess.PIPE, text=True)
     try:
         assert p.stdout.readline().strip() == "True"
@@ -515,7 +515,9 @@ mp3 = Path(sys.argv[2]).read_bytes()
 class E:
     def falar(self, texto, voz_id, modelo):
         (base / "falando").write_text("1")
-        time.sleep(3)
+        fim = time.monotonic() + 120
+        while not (base / "solta").exists() and time.monotonic() < fim:
+            time.sleep(0.02)
         n = len(texto); p = 5.5 / n
         al = {"characters": list(texto), "character_start_times_seconds": [round(i * p, 4) for i in range(n)],
               "character_end_times_seconds": [round((i + 1) * p, 4) for i in range(n)]}
@@ -525,13 +527,29 @@ class E:
         return Saldo(10000, 100000, None)
     def procurar(self, *a, **k):
         return None
+class N(Narracao):
+    """Deixa no disco o que o teste precisa esperar, em vez de adivinhar o tempo."""
+    def gerar(self, projeto, orcamento, espera_s=0):
+        if espera_s > 1:
+            (base / f"esperando-{orcamento}").write_text("1")
+        return super().gerar(projeto, orcamento, espera_s)
+    def parar(self):
+        super().parar()
+        (base / "parou").write_text("1")
 class M(Motor):
     nome = "m"; versao = "1"; capacidades = [Capacidade(nome="x", pesada=False)]
     def processar(self, job, progresso): return []
-app = criar_app(M(), base / "raiz", vigia=False, narracao=Narracao(E(), base / "narracao"),
+app = criar_app(M(), base / "raiz", vigia=False, narracao=N(E(), base / "narracao"),
                 narracao_chave=SecretStr("c" * 40))
 uvicorn.run(app, host="127.0.0.1", port=int(sys.argv[3]), log_level="warning")
 '''
+
+
+def esperar_por(condicao, s=120):
+    fim = time.monotonic() + s
+    while not condicao() and time.monotonic() < fim:
+        time.sleep(0.02)
+    assert condicao()
 
 
 def test_parada_espera_a_voz_em_andamento(tmp_path, mp3_6s):
@@ -552,9 +570,9 @@ def test_parada_espera_a_voz_em_andamento(tmp_path, mp3_6s):
     def chamar(caminho, corpo=None):
         req = urllib.request.Request(f"http://127.0.0.1:{porta}{caminho}", headers={**H, "content-type": "application/json"},
                                      data=json.dumps(corpo).encode() if corpo is not None else None)
-        return json.loads(urllib.request.urlopen(req, timeout=10).read())
+        return json.loads(urllib.request.urlopen(req, timeout=120).read())
     try:
-        for _ in range(100):
+        for _ in range(600):
             try:
                 chamar("/health")
                 break
@@ -562,16 +580,16 @@ def test_parada_espera_a_voz_em_andamento(tmp_path, mp3_6s):
                 time.sleep(0.1)
         orc = chamar("/narracao/p1/estimar", {"cenas": [{"id": "c1", "texto": "Oi gente."}]})["orcamento"]
         assert chamar("/narracao/p1/gerar", {"orcamento": orc, "espera_s": 0})["situacao"] == "gerando"
-        for _ in range(100):
-            if (tmp_path / "falando").exists():
-                break
-            time.sleep(0.05)
-        inicio = time.time()
+        esperar_por((tmp_path / "falando").exists)
         p.send_signal(signal.SIGTERM)
-        p.wait(timeout=30)
+        esperar_por((tmp_path / "parou").exists)
+        time.sleep(0.5)
+        assert p.poll() is None  # parou de aceitar pedido, mas espera a voz que está no ar
+        (tmp_path / "solta").write_text("1")
+        p.wait(timeout=120)
         assert p.returncode in (0, -signal.SIGTERM)
         dados = json.loads((tmp_path / "narracao" / "orcamentos" / f"{orc}.json").read_text())
-        assert dados["estado"] == "pronto", (dados["estado"], time.time() - inicio)
+        assert dados["estado"] == "pronto"
     finally:
         if p.poll() is None:
             p.kill()
@@ -598,7 +616,7 @@ class NarracaoFalsa:
 
     def gerar(self, projeto, orcamento, espera_s=0):
         self.noar += 1
-        self.solta.wait(20)
+        self.solta.wait(120)
         return {"situacao": "gerando"}
 
     def conta(self, projeto):
@@ -621,13 +639,12 @@ def test_vinte_gerar_esperando_nao_travam_o_servico(motor, raiz, tmp_path):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             tarefas = [asyncio.create_task(c.post("/narracao/p1/gerar", headers=H,
                                                   json={"orcamento": "o_x", "espera_s": 1})) for _ in range(20)]
-            for _ in range(100):
+            for _ in range(1200):
                 if n.noar == 8 and sum(t.done() for t in tarefas) == 12:
                     break
                 await asyncio.sleep(0.05)
-            t0 = time.time()
             assert (await c.get("/health")).status_code == 200
-            assert time.time() - t0 < 1
+            assert sum(not t.done() for t in tarefas) == 8  # respondeu com as 8 vagas ainda presas
             prontas = [t.result() for t in tarefas if t.done()]
             assert n.noar == 8
             assert [(r.status_code, r.json()["codigo"], r.json()["cobrado"]) for r in prontas] == \
@@ -658,27 +675,26 @@ def test_parada_com_varios_pedidos_so_termina_o_que_esta_no_ar(tmp_path, mp3_6s)
     def chamar(caminho, corpo=None):
         req = urllib.request.Request(f"http://127.0.0.1:{porta}{caminho}", headers={**H, "content-type": "application/json"},
                                      data=json.dumps(corpo).encode() if corpo is not None else None)
-        return json.loads(urllib.request.urlopen(req, timeout=20).read())
+        return json.loads(urllib.request.urlopen(req, timeout=120).read())
     try:
-        for _ in range(100):
+        for _ in range(600):
             try:
                 chamar("/health")
                 break
             except OSError:
                 time.sleep(0.1)
         cenas = [{"id": "c1", "texto": "Oi gente."}]
+        (tmp_path / "solta").write_text("1")
         o1 = chamar("/narracao/p1/estimar", {"cenas": cenas})["orcamento"]
         assert chamar("/narracao/p1/gerar", {"orcamento": o1, "espera_s": 30})["situacao"] == "pronto"
         (tmp_path / "falando").unlink()
+        (tmp_path / "solta").unlink()
         cenas2 = cenas + [{"id": "c2", "texto": "Segunda fala aqui."}, {"id": "c3", "texto": "Terceira fala aqui."}]
         o2 = chamar("/narracao/p1/estimar", {"cenas": cenas2})
         assert o2["pedidos"] == 2
         orc = o2["orcamento"]
         assert chamar("/narracao/p1/gerar", {"orcamento": orc, "espera_s": 0})["situacao"] == "gerando"
-        for _ in range(100):
-            if (tmp_path / "falando").exists():
-                break
-            time.sleep(0.05)
+        esperar_por((tmp_path / "falando").exists)
         # um gerar ainda esperando na hora da parada
         import threading as th
         resp = {}
@@ -690,12 +706,14 @@ def test_parada_com_varios_pedidos_so_termina_o_que_esta_no_ar(tmp_path, mp3_6s)
                 resp["e"] = e
         t = th.Thread(target=esperando)
         t.start()
-        time.sleep(0.3)
-        inicio = time.time()
+        esperar_por((tmp_path / f"esperando-{orc}").exists)
         p.send_signal(signal.SIGTERM)
-        p.wait(timeout=30)
-        t.join(timeout=5)
-        assert time.time() - inicio < 10  # o gerar esperando foi liberado logo, não ficou 45 s
+        # O gerar que esperava 45 s é liberado com a voz ainda no ar, e não porque ela terminou.
+        t.join(timeout=40)  # menos que os 45 s, senão ele sairia sozinho
+        assert not t.is_alive() and not (tmp_path / "solta").exists()
+        esperar_por((tmp_path / "parou").exists)
+        (tmp_path / "solta").write_text("1")
+        p.wait(timeout=120)
         dados = json.loads((tmp_path / "narracao" / "orcamentos" / f"{orc}.json").read_text())
         estados = [x["estado"] for x in dados["pedidos"]]
         assert estados.count("a_enviar") == 1 and dados["estado"] != "pronto", estados
@@ -718,23 +736,27 @@ def sinais():
 
 def test_prazo_da_parada_conta_do_sinal(monkeypatch):
     import asyncio
+    from types import SimpleNamespace
     from motor import app as app_mod
+    agora = [1000.0]
+
+    async def dormir(s):
+        agora[0] += s
 
     class Sempre:
         gerando = True
 
-    monkeypatch.setattr(modulo, "ESPERA_HISTORICO_S", 0)
-    monkeypatch.setattr("motor.narracao_rotas.ESPERA_PARADA_S", 0.6)
+    monkeypatch.setattr(app_mod, "time", SimpleNamespace(monotonic=lambda: agora[0]))
+    monkeypatch.setattr(app_mod, "asyncio", SimpleNamespace(sleep=dormir))
+    monkeypatch.setattr("motor.narracao_rotas.ESPERA_PARADA_S", 100.0)
     parada = app_mod._Parada()
-    parada.desde = time.monotonic() - 0.5  # o sinal veio há 0,5 s
-    t0 = time.monotonic()
+    parada.desde = agora[0] - 90  # o sinal veio há 90 s: sobram 10
     asyncio.run(app_mod._esperar_geracao(Sempre(), parada))
-    assert time.monotonic() - t0 < 0.45  # sobrava só 0,1 s
+    assert 1010 <= agora[0] < 1011
     # sem sinal, conta do próprio lifespan
-    parada = app_mod._Parada()
-    t0 = time.monotonic()
-    asyncio.run(app_mod._esperar_geracao(Sempre(), parada))
-    assert 0.5 < time.monotonic() - t0 < 1.5
+    agora[0] = 1000.0
+    asyncio.run(app_mod._esperar_geracao(Sempre(), app_mod._Parada()))
+    assert 1100 <= agora[0] < 1101
 
 
 def test_sinal_guarda_a_hora_so_na_primeira_vez(sinais):
