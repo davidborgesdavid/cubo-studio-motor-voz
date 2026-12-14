@@ -512,7 +512,7 @@ def test_queda_em_cada_gravacao_com_pendente_de_outro(nar, eleven, pasta, relogi
     r = nova.gerar("p1", orc, 30)
     assert r["situacao"] == "pronto" and r["gasto"] == r["gasto_no_projeto"] == len(ROTEIRO)
     assert len(eleven.faladas) == 2
-    assert nova.conta("p2")["gasto_incerto"] == 0
+    assert nova.conta("p2")["gasto_incerto"] == len(ROTEIRO)
     assert nova.gerar("p2", velho, 30)["gasto"] == 0 and len(eleven.faladas) == 2
 
 
@@ -584,9 +584,12 @@ def test_incerto_fica_pronto_se_a_voz_foi_refeita_em_outro_orcamento(nar, eleven
     recusa("VOZ_INCERTA", nar.gerar, "p1", orc, 30)
     relogio.t += 10
     fazer(nar, projeto="p2")
-    assert nar.conta("p1")["gasto_incerto"] == 0  # resolvido na hora, sem esperar alguém repetir
+    # A voz existe, mas a cobrança do primeiro nunca foi confirmada: fica na conta, sem aviso nas estimativas.
+    assert nar.conta("p1") | {"saldo": None} == {"gasto_no_projeto": 0, "gasto_incerto": len(ROTEIRO), "saldo": None}
+    assert nar.estimar("p1", TODAS)["avisos"] == []
     r = nar.gerar("p1", orc, 30)
     assert r["situacao"] == "pronto" and r["gasto"] == 0 and len(eleven.faladas) == 2
+    assert nar.conta("p1")["gasto_incerto"] == len(ROTEIRO)
 
 
 def test_erro_inesperado_no_envio_e_talvez(nar, eleven):
@@ -797,7 +800,9 @@ def test_orcamento_corrompido_nao_derruba_os_outros(nar, pasta, eleven, caplog):
     outro = nar.estimar("p9", [Cena(id="z", texto="Nada a ver.")])["orcamento"]
     ruim = pasta / "orcamentos" / ("o_" + "0" * 24 + ".json")
     ruim.write_text('{"id": "o_", "texto": "segredo do roteiro')
-    assert nar.gerar("p9", outro, 30)["situacao"] == "pronto"
+    # Não se sabe de que texto ele era: quem estimou antes não foi avisado.
+    recusa("VOZ_INCERTA", nar.gerar, "p9", outro, 30)
+    assert eleven.faladas == [] and fazer(nar, [Cena(id="z", texto="Nada a ver.")], "p9")[1]["situacao"] == "pronto"
     assert not ruim.exists() and ruim.with_suffix(".json.ruim").exists()
     avisos = nar.estimar("p8", [Cena(id="y", texto="Outro texto.")])["avisos"]
     assert any("ilegível" in a and "cobrança em aberto" in a for a in avisos)
@@ -975,10 +980,13 @@ def test_limpeza_de_vencidos_e_temporarios(nar, eleven, pasta, relogio):
     assert {f.stem for f in (pasta / "orcamentos").glob("o_*.json")} == {pronto, novo}
     recusa("ORCAMENTO_INVALIDO", nar.gerar, "p1", velho, 30)
     sobras = [pasta / "orcamentos" / ".x.json.ab.tmp", next((pasta / "vozes").iterdir()) / ".v.mp3.ab.tmp"]
-    for f in sobras:
+    nova = pasta / "orcamentos" / ".y.json.ab.tmp"
+    for f in (*sobras, nova):
         f.write_text("x")
+    for f in sobras:
+        os.utime(f, (time.time() - 700,) * 2)
     Narracao(eleven, pasta, relogio)
-    assert not any(f.exists() for f in sobras)
+    assert not any(f.exists() for f in sobras) and nova.exists()  # recente: alguém pode estar gravando
 
 
 def test_falhou_sem_nada_pago_tambem_vence(nar, eleven, relogio):
@@ -1099,3 +1107,188 @@ def test_parar_durante_a_busca_no_historico(nar, eleven, pasta, monkeypatch):
 
 def test_parar_desligada(pasta):
     Narracao(None, pasta).parar()
+
+
+# --- correção 2: erro passageiro não descarta voz paga, e a conta guarda o que é incerto -------------------------
+
+def sem_corte(m):
+    """O ffmpeg inteiro quebrado, do jeito que o módulo o enxerga."""
+    for nome in ("cortar_mp3", "por_pausas"):
+        m.setattr(modulo, nome, lambda *a: (_ for _ in ()).throw(ErroDeJob("FFMPEG_FALHOU", "x")))
+
+
+def pago_sem_corte(nar, monkeypatch, projeto="p1"):
+    with monkeypatch.context() as m:
+        sem_corte(m)
+        orc = nar.estimar(projeto, TODAS)["orcamento"]
+        recusa("FFMPEG_FALHOU", nar.gerar, projeto, orc, 30)
+    return orc
+
+
+@pytest.mark.parametrize("onde", ["orcamentos", "bruto", "vozes", "gastos", "lista"])
+def test_erro_de_leitura_passageiro_nao_marca_nada_nem_paga(nar, eleven, pasta, monkeypatch, onde):
+    fazer(nar, [Cena(id="c0", texto="Base aqui.")])
+    orc = pago_sem_corte(nar, monkeypatch)
+    novo = nar.estimar("p1", TODAS)["orcamento"]
+    vozes_de_antes, enviados = set((pasta / "vozes").rglob("*")), len(eleven.faladas)
+    real_ler, real_listar = modulo.Path.read_bytes, os.listdir
+
+    def ler(self):
+        if onde in self.parts:
+            raise OSError(errno.EMFILE, "muitos arquivos")
+        return real_ler(self)
+
+    def listar(p="."):
+        if pasta in (modulo.Path(p), *modulo.Path(p).parents):
+            raise OSError(errno.EMFILE, "muitos arquivos")
+        return real_listar(p)
+    base = [Cena(id="c0", texto="Base aqui."), TODAS[0]]
+    with monkeypatch.context() as m:
+        if onde == "lista":
+            m.setattr(modulo.os, "listdir", listar)
+        else:
+            m.setattr(modulo.Path, "read_bytes", ler)
+        chamadas = [lambda: nar.gerar("p1", novo, 30), lambda: nar.estimar("p1", base), lambda: nar.conta("p1")]
+        if onde in ("bruto", "vozes"):
+            chamadas = chamadas[:1] if onde == "bruto" else chamadas[:2]
+        for f in chamadas:
+            recusa("NARRACAO_FALHOU", f)
+    assert not list(pasta.rglob("*.ruim")) and len(eleven.faladas) == enviados
+    assert set((pasta / "vozes").rglob("*")) >= vozes_de_antes
+    # com a conta ilegível o corte, que é de graça, já tinha terminado
+    assert no_disco(pasta, orc)["pedidos"][0]["estado"] == ("pago" if onde == "gastos" else "recebido")
+    r = nar.gerar("p1", novo, 30)
+    assert r["situacao"] == "pronto" and r["gasto"] == 0 and len(eleven.faladas) == enviados
+    assert nar.gerar("p1", orc, 30)["gasto"] == len(ROTEIRO)
+
+
+def test_json_do_bruto_sem_permissao_por_um_instante(nar, eleven, pasta, monkeypatch):
+    orc = pago_sem_corte(nar, monkeypatch)
+    dados = pasta / "bruto" / f"{orc}-1.json"
+    dados.chmod(0)
+    recusa("NARRACAO_FALHOU", nar.gerar, "p1", orc, 30)
+    dados.chmod(0o644)
+    assert nar.gerar("p1", orc, 30)["gasto"] == len(ROTEIRO) and len(eleven.faladas) == 1
+
+
+def test_subida_com_um_orcamento_sem_leitura_nao_desliga_a_narracao(nar, eleven, pasta, relogio):
+    orc, _ = fazer(nar)
+    f = pasta / "orcamentos" / f"{orc}.json"
+    f.chmod(0)
+    nova = Narracao(eleven, pasta, relogio)
+    f.chmod(0o644)
+    assert nova.gerar("p1", orc, 30)["situacao"] == "pronto" and not list(pasta.rglob("*.ruim"))
+
+
+@pytest.mark.parametrize("saida", [-9, 255, 243, 244])
+def test_ffmpeg_morto_no_meio_nao_e_audio_perdido(nar, eleven, pasta, monkeypatch, saida):
+    """Morto por sinal (-9; o ffmpeg trata o SIGTERM e sai com 255), sem permissão ou sem memória."""
+    orc = pago_sem_corte(nar, monkeypatch)
+    real = subprocess.run
+
+    def run(a, **k):
+        if a[0] == "ffmpeg" and any("/bruto/" in str(x) for x in a):
+            # Morto depois de já ter reclamado de um trecho: a frase está lá e mesmo assim não prova nada.
+            dito = "Invalid data found" if saida in (-9, 255) else "Cannot allocate memory"
+            return subprocess.CompletedProcess(a, saida, "", dito if k.get("text") else dito.encode())
+        return real(a, **k)
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", run)
+        recusa("FFMPEG_FALHOU", nar.gerar, "p1", orc, 30)
+    assert no_disco(pasta, orc)["pedidos"][0]["estado"] == "recebido"
+    assert nar.gerar("p1", orc, 30)["situacao"] == "pronto" and len(eleven.faladas) == 1
+
+
+@pytest.mark.parametrize("quem", ["o_proprio", "outro"])
+def test_perdido_nao_e_definitivo(nar, eleven, pasta, monkeypatch, quem):
+    orc = pago_sem_corte(nar, monkeypatch)
+    mp3 = pasta / "bruto" / f"{orc}-1.mp3"
+    bom = mp3.read_bytes()
+    mp3.write_bytes(b"lixo" * 100)
+    recusa("TEMPOS_INESPERADOS", nar.gerar, "p1", orc, 30)
+    assert no_disco(pasta, orc)["pedidos"][0]["estado"] == "perdido"
+    est = nar.estimar("p1", TODAS)
+    assert any("mais uma vez" in a and "paga de novo" in a for a in est["avisos"])
+    mp3.write_bytes(bom)
+    r = nar.gerar("p1", orc if quem == "o_proprio" else est["orcamento"], 30)
+    assert r["situacao"] == "pronto" and len(eleven.faladas) == 1
+
+
+def test_audio_que_decodifica_mas_nao_corta_nunca_paga_outro(nar, eleven, pasta, relogio, monkeypatch):
+    real = modulo.cortar_mp3
+
+    def cortar(origem, *a):
+        if "bruto" in origem.parts:
+            raise ErroDeJob("FFMPEG_FALHOU", "x")
+        real(origem, *a)
+    with monkeypatch.context() as m:
+        m.setattr(modulo, "cortar_mp3", cortar)
+        for i in range(3):
+            relogio.t += 100
+            orc = nar.estimar("p1", TODAS, inteira=i == 2)["orcamento"]
+            recusa("FFMPEG_FALHOU", nar.gerar, "p1", orc, 30)
+    assert len(eleven.faladas) == 1
+    assert nar.gerar("p1", orc, 30)["gasto"] == 0 and len(eleven.faladas) == 1
+
+
+def test_conta_guarda_o_incerto_ate_o_historico_confirmar(nar, eleven, relogio):
+    eleven.roteiro = [INCERTA]
+    velho = nar.estimar("p1", TODAS)["orcamento"]
+    recusa("VOZ_INCERTA", nar.gerar, "p1", velho, 30)
+    quando = relogio.t
+    relogio.t += 1000
+    novo, _ = fazer(nar)
+    vozes = mp3_de(nar, novo)
+    c = nar.conta("p1")
+    assert (c["gasto_no_projeto"], c["gasto_incerto"]) == (len(ROTEIRO), len(ROTEIRO))
+    assert nar.estimar("p1", TODAS, refazer=["c3"])["avisos"] == []
+    eleven.historico = [(quando + 1, "achada", Fala(eleven.mp3s(8), alinhar(ROTEIRO), 33, None))]
+    r = nar.gerar("p1", velho, 30)
+    assert r["situacao"] == "pronto" and r["gasto"] == 33 and len(eleven.faladas) == 2
+    c = nar.conta("p1")
+    assert (c["gasto_no_projeto"], c["gasto_incerto"]) == (len(ROTEIRO) + 33, 0)
+    assert mp3_de(nar, velho) == vozes == mp3_de(nar, fazer(nar)[0])  # confirmar o valor não troca a voz em uso
+
+
+def test_aviso_de_voz_sem_corte_diz_que_pode_pagar_de_novo(nar, monkeypatch):
+    pago_sem_corte(nar, monkeypatch)
+    avisos = nar.estimar("p1", TODAS)["avisos"]
+    assert any("aproveitá-la" in a and "se não der para aproveitar, paga de novo" in a for a in avisos)
+
+
+def test_aviso_de_pedido_igual_diz_em_andamento(nar, eleven):
+    """O MCP da central procura as palavras "em andamento" neste aviso para mandar esperar em vez de gerar. Mudar a
+    frase aqui quebra o MCP sem nenhum erro."""
+    orc, soltar = em_voo(nar, eleven)
+    avisos = nar.estimar("p2", TODAS)["avisos"]
+    soltar()
+    nar.gerar("p1", orc, 30)
+    assert any("em andamento" in a for a in avisos)
+
+
+@pytest.mark.parametrize("estrago", ["cortado_antes_das_chaves", "zeros", "cortado_entre_cenas"])
+def test_ruim_sem_a_chave_do_texto_recusa_quem_estimou_antes(nar, eleven, pasta, estrago):
+    antes = nar.estimar("p2", TODAS)["orcamento"]
+    eleven.roteiro = [INCERTA]
+    orc = nar.estimar("p1", TODAS)["orcamento"]
+    recusa("VOZ_INCERTA", nar.gerar, "p1", orc, 30)
+    f = pasta / "orcamentos" / f"{orc}.json"
+    cru = f.read_bytes()
+    f.write_bytes({"cortado_antes_das_chaves": cru[:60], "zeros": b"\0" * len(cru),
+                   "cortado_entre_cenas": cru[:cru.index(b'"chave"') + 10]}[estrago])
+    recusa("VOZ_INCERTA", nar.gerar, "p2", antes, 30)
+    assert len(eleven.faladas) == 1
+    est = nar.estimar("p2", TODAS)
+    assert any("ilegível" in a for a in est["avisos"])
+    assert nar.gerar("p2", est["orcamento"], 30)["situacao"] == "pronto"
+
+
+def test_ruim_de_outro_texto_nao_avisa_nem_recusa(nar, pasta, eleven):
+    outro = nar.estimar("p1", TODAS)["orcamento"]
+    antes = nar.estimar("p2", [Cena(id="z", texto="Nada a ver.")])["orcamento"]
+    f = pasta / "orcamentos" / f"{outro}.json"
+    f.write_bytes(f.read_bytes()[:-5])  # ilegível, mas com todas as chaves à vista
+    assert nar.gerar("p2", antes, 30)["situacao"] == "pronto"
+    assert nar.estimar("p3", [Cena(id="y", texto="Outra coisa.")])["avisos"] == []
+    assert any("ilegível" in a for a in nar.estimar("p3", TODAS)["avisos"])
+    assert nar.estimar("p3", [Cena(id="y", texto="Outra coisa.")])["avisos"] == []

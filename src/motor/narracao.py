@@ -5,14 +5,18 @@ e o gasto (com fsync) -> só então cortar. Um pedido achado em `enviado` sem re
 procura-se a voz no histórico e nunca se reenvia sozinho.
 
 Estados de um pedido: a_enviar -> enviado -> recebido (pago e no disco) -> pago (cortado e guardado);
-`incerto` (a resposta se perdeu), `perdido` (paga, mas o arquivo do bruto não se lê mais) e `dispensado` (a voz veio por
+`incerto` (a resposta se perdeu), `perdido` (paga, mas o áudio guardado não se decodifica; repetir tenta de novo) e `dispensado` (a voz veio por
 outro caminho).
 
 Nenhum orçamento paga um texto que outro já pagou (ou talvez) sem que a estimativa dele tenha avisado: `estimar` grava em
 `avisados` os pedidos encerrados sem voz que mostrou, e `gerar` recusa diante de qualquer outro.
 
+Não conseguir ler (permissão, disco, arquivos demais abertos) não é o mesmo que estar estragado: a chamada falha sem
+marcar nada e sem gastar, e repetir resolve. Só conteúdo inválido isola um arquivo.
+
 Vale para um processo só: a trava é do processo, e dois motores na mesma pasta poderiam pagar o mesmo texto.
 """
+import fnmatch
 import hashlib
 import json
 import logging
@@ -46,6 +50,7 @@ PAUSA_S = 0.18
 PAUSA_FINAL_S = 0.05
 FFPROBE_TIMEOUT_S = 30
 FFMPEG_TIMEOUT_S = 60
+SOBRA_VELHA_S = 600
 _ID_ORCAMENTO = re.compile(r"o_[0-9a-f]{24}")
 _PROJETO = re.compile(r"[a-z0-9][a-z0-9_-]{0,99}")
 
@@ -54,8 +59,12 @@ class _Parada(Exception):
     """`parar()` foi chamado: larga o que falta, sem erro. Continua na próxima subida."""
 
 
-class _CorteRuim(ErroDeJob):
-    """O ffmpeg funciona, mas este áudio não se corta. Não impede uma estimativa nova, com aviso, de pagar."""
+class _Passageiro(ErroDeJob):
+    """O sistema não deixou ler agora. Nunca conta como "não existe": isso faria pagar de novo."""
+
+    def __init__(self) -> None:
+        super().__init__("NARRACAO_FALHOU", "O servidor não conseguiu ler os arquivos da narração agora. Nada foi "
+                                            "gasto; repita em instantes.")
 
 
 # --- disco -----------------------------------------------------------------------------------------------------
@@ -103,16 +112,49 @@ def _acrescentar(caminho: Path, dados: dict[str, Any]) -> None:
         _fsync_pasta(caminho.parent)
 
 
-def _ler(caminho: Path) -> dict | None:
-    """JSON de um arquivo nosso; None se não se lê. Sem exceção: a do json carrega o conteúdo (o roteiro) junto.
-    `FileNotFoundError` passa."""
+def _ler_bytes(caminho: Path) -> bytes:
+    """`FileNotFoundError` passa; qualquer outra falha de leitura é passageira."""
     try:
-        d = json.loads(caminho.read_bytes())
+        return caminho.read_bytes()
     except FileNotFoundError:
         raise
-    except (OSError, ValueError, RecursionError):
+    except OSError as e:
+        log.error("narração: não deu para ler %s (%s)", caminho.stem[:30], type(e).__name__)
+    raise _Passageiro
+
+
+def _ler(caminho: Path) -> dict | None:
+    """JSON de um arquivo nosso; None se o conteúdo é inválido. A exceção do json não sai: carrega o roteiro."""
+    cru = _ler_bytes(caminho)
+    try:
+        d = json.loads(cru)
+    except (ValueError, RecursionError):
         return None
     return d if isinstance(d, dict) else None
+
+
+def _existe(caminho: Path) -> bool:
+    try:
+        os.stat(caminho)
+        return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        pass
+    raise _Passageiro
+
+
+def _listar(pasta: Path, padrao: str) -> list[Path]:
+    """Como `glob`, que numa falha de leitura devolveria vazio, como se não houvesse nada pendente."""
+    try:
+        nomes = os.listdir(pasta)
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError:
+        nomes = None
+    if nomes is None:
+        raise _Passageiro
+    return [pasta / n for n in sorted(nomes) if fnmatch.fnmatchcase(n, padrao)]
 
 
 def _isolar(caminho: Path) -> None:
@@ -135,14 +177,22 @@ def _orcamento_bom(orc: dict | None, nome: str) -> bool:
         return False
 
 
-def _rodar_ffmpeg(args: list[str]) -> int | None:
-    """Código de saída, ou None se o programa faltou ou passou do tempo."""
+def _rodar_ffmpeg(args: list[str]) -> tuple[int | None, bytes]:
+    """(código de saída, mensagens). O código é None se o programa faltou ou passou do tempo."""
     ambiente = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
     try:
-        return subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], capture_output=True,
-                              timeout=FFMPEG_TIMEOUT_S, env=ambiente).returncode
+        r = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", *args], capture_output=True,
+                           timeout=FFMPEG_TIMEOUT_S, env=ambiente)
+        return r.returncode, r.stderr
     except (OSError, subprocess.TimeoutExpired):
-        return None
+        return None, b""
+
+
+def _nao_decodifica(audio: Path) -> bool:
+    """Só com a certeza do próprio ffmpeg. Morto por sinal (código negativo, ou 255 no SIGTERM), sem memória, sem
+    permissão ou fora do tempo é "não sei", e "não sei" não dá voz por perdida."""
+    codigo, mensagens = _rodar_ffmpeg(["-i", str(audio), "-f", "null", "-"])
+    return codigo is not None and 0 < codigo < 255 and b"Invalid data found" in mensagens
 
 
 def _ffmpeg_funciona() -> bool:
@@ -150,7 +200,7 @@ def _ffmpeg_funciona() -> bool:
     try:
         with tempfile.TemporaryDirectory(prefix="narracao-") as tmp:
             som, corte, pausa = (Path(tmp) / f"{n}.mp3" for n in ("som", "corte", "pausa"))
-            if _rodar_ffmpeg(["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "libmp3lame", str(som)]) != 0:
+            if _rodar_ffmpeg(["-f", "lavfi", "-i", "sine=duration=1", "-c:a", "libmp3lame", str(som)])[0] != 0:
                 return False
             cortar_mp3(som, corte, 0.0, 0.5)
             por_pausas(som, pausa, 0.1, 0.1)
@@ -218,7 +268,8 @@ class Narracao:
         """Nenhum envio novo a partir daqui. O pedido no ar termina e é gravado; o resto continua na próxima subida.
 
         O sinal muda sob o mesmo mutex em que `_passar` o confere antes de cada envio: quando isto volta, ou o
-        pedido já tinha passado (é o que está no ar) ou não passa mais."""
+        pedido já tinha passado (é o que está no ar) ou não passa mais. O que já passou pode ainda estar saindo
+        quando isto volta: quem chama espera `gerando` ficar falso antes de encerrar o processo."""
         with self._mutex:
             self._parar.set()
             for e in self._execucoes.values():
@@ -270,10 +321,10 @@ class Narracao:
         orc = {"id": f"o_{secrets.token_hex(12)}", "projeto": projeto, "criado_em": self._agora(), "estado": "aberto",
                "erro": None, "voz": voz, "voz_id": voz_id, "modelo": modelo, "inteira": inteira, "cenas": itens,
                "pedidos": pedidos, "escolhas": {}, "resultado": None, "avisados": [],
-               "ruins_avisados": [f.name for f in self._ruins()]}
+               "ruins_avisados": [f.name for f in self._ruins_de([i["chave"] for i in itens])]}
         teto = sum(p["teto"] for p in pedidos)
 
-        gasto, incerto = self._somar(projeto, outros, vivos)
+        gasto, incerto, _ = self._somar(projeto, outros, vivos)
         avisos = []
         if incerto:
             avisos.append(f"{incerto} créditos podem ter sido cobrados num pedido que ficou sem resposta.")
@@ -284,8 +335,8 @@ class Narracao:
                     orc["avisados"].append([outro["id"], p["n"]])
                 avisos.append(self._aviso_de(p, vivo, self._serve(orc, ped, outro, p)))
         if orc["ruins_avisados"]:
-            avisos.append("Há orçamento ilegível, isolado no servidor: ele pode ter uma cobrança em aberto que esta "
-                          "estimativa não mostra.")
+            avisos.append("Há orçamento ilegível, isolado no servidor, que pode ser deste texto: ele pode ter uma cobrança "
+                          "em aberto que esta estimativa não mostra.")
         avisos += indices_ruins
         try:
             saldo = self._saldo()
@@ -356,8 +407,8 @@ class Narracao:
             versao = orc["escolhas"][c["id"]]
             v = self._versao(c["chave"], versao)
             try:
-                mp3 = (self._vozes / c["chave"] / f"{versao}.mp3").read_bytes()
-            except OSError:
+                mp3 = _ler_bytes(self._vozes / c["chave"] / f"{versao}.mp3")
+            except FileNotFoundError:
                 mp3 = None
             if mp3 is None:
                 raise self._sumiu(c["id"])
@@ -368,8 +419,8 @@ class Narracao:
 
     def conta(self, projeto: str) -> dict:
         self._conferir_projeto(projeto)
-        gasto, incerto = self._somar_agora(projeto)
-        return {"gasto_no_projeto": gasto, "gasto_incerto": incerto, "saldo": self._saldo_ou_nada()}
+        gasto, incerto, resolvido = self._somar_agora(projeto)
+        return {"gasto_no_projeto": gasto, "gasto_incerto": incerto + resolvido, "saldo": self._saldo_ou_nada()}
 
     # --- orçamento ---------------------------------------------------------------------------------------------
 
@@ -401,15 +452,20 @@ class Narracao:
     def _salvar(self, orc: dict) -> None:
         _gravar_json(self._orcamentos / f"{orc['id']}.json", orc)
 
-    def _ler_orcamentos(self) -> list[dict]:
-        """Todos, uma vez por chamada. Isola os ilegíveis e apaga os `aberto` vencidos, que nunca gastaram."""
+    def _ler_orcamentos(self, pular_sem_leitura: bool = False) -> list[dict]:
+        """Todos, uma vez por chamada. Isola os de conteúdo inválido e apaga os `aberto` vencidos, que nunca gastaram.
+        Um que não se deixa ler para tudo: pode ser justamente o que já pagou este texto."""
         lidos = []
         vivos = self._vivos()
-        for caminho in sorted(self._orcamentos.glob("o_*.json")):
+        for caminho in _listar(self._orcamentos, "o_*.json"):
             try:
                 orc = _ler(caminho)
             except FileNotFoundError:
                 continue
+            except _Passageiro:
+                if pular_sem_leitura:
+                    continue
+                raise
             if not _orcamento_bom(orc, caminho.stem):
                 _isolar(caminho)
             elif (orc["estado"] == "aberto" and orc["id"] not in vivos
@@ -419,8 +475,24 @@ class Narracao:
                 lidos.append(orc)
         return lidos
 
-    def _ruins(self) -> list[Path]:
-        return sorted(self._orcamentos.glob("o_*.json.ruim"))
+    def _ruins_de(self, chaves: list[str], menos: list[str] = []) -> list[Path]:
+        """Orçamentos isolados que podem ser destes textos: trazem uma destas chaves, ou não deixam saber quais têm."""
+        achados = []
+        for f in _listar(self._orcamentos, "o_*.json.ruim"):
+            if f.name in menos:
+                continue
+            try:
+                cru = _ler_bytes(f)
+            except FileNotFoundError:
+                continue
+            except _Passageiro:
+                cru = b""
+            # As cenas vêm antes dos pedidos no arquivo: com todas elas inteiras, dá para confiar na lista de chaves.
+            legiveis = len(re.findall(rb'"chave": "[0-9a-f]{64}"', cru))
+            inteiro = legiveis > 0 and legiveis == cru.count(b'"forcar"') and b'"pedidos"' in cru and b"\0" not in cru
+            if not inteiro or any(c.encode() in cru for c in chaves):
+                achados.append(f)
+        return achados
 
     @staticmethod
     def _pedido(n: int, tipo: str, cenas: list[dict], texto: str) -> dict:
@@ -454,7 +526,7 @@ class Narracao:
         except FileNotFoundError:
             pass
         versoes = {}
-        for f in (self._vozes / chave).glob("????????.json"):
+        for f in _listar(self._vozes / chave, "????????.json"):
             try:
                 v = _ler(f)
             except FileNotFoundError:
@@ -469,11 +541,12 @@ class Narracao:
         for c in cenas:
             chave = _chave(voz_id, modelo, c.texto)
             ruim = self._vozes / chave / "indice.json.ruim"
-            antes = ruim.exists()
+            antes = _existe(ruim)
             vazio = not self._indice(chave)["versoes"]
-            if ruim.exists() and vazio:
+            agora = _existe(ruim)
+            if agora and vazio:
                 avisos.append(f'A voz guardada da cena "{c.id}" ficou ilegível no servidor e terá de ser gerada de novo.')
-            elif ruim.exists() and not antes:
+            elif agora and not antes:
                 avisos.append(f'O índice da voz da cena "{c.id}" estava ilegível e foi refeito, sem gastar.')
         return avisos
 
@@ -481,7 +554,7 @@ class Narracao:
         """Versão que esta cena usa: a que o projeto já tem, senão a atual do texto."""
         ind = self._indice(chave)
         for v in (ind["projetos"].get(f"{projeto}/{cena}"), ind.get("atual")):
-            if v in ind["versoes"] and (self._vozes / chave / f"{v}.mp3").is_file():
+            if v in ind["versoes"] and _existe(self._vozes / chave / f"{v}.mp3"):
                 return v
         return None
 
@@ -517,7 +590,7 @@ class Narracao:
         """Última linha de cada pedido: um incerto que depois foi achado passa a valer como pago."""
         linhas: dict[tuple[str, int], dict] = {}
         try:
-            texto = (self._gastos / f"{projeto}.jsonl").read_text(encoding="utf-8", errors="replace")
+            texto = _ler_bytes(self._gastos / f"{projeto}.jsonl").decode("utf-8", "replace")
         except FileNotFoundError:
             return linhas
         for crua in texto.splitlines():
@@ -529,12 +602,13 @@ class Narracao:
                 continue  # linha cortada por uma queda; `_retomar` a refaz a partir do bruto
         return linhas
 
-    def _somar(self, projeto: str, orcs: list[dict], vivos: set[str]) -> tuple[int, int]:
-        """(gasto, incerto). Além das linhas, conta o pedido que parou em `enviado` e não chegou a ser registrado
+    def _somar(self, projeto: str, orcs: list[dict], vivos: set[str]) -> tuple[int, int, int]:
+        """(gasto, incerto, resolvido). Resolvido é o pedido sem resposta cuja voz veio por outro: não pede mais nada
+        de ninguém, então não vira aviso, mas pode ter sido cobrado e continua na conta como incerto. Além das linhas, conta o pedido que parou em `enviado` e não chegou a ser registrado
         (disco cheio depois da resposta): ninguém está cuidando dele, então já é incerto."""
         linhas = self._linhas(projeto)
-        gasto, incerto = (sum(d["creditos"] for d in linhas.values() if d["situacao"] == s)
-                          for s in ("pago", "incerto"))
+        gasto, incerto, resolvido = (sum(d["creditos"] for d in linhas.values() if d["situacao"] == s)
+                                     for s in ("pago", "incerto", "resolvido"))
         for orc in orcs:
             if orc["projeto"] != projeto or orc["id"] in vivos:
                 continue
@@ -545,9 +619,9 @@ class Narracao:
                         incerto += ped["teto"]
                     else:
                         gasto += self._custo(bruto, ped)[0]
-        return gasto, incerto
+        return gasto, incerto, resolvido
 
-    def _somar_agora(self, projeto: str) -> tuple[int, int]:
+    def _somar_agora(self, projeto: str) -> tuple[int, int, int]:
         vivos = self._vivos()
         orcs = self._ler_orcamentos()
         return self._somar(projeto, orcs, vivos | self._vivos())
@@ -563,7 +637,7 @@ class Narracao:
             "cenas": ped["cenas"]})
 
     def _ids_usados(self) -> set[str]:
-        return {d["historico_id"] for f in self._gastos.glob("*.jsonl") for d in self._linhas(f.stem).values()
+        return {d["historico_id"] for f in _listar(self._gastos, "*.jsonl") for d in self._linhas(f.stem).values()
                 if d.get("historico_id")}
 
     def _saldo(self) -> Saldo:
@@ -628,10 +702,10 @@ class Narracao:
                     self._recuperar(orc, ped)
                 if ped["estado"] == "a_enviar":
                     self._enviar(orc, ped)
-                if ped["estado"] == "recebido":
+                if ped["estado"] in ("recebido", "perdido"):
                     self._cortar(orc, ped)  # mesmo depois de parar(): leva segundos e não gasta
-                if ped["estado"] == "perdido":
-                    raise self._erro_perdido()
+                if ped["estado"] == "dispensado" and ped.get("a_confirmar"):
+                    self._confirmar_custo(orc, ped)
             self._concluir(orc)
         except _Parada:
             raise  # no disco segue `gerando`, que a próxima subida retoma
@@ -704,10 +778,13 @@ class Narracao:
                     "der voz, este orçamento será recusado.")
         if p["estado"] == "recebido":
             return ("Já há uma voz paga deste texto que não pôde ser cortada. " +
-                    ("Gerar este orçamento tenta aproveitá-la antes de gastar." if serve else
+                    ("Gerar este orçamento tenta aproveitá-la antes de gastar; se não der para aproveitar, paga de novo."
+                     if serve else
                      "Ela não serve para este pedido, que gasta à parte."))
         if p["estado"] == "perdido":
-            return "Uma voz já paga deste texto se perdeu no servidor. Gerar este orçamento paga de novo."
+            return ("Uma voz já paga deste texto se estragou no servidor. " +
+                    ("Gerar este orçamento tenta usá-la mais uma vez; se não der, paga de novo." if serve else
+                     "Gerar este orçamento paga de novo."))
         recusada = (" A última busca no histórico foi recusada (CHAVE_RECUSADA): a chave não tem essa permissão."
                     if p.get("busca_recusada") else "")
         return (f"Um pedido com este mesmo texto ficou sem resposta e pode ter sido cobrado (até {p['teto']} créditos). " +
@@ -736,11 +813,13 @@ class Narracao:
                 try:
                     if p["estado"] in ("enviado", "incerto"):
                         self._recuperar(outro, p)
-                    if p["estado"] == "recebido":
+                    if p["estado"] in ("recebido", "perdido"):
                         self._cortar(outro, p)
                 except ErroDeJob as e:
-                    if e.codigo == "FFMPEG_FALHOU" and not isinstance(e, _CorteRuim):
-                        raise  # o corte não funciona: gerar agora só pagaria mais uma voz sem corte
+                    # Só estas duas dizem que a voz não vem. No resto (corte sem funcionar, leitura que falhou), pagar
+                    # agora seria pagar outra voz por cima de uma boa.
+                    if e.codigo not in ("VOZ_INCERTA", "TEMPOS_INESPERADOS"):
+                        raise
                     codigo = e.codigo
                 if p["estado"] in ("pago", "dispensado"):
                     if forcado:
@@ -750,15 +829,11 @@ class Narracao:
             if (outro["id"], p["n"]) not in avisados:
                 raise ErroDeJob(codigo, "Um pedido com este mesmo texto já foi ou pode ter sido cobrado e não deu voz, e "
                                         "a estimativa deste orçamento não avisou disso. Estime de novo para decidir.")
-        ruins = [f for f in self._ruins() if f.name not in orc.get("ruins_avisados", [])]
-        for f in ruins:
-            try:
-                cru = f.read_bytes()
-            except OSError:
-                continue
-            if any(c["chave"].encode() in cru for c in cenas):
-                raise ErroDeJob("VOZ_INCERTA", "Um orçamento com este mesmo texto ficou ilegível e pode ter sido "
-                                               "cobrado. Estime de novo para decidir.")
+        if not forcado and all(self._guardada(c["chave"], orc["projeto"], c["id"]) for c in cenas):
+            return
+        if self._ruins_de([c["chave"] for c in cenas], orc.get("ruins_avisados", [])):
+            raise ErroDeJob("VOZ_INCERTA", "Um orçamento que pode ser deste mesmo texto ficou ilegível e pode ter sido "
+                                           "cobrado. Estime de novo para decidir.")
 
     def _herdar(self, orc: dict, ped: dict) -> bool:
         """Dá a `ped` a regravação que outro orçamento pagou e este aproveitou."""
@@ -782,7 +857,8 @@ class Narracao:
             if p["estado"] == "enviado" and self._adotar_bruto(outro, p):
                 continue  # pago e no disco: não é incerto; o próprio orçamento termina
             if p["estado"] in ("enviado", "incerto"):
-                self._registrar(outro, p, "resolvido", 0, False, None)
+                self._registrar(outro, p, "resolvido", p["teto"], True, None)
+                p["a_confirmar"] = True
             outro["escolhas"].update({dele: orc["escolhas"][meu] for dele, meu in zip(p["cenas"], ped["cenas"])})
             p["estado"] = "dispensado"
             self._salvar(outro)
@@ -826,17 +902,20 @@ class Narracao:
 
     def _receber(self, orc: dict, ped: dict, fala: Fala) -> None:
         """Passo 5: a resposta como veio. O JSON vai por último e é ele que diz que o bruto está completo."""
+        self._guardar_bruto(orc, ped, fala)
+        self._adotar_bruto(orc, ped)
+
+    def _guardar_bruto(self, orc: dict, ped: dict, fala: Fala) -> None:
         mp3, dados = self._arquivos_do_bruto(orc, ped)
         _gravar_bytes(mp3, fala.audio)
         _gravar_json(dados, {"alinhamento": fala.alinhamento, "custo": fala.custo, "historico_id": fala.historico_id,
                              "recebido_em": self._agora()})
-        self._adotar_bruto(orc, ped)
 
     def _ler_bruto(self, orc: dict, ped: dict) -> dict | None:
         """Os dados da resposta guardada, ou None se ela não está inteira no disco."""
         mp3, dados = self._arquivos_do_bruto(orc, ped)
         try:
-            d = _ler(dados) if mp3.is_file() else None
+            d = _ler(dados) if _existe(mp3) else None
         except FileNotFoundError:
             return None
         return d if d is not None and {"alinhamento", "custo", "historico_id"} <= d.keys() else None
@@ -873,23 +952,20 @@ class Narracao:
         if all(vozes.values()) and not any(c["forcar"] for c in cenas):
             # A mesma fala já foi gerada por outro orçamento:
             orc["escolhas"].update(vozes)
-            # sai da conta de incertos (decisão do plano): a voz que faltava existe.
-            self._registrar(orc, ped, "resolvido", 0, False, None)
-            ped["estado"] = "dispensado"
+            self._registrar(orc, ped, "resolvido", ped["teto"], True, None)
+            ped["estado"], ped["a_confirmar"] = "dispensado", True
             self._salvar(orc)
             return
         self._procurar(orc, ped)
 
     def _procurar(self, orc: dict, ped: dict) -> None:
         recusada = False
-        usados, conhecidos = self._ids_usados(), self._audios_guardados(orc, ped)
-        desde = int(ped["enviado_em"]) - FOLGA_RELOGIO_S
-        ate = int(ped["enviado_em"]) + TEMPO_DO_PEDIDO_S + FOLGA_RELOGIO_S
+        procura = self._o_que_procurar(orc, ped)
         for tentativa in range(TENTATIVAS_HISTORICO):
             if tentativa and self._parar.wait(ESPERA_HISTORICO_S):
                 raise _Parada
             try:
-                fala = self._buscar_nova(orc, ped, desde, ate, usados, conhecidos)
+                fala = self._buscar_nova(orc, ped, *procura)
             except ErroEleven:
                 recusada = True
                 break
@@ -908,6 +984,27 @@ class Narracao:
             ("Repetir este orçamento procura de novo, sem reenviar este pedido; se a voz aparecer, os que faltam seguem, "
              "dentro do teto aprovado." if faltam else "Repetir este orçamento só procura de novo, não gasta.")))
 
+    def _confirmar_custo(self, orc: dict, ped: dict) -> None:
+        """A voz deste pedido já veio por outro; falta saber se ele foi cobrado. Uma busca só, e sem trocar a voz: se
+        não achar, o teto segue como incerto na conta."""
+        try:
+            fala = self._buscar_nova(orc, ped, *self._o_que_procurar(orc, ped))
+        except ErroEleven:
+            return
+        if fala is None:
+            return
+        self._guardar_bruto(orc, ped, fala)
+        ped["gasto"], ped["gasto_estimado"] = self._custo({"custo": fala.custo}, ped)
+        self._registrar(orc, ped, "pago", ped["gasto"], ped["gasto_estimado"], fala.historico_id)
+        ped["a_confirmar"] = False
+        self._salvar(orc)
+
+    def _o_que_procurar(self, orc: dict, ped: dict) -> tuple[int, int, set[str], set[str]]:
+        """(desde, até, ids já usados, áudios já guardados)."""
+        enviado = int(ped["enviado_em"])
+        return (enviado - FOLGA_RELOGIO_S, enviado + TEMPO_DO_PEDIDO_S + FOLGA_RELOGIO_S, self._ids_usados(),
+                self._audios_guardados(orc, ped))
+
     def _buscar_nova(self, orc: dict, ped: dict, desde: int, ate: int, usados: set[str],
                      conhecidos: set[str]) -> Fala | None:
         """A gravação do histórico que ainda não temos. A resposta normal pode vir sem o id do histórico, então uma
@@ -923,18 +1020,19 @@ class Narracao:
     def _audios_guardados(self, orc: dict, ped: dict) -> set[str]:
         meu = self._arquivos_do_bruto(orc, ped)[0]
         hashes = set()
-        for f in self._bruto.glob("*.mp3"):
+        for f in _listar(self._bruto, "*.mp3"):
             if f != meu:
                 try:
-                    hashes.add(hashlib.sha256(f.read_bytes()).hexdigest())
-                except OSError:
+                    hashes.add(hashlib.sha256(_ler_bytes(f)).hexdigest())
+                except FileNotFoundError:
                     continue
         return hashes
 
     @staticmethod
     def _erro_perdido() -> ErroDeJob:
-        return ErroDeJob("TEMPOS_INESPERADOS", "A voz foi paga, mas o áudio guardado não pode ser usado. Estime de novo: "
-                                               "a estimativa avisa, e gerar paga outra vez.")
+        return ErroDeJob("TEMPOS_INESPERADOS", "A voz foi paga, mas o áudio guardado não pode ser usado. Repetir tenta "
+                                               "usá-lo de novo, sem gastar. Estime de novo para gerar outra voz: a "
+                                               "estimativa avisa, e gerar paga outra vez.")
 
     def _cortar(self, orc: dict, ped: dict) -> None:
         """Passo 6: corta tudo antes de guardar qualquer cena. Se falhar, repetir refaz só isto."""
@@ -947,11 +1045,11 @@ class Narracao:
             except ErroDeJob as e:
                 erro = e
             if erro is not None:
-                if erro.codigo != "FFMPEG_FALHOU" or not _ffmpeg_funciona():
+                # Perdido é só o áudio que não se decodifica, e com o ffmpeg indo bem. Se decodifica e não corta, é
+                # falha do corte: bloqueia e repete, nunca paga outra voz.
+                if (erro.codigo != "FFMPEG_FALHOU" or not _nao_decodifica(self._arquivos_do_bruto(orc, ped)[0])
+                        or not _ffmpeg_funciona()):
                     raise erro
-                # O ffmpeg vai bem. Só é perdido o áudio que nem se decodifica; o resto pode ter sido passageiro.
-                if _rodar_ffmpeg(["-i", str(self._arquivos_do_bruto(orc, ped)[0]), "-f", "null", "-"]) in (0, None):
-                    raise _CorteRuim(erro.codigo, erro.mensagem)
         if feitas is None:
             ped["estado"] = "perdido"
             self._salvar(orc)
@@ -969,7 +1067,6 @@ class Narracao:
         mp3 = self._arquivos_do_bruto(orc, ped)[0]
         cenas = self._cenas_do(orc, ped)
         todas = palavras(alinhamento)
-        feitas = []
         feitas = []
         with tempfile.TemporaryDirectory(prefix="narracao-") as tmp:
             if ped["tipo"] == "tomada":
@@ -1008,8 +1105,17 @@ class Narracao:
         """Na subida, acerta a conta do que uma queda deixou no meio, sem rede e sem gerar nada: o gasto aparece
         mesmo que ninguém repita o orçamento."""
         for sobra in self._raiz.rglob(".*.tmp"):
-            sobra.unlink(missing_ok=True)
-        for orc in self._ler_orcamentos():
+            try:
+                if time.time() - sobra.stat().st_mtime > SOBRA_VELHA_S:  # relógio do disco, não o `agora` injetado
+                    sobra.unlink(missing_ok=True)
+            except OSError:
+                continue
+        # Um arquivo sem leitura agora não desliga a narração: fica como está, e `_somar` o conta como incerto.
+        try:
+            orcs = self._ler_orcamentos(pular_sem_leitura=True)
+        except _Passageiro:
+            orcs = []
+        for orc in orcs:
             try:
                 if orc["estado"] in ("aberto", "pronto"):
                     continue
@@ -1020,5 +1126,5 @@ class Narracao:
                     incerto = any(p["estado"] == "incerto" for p in orc["pedidos"])
                     orc["estado"] = "incerto" if incerto else "falhou"
                     self._salvar(orc)
-            except (OSError, ValueError, KeyError, TypeError) as e:
+            except (ErroDeJob, OSError, ValueError, KeyError, TypeError) as e:
                 log.error("narração: não deu para retomar %s (%s)", orc["id"], type(e).__name__)
