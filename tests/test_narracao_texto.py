@@ -72,7 +72,8 @@ def test_limites():
     assert "30" in erro([Cena(id=f"c{i}", texto="oi") for i in range(31)])
     conferir_cenas([Cena(id=f"c{i}", texto="oi") for i in range(30)])
     for ruim in ("", "A", "a" * 41, "c_1", "c 1", "ç"):
-        assert "id" in erro([Cena(id="c1", texto="oi"), Cena(id=ruim, texto="oi")])
+        msg = erro([Cena(id="c1", texto="oi"), Cena(id=ruim, texto="oi")])
+        assert "id" in msg and "Cena 2" in msg and (ruim == "" or ruim not in msg)
     assert "c1" in erro([Cena(id="c1", texto="oi"), Cena(id="c1", texto="ola")])
     assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="")])
     assert "c2" in erro([Cena(id="c1", texto="oi"), Cena(id="c2", texto="a" * 1001)])
@@ -118,3 +119,33 @@ def test_cortar_e_pausas_de_verdade(tmp_path):
 def test_ffmpeg_com_erro_vira_erro_de_job(tmp_path):
     with pytest.raises(ErroDeJob):
         cortar_mp3(tmp_path / "nao-existe.mp3", tmp_path / "x.mp3", 0, 1)
+
+
+@pytest.mark.parametrize("al", [
+    {"characters": ["a"], "character_start_times_seconds": [0.0]},
+    {"characters": ["a", "b"], "character_start_times_seconds": [0.0], "character_end_times_seconds": [0.1]},
+    {"characters": ["a"], "character_start_times_seconds": [float("nan")], "character_end_times_seconds": [0.1]},
+    {"characters": ["a"], "character_start_times_seconds": [0.0], "character_end_times_seconds": [float("inf")]},
+    {"characters": ["a"], "character_start_times_seconds": ["0"], "character_end_times_seconds": [0.1]},
+    {"characters": ["a"], "character_start_times_seconds": [None], "character_end_times_seconds": [0.1]},
+    {"characters": "a", "character_start_times_seconds": [0.0], "character_end_times_seconds": [0.1]},
+])
+def test_palavras_exige_alinhamento_bem_formado(al):
+    with pytest.raises(ErroDeJob) as e:
+        palavras(al)
+    assert e.value.codigo == "TEMPOS_INESPERADOS"
+
+
+def test_dividir_exige_tempos_coerentes():
+    def tenta(mud, total=TOTAL):
+        todas = [dict(p) for p in palavras(AL)]
+        mud(todas)
+        with pytest.raises(ErroDeJob) as e:
+            dividir(todas, CENAS, total)
+        assert e.value.codigo == "TEMPOS_INESPERADOS"
+
+    tenta(lambda t: t[2].update(inicio=t[1]["inicio"] - 0.5, fim=t[1]["inicio"] - 0.4))  # volta no tempo
+    tenta(lambda t: t[2].update(inicio=t[1]["fim"] - 0.03))  # sobrepõe
+    tenta(lambda t: t[2].update(fim=t[2]["inicio"] - 0.01))  # fim antes do início
+    tenta(lambda t: None, total=TOTAL - 1.0)  # última palavra passa do total
+    dividir(palavras(AL), CENAS, palavras(AL)[-1]["fim"] + 0.01)  # tolerância pequena

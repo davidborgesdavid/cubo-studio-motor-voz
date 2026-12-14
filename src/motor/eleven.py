@@ -5,7 +5,8 @@ exceção encadeada: as mensagens são próprias e os erros saem com `from None`
 """
 import base64
 import logging
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
@@ -18,6 +19,7 @@ BASE = "https://api.elevenlabs.io"
 FUSO = ZoneInfo("America/Sao_Paulo")
 TEMPO_FALAR_S = 180.0
 TEMPO_CURTO_S = 10.0
+_CHAVE_VALIDA = re.compile(r"[\x21-\x7e]+")
 MARCAS_DE_SALDO = ("quota_exceeded", "insufficient_credits")
 
 for _nome in ("httpx", "httpcore"):
@@ -26,8 +28,8 @@ for _nome in ("httpx", "httpcore"):
 
 @dataclass(frozen=True)
 class Fala:
-    audio: bytes
-    alinhamento: dict[str, list]
+    audio: bytes = field(repr=False)
+    alinhamento: dict[str, list] = field(repr=False)
     custo: int | None
     historico_id: str | None
 
@@ -62,68 +64,85 @@ def _erro_de_status(resp: httpx.Response) -> ErroEleven:
         return ErroEleven("SALDO_INSUFICIENTE", "A ElevenLabs recusou por falta de créditos.", "nao")
     if s == 429:
         return ErroEleven("VOZ_OCUPADA", "A ElevenLabs está ocupada; tente de novo.", "nao")
-    if s in (400, 422):
+    if s in (400, 404, 422):
         return ErroEleven("ENTRADA_INVALIDA", "A ElevenLabs recusou o pedido.", "nao")
     return ErroEleven("VOZ_INCERTA", "A resposta da ElevenLabs não veio inteira; pode ter sido cobrado.", "talvez")
 
 
 class Eleven:
     def __init__(self, chave: SecretStr, transporte: httpx.BaseTransport | None = None) -> None:
-        self._chave = chave
+        self._chave = SecretStr(chave.get_secret_value().strip())
         self._transporte = transporte
 
     def __repr__(self) -> str:
         return "Eleven()"
 
-    def _pedir(self, metodo: str, caminho: str, tempo: float, **kw: Any) -> httpx.Response:
-        """Um pedido; devolve a resposta qualquer que seja o status. Falha de rede vira ErroEleven."""
+    def _pedir(self, metodo: str, caminho: str, tempo: float, saldo: bool = False, **kw: Any) -> httpx.Response:
+        """Um pedido; devolve a resposta qualquer que seja o status. Falha de rede vira ErroEleven.
+
+        O erro é levantado fora do `except`, para não guardar a requisição (chave e roteiro) em `__context__`."""
+        chave = self._chave.get_secret_value()
+        if not _CHAVE_VALIDA.fullmatch(chave):
+            raise ErroEleven("CHAVE_RECUSADA", "A chave da ElevenLabs não é válida.", "nao")
+        erro: ErroEleven | None = None
+        resp: httpx.Response | None = None
         try:
             with httpx.Client(transport=self._transporte, trust_env=False, follow_redirects=False,
                               timeout=tempo) as c:
-                return c.request(metodo, BASE + caminho,
-                                 headers={"xi-api-key": self._chave.get_secret_value()}, **kw)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-            raise ErroEleven("VOZ_OCUPADA", "Não deu para conectar à ElevenLabs.", "nao") from None
+                resp = c.request(metodo, BASE + caminho, headers={"xi-api-key": chave}, **kw)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.LocalProtocolError):
+            erro = (ErroEleven("SALDO_INDISPONIVEL", "Não deu para ler o saldo da ElevenLabs.", "nao") if saldo
+                    else ErroEleven("VOZ_OCUPADA", "Não deu para conectar à ElevenLabs.", "nao"))
         except Exception:
-            raise ErroEleven("VOZ_INCERTA", "A conexão com a ElevenLabs caiu depois do envio; "
-                                            "pode ter sido cobrado.", "talvez") from None
+            erro = (ErroEleven("SALDO_INDISPONIVEL", "Não deu para ler o saldo da ElevenLabs.", "nao") if saldo
+                    else ErroEleven("VOZ_INCERTA", "A conexão com a ElevenLabs caiu depois do envio; "
+                                                   "pode ter sido cobrado.", "talvez"))
+        if erro:
+            raise erro from None
+        assert resp is not None
+        return resp
 
     def falar(self, texto: str, voz_id: str, modelo: str) -> Fala:
         resp = self._pedir("POST", f"/v1/text-to-speech/{voz_id}/with-timestamps",
                            TEMPO_FALAR_S, params={"output_format": "mp3_44100_128"},
                            json={"text": texto, "model_id": modelo, "language_code": "pt"})
         if resp.status_code != 200:
-            raise _erro_de_status(resp) from None
+            raise _erro_de_status(resp)
         incerto = ErroEleven("VOZ_INCERTA", "A ElevenLabs respondeu sem áudio ou sem tempos; "
                                             "pode ter sido cobrado.", "talvez")
+        corpo: Any = None
+        audio = b""
         try:
             corpo = resp.json()
             audio = base64.b64decode(corpo.get("audio_base64") or "", validate=True)
-            alinh = corpo.get("alignment")
         except Exception:
-            raise incerto from None
+            corpo = None
+        alinh = corpo.get("alignment") if isinstance(corpo, dict) else None
         if not audio or not isinstance(alinh, dict) or not alinh:
-            raise incerto from None
+            raise incerto
         hid = corpo.get("history_item_id")
         return Fala(audio, alinh, _inteiro(resp.headers.get("character-cost")),
                     hid if isinstance(hid, str) else None)
 
     def saldo(self) -> Saldo:
-        resp = self._pedir("GET", "/v1/user/subscription", TEMPO_CURTO_S)
+        resp = self._pedir("GET", "/v1/user/subscription", TEMPO_CURTO_S, saldo=True)
         if resp.status_code in (401, 403):
-            raise ErroEleven("CHAVE_RECUSADA", "A ElevenLabs recusou a chave ou a permissão.", "nao") from None
+            raise ErroEleven("CHAVE_RECUSADA", "A ElevenLabs recusou a chave ou a permissão.", "nao")
         indisponivel = ErroEleven("SALDO_INDISPONIVEL", "Não deu para ler o saldo da ElevenLabs.", "nao")
-        if resp.status_code != 200:
-            raise indisponivel from None
-        try:
-            d = resp.json()
-            limite = int(d["character_limit"])
-            restante = limite - int(d["character_count"])
-            unix = d.get("next_character_count_reset_unix")
-            renova = datetime.fromtimestamp(int(unix), FUSO).isoformat() if unix else None
-        except Exception:
-            raise indisponivel from None
-        return Saldo(restante, limite, renova)
+        resultado: Saldo | None = None
+        if resp.status_code == 200:
+            try:
+                d = resp.json()
+                limite = int(d["character_limit"])
+                restante = limite - int(d["character_count"])
+                unix = d.get("next_character_count_reset_unix")
+                renova = datetime.fromtimestamp(int(unix), FUSO).isoformat() if unix else None
+                resultado = Saldo(restante, limite, renova)
+            except Exception:
+                resultado = None
+        if resultado is None:
+            raise indisponivel
+        return resultado
 
     def procurar(self, texto: str, voz_id: str, modelo: str, desde: int, usados: set[str]) -> Fala | None:
         """Acha no histórico uma voz já gerada com este texto (depois de uma resposta perdida). Só leitura."""
@@ -137,8 +156,8 @@ class Eleven:
                 hid = item.get("history_item_id")
                 if item.get("text") != texto or not isinstance(hid, str) or hid in usados:
                     continue
-                alinh = item.get("alignments")
-                if not isinstance(alinh, dict) or not alinh:
+                alinh = _alinhamento_do_historico(item.get("alignments"))
+                if alinh is None:
                     continue
                 custo = item["character_count_change_to"] - item["character_count_change_from"]
                 audio = self._pedir("GET", f"/v1/history/{hid}/audio", TEMPO_FALAR_S)
@@ -155,3 +174,16 @@ def _inteiro(valor: str | None) -> int | None:
         return int(valor) if valor is not None else None
     except ValueError:
         return None
+
+
+def _alinhamento_do_historico(alignments: Any) -> dict[str, list] | None:
+    """No histórico: {"alignment": {...}, "normalized_alignment": {...}}, opcional e anulável."""
+    if not isinstance(alignments, dict):
+        return None
+    al = alignments.get("alignment")
+    if not isinstance(al, dict):
+        return None
+    listas = [al.get(k) for k in ("characters", "character_start_times_seconds", "character_end_times_seconds")]
+    if not all(isinstance(x, list) and x for x in listas) or len({len(x) for x in listas}) != 1:
+        return None
+    return al

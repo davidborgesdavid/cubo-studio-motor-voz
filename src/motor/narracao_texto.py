@@ -3,6 +3,7 @@
 Funções puras (fora o ffmpeg). A regra de "palavra falada" é uma só e vale para o texto e para o alinhamento:
 o que está entre colchetes não é falado, e um pedaço sem letra nem número (pontuação solta) não é palavra.
 """
+import math
 import os
 import re
 import subprocess
@@ -52,9 +53,10 @@ def conferir_cenas(cenas: list[Cena]) -> None:
     if not 1 <= len(cenas) <= MAX_CENAS:
         raise ErroDeJob("ENTRADA_INVALIDA", f"Informe de 1 a {MAX_CENAS} cenas (vieram {len(cenas)}).")
     vistos: set[str] = set()
-    for c in cenas:
+    for pos, c in enumerate(cenas, 1):
         if not _ID.fullmatch(c.id):
-            raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": id inválido (a-z, 0-9 e hífen, de 1 a 40).')
+            # cita a posição, nunca o conteúdo do id
+            raise ErroDeJob("ENTRADA_INVALIDA", f"Cena {pos}: id inválido (a-z, 0-9 e hífen, de 1 a 40).")
         if c.id in vistos:
             raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": id repetido.')
         vistos.add(c.id)
@@ -72,8 +74,25 @@ def juntar(cenas: list[Cena]) -> str:
     return " ".join(c.texto for c in cenas)
 
 
+def _numero(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
+
+
+def _conferir_alinhamento(al: dict) -> None:
+    ruim = ErroDeJob("TEMPOS_INESPERADOS", "O alinhamento da voz veio defeituoso.")
+    if not isinstance(al, dict):
+        raise ruim
+    cs, ini, fim = (al.get(k) for k in ("characters", "character_start_times_seconds",
+                                        "character_end_times_seconds"))
+    if not all(isinstance(x, list) for x in (cs, ini, fim)) or not len(cs) == len(ini) == len(fim):
+        raise ruim
+    if not all(isinstance(c, str) for c in cs) or not all(_numero(x) for x in (*ini, *fim)):
+        raise ruim
+
+
 def palavras(alinhamento: dict[str, list]) -> list[dict]:
     """Caracteres e tempos da ElevenLabs -> palavras faladas [{texto, inicio, fim}]."""
+    _conferir_alinhamento(alinhamento)
     saida: list[dict] = []
     atual: dict | None = None
     dentro = False
@@ -98,12 +117,31 @@ def palavras(alinhamento: dict[str, list]) -> list[dict]:
     return [p for p in saida if _FALADA.search(p["texto"])]
 
 
+TOLERANCIA_S = 0.05  # quanto a última palavra pode passar do total
+
+
+def _conferir_tempos(todas: list[dict], total: float) -> None:
+    ruim = ErroDeJob("TEMPOS_INESPERADOS", "Os tempos das palavras da voz não fazem sentido.")
+    if not _numero(total):
+        raise ruim
+    anterior = 0.0
+    for p in todas:
+        if not (_numero(p.get("inicio")) and _numero(p.get("fim"))):
+            raise ruim
+        if p["inicio"] < anterior - 1e-6 or p["fim"] < p["inicio"]:
+            raise ruim
+        anterior = p["fim"]
+    if todas and todas[-1]["fim"] > total + TOLERANCIA_S:
+        raise ruim
+
+
 def dividir(todas: list[dict], cenas: list[Cena], total: float) -> list[tuple[float, float, list[dict]]]:
     """Fatia as palavras por cena, contando as palavras faladas de cada texto, e corta no meio da pausa."""
     contas = [_quantas_palavras(c.texto) for c in cenas]
     if sum(contas) != len(todas):
         raise ErroDeJob("TEMPOS_INESPERADOS",
                         f"A voz veio com {len(todas)} palavras, mas o roteiro tem {sum(contas)}.")
+    _conferir_tempos(todas, total)
     fatias: list[list[dict]] = []
     pos = 0
     for n in contas:

@@ -123,7 +123,7 @@ def test_saldo_erros():
 def _item(id, texto, alinh=True, de=100, ate=137):
     d = {"history_item_id": id, "text": texto, "character_count_change_from": de, "character_count_change_to": ate}
     if alinh:
-        d["alignments"] = ALINH
+        d["alignments"] = {"alignment": ALINH, "normalized_alignment": ALINH}
     return d
 
 
@@ -143,6 +143,20 @@ def test_procurar():
     q = chamadas[0].url.params
     assert (q["voice_id"], q["model_id"], q["source"], q["date_after_unix"]) == ("voz1", "eleven_v3", "TTS", "1700000000")
     assert f == Fala(audio=b"AUDIO", alinhamento=ALINH, custo=37, historico_id="bom")
+    from motor.narracao_texto import palavras
+    assert [p["texto"] for p in palavras(f.alinhamento)] == ["a"]
+    assert "AUDIO" not in repr(f)
+
+
+def test_procurar_alinhamento_defeituoso_nao_serve():
+    ruins = [None, {}, {"alignment": None}, {"alignment": {"characters": ["a"]}},
+             {"alignment": {"characters": ["a"], "character_start_times_seconds": [0.0],
+                            "character_end_times_seconds": []}}, ALINH]
+    for r in ruins:
+        item = _item("x", "oi")
+        item["alignments"] = r
+        h = lambda req, item=item: httpx.Response(200, json={"history": [item]})
+        assert cliente(h).procurar("oi", "v", "m", 0, set()) is None
 
 
 def test_procurar_sem_resultado():
@@ -170,3 +184,58 @@ def test_chave_e_corpo_nunca_aparecem(caplog):
         cliente(cai).falar(TEXTO, "v", "m")
     assert CHAVE not in str(e.value) and repr(e.value.__cause__) == "None"
     assert CHAVE not in caplog.text and "sentinela" not in caplog.text
+
+
+def test_saldo_falha_de_rede_e_indisponivel_sem_cobranca():
+    for exc in (httpx.ReadTimeout("x"), httpx.RemoteProtocolError("x"), httpx.ConnectError("x")):
+        def handler(req, exc=exc):
+            raise exc
+
+        with pytest.raises(ErroEleven) as e:
+            cliente(handler).saldo()
+        assert (e.value.codigo, e.value.cobrado) == ("SALDO_INDISPONIVEL", "nao")
+
+
+def test_erro_nao_guarda_a_requisicao_no_contexto():
+    def cai(req):
+        raise httpx.ReadTimeout(f"{CHAVE} {TEXTO}")
+
+    c = cliente(cai)
+    for chamada in (lambda: c.falar(TEXTO, "v", "m"), c.saldo):
+        with pytest.raises(ErroEleven) as e:
+            chamada()
+        assert e.value.__context__ is None and e.value.__cause__ is None
+    for st in (500, 200):
+        h = lambda req, st=st: httpx.Response(st, json={})
+        with pytest.raises(ErroEleven) as e:
+            cliente(h).falar(TEXTO, "v", "m")
+        assert e.value.__context__ is None
+    h = lambda req: httpx.Response(200, content=b"nada")
+    with pytest.raises(ErroEleven) as e:
+        cliente(h).saldo()
+    assert e.value.__context__ is None
+
+
+def test_chave_com_espaco_e_aparada_e_invalida_nao_e_enviada():
+    vistos = []
+
+    def handler(req):
+        vistos.append(req)
+        return ok()
+
+    Eleven(SecretStr(f"  {CHAVE}\n"), transporte=httpx.MockTransport(handler)).falar("oi", "v", "m")
+    assert vistos[0].headers["xi-api-key"] == CHAVE
+    for ruim in ("", "sk_á", "sk abc", "sk\nabc"):
+        c = Eleven(SecretStr(ruim), transporte=httpx.MockTransport(handler))
+        with pytest.raises(ErroEleven) as e:
+            c.falar("oi", "v", "m")
+        assert (e.value.codigo, e.value.cobrado) == ("CHAVE_RECUSADA", "nao")
+        assert ruim.strip() == "" or ruim.strip() not in str(e.value)
+    assert len(vistos) == 1
+
+
+def test_404_e_entrada_invalida():
+    c = cliente(lambda req: httpx.Response(404, json={}))
+    with pytest.raises(ErroEleven) as e:
+        c.falar("oi", "v", "m")
+    assert (e.value.codigo, e.value.cobrado) == ("ENTRADA_INVALIDA", "nao")
