@@ -1,0 +1,155 @@
+"""Texto da narração: cenas, conferência, tempos por palavra e cortes de áudio.
+
+Funções puras (fora o ffmpeg). A regra de "palavra falada" é uma só e vale para o texto e para o alinhamento:
+o que está entre colchetes não é falado, e um pedaço sem letra nem número (pontuação solta) não é palavra.
+"""
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict
+
+from motor.base import ErroDeJob
+
+MAX_CENAS = 30
+MAX_TEXTO = 1000
+MAX_ROTEIRO = 3000  # o v3 aceita 5.000 por pedido; os anúncios prontos têm de 515 a 1.268
+FFMPEG_TIMEOUT_S = 60
+_ID = re.compile(r"[a-z0-9-]{1,40}")
+_FALADA = re.compile(r"[^\W_]", re.UNICODE)  # letra ou número
+
+
+class Cena(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    id: str
+    texto: str
+
+
+def _sem_marcacao(texto: str) -> str:
+    return re.sub(r"\[[^\]]*\]", "", texto)
+
+
+def _quantas_palavras(texto: str) -> int:
+    return sum(1 for p in _sem_marcacao(texto).split() if _FALADA.search(p))
+
+
+def _colchetes_em_par(texto: str) -> bool:
+    aberto = False
+    for c in texto:
+        if c == "[":
+            if aberto:
+                return False
+            aberto = True
+        elif c == "]":
+            if not aberto:
+                return False
+            aberto = False
+    return not aberto
+
+
+def conferir_cenas(cenas: list[Cena]) -> None:
+    if not 1 <= len(cenas) <= MAX_CENAS:
+        raise ErroDeJob("ENTRADA_INVALIDA", f"Informe de 1 a {MAX_CENAS} cenas (vieram {len(cenas)}).")
+    vistos: set[str] = set()
+    for c in cenas:
+        if not _ID.fullmatch(c.id):
+            raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": id inválido (a-z, 0-9 e hífen, de 1 a 40).')
+        if c.id in vistos:
+            raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": id repetido.')
+        vistos.add(c.id)
+        if not 1 <= len(c.texto) <= MAX_TEXTO:
+            raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": o texto deve ter de 1 a {MAX_TEXTO} caracteres.')
+        if not _colchetes_em_par(c.texto):
+            raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": colchetes sem par ou aninhados.')
+        if _quantas_palavras(c.texto) == 0:
+            raise ErroDeJob("ENTRADA_INVALIDA", f'Cena "{c.id}": não tem nenhuma palavra falada.')
+    if len(juntar(cenas)) > MAX_ROTEIRO:
+        raise ErroDeJob("ENTRADA_INVALIDA", f"O roteiro passa de {MAX_ROTEIRO:,} caracteres.".replace(",", "."))
+
+
+def juntar(cenas: list[Cena]) -> str:
+    return " ".join(c.texto for c in cenas)
+
+
+def palavras(alinhamento: dict[str, list]) -> list[dict]:
+    """Caracteres e tempos da ElevenLabs -> palavras faladas [{texto, inicio, fim}]."""
+    saida: list[dict] = []
+    atual: dict | None = None
+    dentro = False
+    for i, c in enumerate(alinhamento["characters"]):
+        if c == "[":
+            dentro = True
+        if dentro:
+            if c == "]":
+                dentro = False
+            continue
+        if c.isspace():
+            if atual:
+                saida.append(atual)
+            atual = None
+            continue
+        if atual is None:
+            atual = {"texto": "", "inicio": alinhamento["character_start_times_seconds"][i], "fim": 0.0}
+        atual["texto"] += c
+        atual["fim"] = alinhamento["character_end_times_seconds"][i]
+    if atual:
+        saida.append(atual)
+    return [p for p in saida if _FALADA.search(p["texto"])]
+
+
+def dividir(todas: list[dict], cenas: list[Cena], total: float) -> list[tuple[float, float, list[dict]]]:
+    """Fatia as palavras por cena, contando as palavras faladas de cada texto, e corta no meio da pausa."""
+    contas = [_quantas_palavras(c.texto) for c in cenas]
+    if sum(contas) != len(todas):
+        raise ErroDeJob("TEMPOS_INESPERADOS",
+                        f"A voz veio com {len(todas)} palavras, mas o roteiro tem {sum(contas)}.")
+    fatias: list[list[dict]] = []
+    pos = 0
+    for n in contas:
+        fatias.append(todas[pos:pos + n])
+        pos += n
+    cortes = [0.0]
+    for antes, depois in zip(fatias, fatias[1:]):
+        cortes.append((antes[-1]["fim"] + depois[0]["inicio"]) / 2)
+    cortes.append(total)
+    saida = []
+    for i, fatia in enumerate(fatias):
+        a, b = cortes[i], cortes[i + 1]
+        rel = [{"texto": p["texto"], "inicio": round(p["inicio"] - a, 3), "fim": round(p["fim"] - a, 3)}
+               for p in fatia]
+        saida.append((a, b, rel))
+    return saida
+
+
+def _ffmpeg(args: list[str], oque: str) -> None:
+    ambiente = {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")}
+    try:
+        r = subprocess.run(["ffmpeg", "-v", "error", "-y", *args], capture_output=True, text=True,
+                           timeout=FFMPEG_TIMEOUT_S, env=ambiente)
+    except subprocess.TimeoutExpired:
+        raise ErroDeJob("FFMPEG_FALHOU", f"ffmpeg passou do tempo limite ({FFMPEG_TIMEOUT_S} s) ao {oque}.") from None
+    except OSError:
+        raise ErroDeJob("FFMPEG_FALHOU", f"ffmpeg não pôde ser executado ao {oque}.") from None
+    if r.returncode != 0:
+        raise ErroDeJob("FFMPEG_FALHOU", f"ffmpeg falhou ao {oque}.")
+
+
+_SAIDA = ["-c:a", "libmp3lame", "-b:a", "192k"]
+
+
+def cortar_mp3(origem: Path, destino: Path, inicio: float, fim: float) -> None:
+    _ffmpeg(["-i", str(origem), "-ss", f"{inicio:.3f}", "-to", f"{fim:.3f}", *_SAIDA, str(destino)], "cortar o áudio")
+
+
+def por_pausas(origem: Path, destino: Path, entra: float, sai: float) -> None:
+    """Acrescenta silêncio no começo (`entra`) e no fim (`sai`), em segundos."""
+    filtros = []
+    if entra > 0:
+        filtros.append(f"adelay={round(entra * 1000)}:all=1")
+    if sai > 0:
+        filtros.append(f"apad=pad_dur={sai:.3f}")
+    args = ["-i", str(origem)]
+    if filtros:
+        args += ["-af", ",".join(filtros)]
+    _ffmpeg([*args, *_SAIDA, str(destino)], "pôr as pausas")
