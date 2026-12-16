@@ -6,9 +6,10 @@ from pathlib import Path
 import pytest
 
 from motor import narracao as modulo
+from motor.base import ErroDeJob
 from motor.narracao import Narracao
 from motor.narracao_texto import Cena
-from motor.narracao_vozes import ELVIS
+from motor.narracao_vozes import AVISO_OMNIVOICE, ELVIS
 from tests.test_narracao import (C1, C2, C3, ESPERA, INCERTA, ROTEIRO, TODAS, ElevenFalso, Relogio,  # noqa: F401
                                  mp3s, recusa, sem_espera)
 from tests.test_narracao_vozes import BIBLIOTECA, JORNAL_OMNI, JORNALISTA
@@ -193,3 +194,120 @@ def test_lista_de_vozes_por_marca(nar):
     assert [v["voz"] for v in nar.vozes("cubo")["vozes"]] == ["elvis"]
     assert [v["voz"] for v in nar.vozes(None)["vozes"]] == ["elvis"]
     recusa("ENTRADA_INVALIDA", nar.vozes, "Maiuscula")
+
+
+@pytest.mark.parametrize("campo, valor", [("voz_id", 7), ("modelo", None), ("motor", ["x"]), ("voz", 1)])
+def test_orcamento_com_voz_da_cena_corrompida_e_isolado(nar, pasta, campo, valor):
+    orc, _ = fazer(nar)
+    caminho = pasta / "orcamentos" / f"{orc}.json"
+    estragado = json.loads(caminho.read_text())
+    estragado["cenas"][1][campo] = valor
+    caminho.write_text(json.dumps(estragado))
+    recusa("ORCAMENTO_INVALIDO", nar.pacote, "p1", orc)
+    assert not caminho.exists() and caminho.with_name(caminho.name + ".ruim").exists()
+
+
+# --- OmniVoice -------------------------------------------------------------------------------------------------------
+
+class OmniFalso:
+    def __init__(self, mp3s):
+        self.mp3s, self.falas, self.erro = mp3s, [], None
+        self.vozes = [dict(v) for v in BIBLIOTECA]
+
+    def listar(self):
+        if self.erro is not None:
+            raise self.erro
+        return [dict(v) for v in self.vozes]
+
+    def falar(self, voz, cliente, texto, semente, esperar):
+        self.falas.append({"voz": voz, "cliente": cliente, "texto": texto, "semente": semente})
+        return self.mp3s(50 + len(self.falas))
+
+
+@pytest.fixture
+def omni(mp3s):
+    return OmniFalso(mp3s)
+
+
+@pytest.fixture
+def com_omni(nar, omni):
+    nar.ligar_omni(omni)
+    return nar
+
+
+def test_cena_omnivoice_nao_custa_e_sai_sem_tempos(com_omni, eleven, omni):
+    cenas = [TODAS[0], Cena(id="c2", texto=C2, voz=JORNAL_OMNI)]
+    est = com_omni.estimar("p1", cenas, cliente="prospecta")
+    assert est["creditos_max"] == len(C1) and est["pedidos"] == 2
+    c2 = est["cenas"][1]
+    assert (c2["motor"], c2["voz"], c2["creditos_max"]) == ("omnivoice", JORNAL_OMNI, 0)
+    assert c2["duracao_estimada_s"] > 0
+    assert AVISO_OMNIVOICE in est["avisos"]
+    r = com_omni.gerar("p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert r["situacao"] == "pronto" and r["gasto"] == len(C1)
+    assert eleven.faladas == [C1]
+    assert omni.falas == [{"voz": {"nome": "Prospecta - Jornalista", "voz_id": "compartilhadas/prospecta-jornalista",
+                                   "versao": "v1"}, "cliente": "prospecta", "texto": C2, "semente": 0}]
+    pac = {c["id"]: c for c in com_omni.pacote("p1", est["orcamento"], cliente="prospecta")}
+    assert pac["c2"]["palavras"] is None and pac["c2"]["dur"] > 0 and pac["c2"]["mp3"]
+    assert pac["c1"]["palavras"]
+    assert set(pac["c2"]) == {"id", "dur", "texto", "palavras", "arquivo", "mp3"}
+
+
+def test_projeto_todo_omnivoice_nao_le_saldo(com_omni, eleven, omni):
+    est = com_omni.estimar("p1", TODAS, voz=JORNAL_OMNI, cliente="prospecta")
+    assert est["creditos_max"] == 0 and est["saldo"] is None and eleven.leituras_saldo == 0
+    assert est["pedidos"] == 3
+    r = com_omni.gerar("p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert r["situacao"] == "pronto" and r["gasto"] == 0 and eleven.faladas == []
+    assert [f["texto"] for f in omni.falas] == [C1, C2, C3]
+
+
+def test_omnivoice_guardada_nao_fala_de_novo_e_refazer_troca_a_semente(com_omni, omni):
+    cenas = [Cena(id="c1", texto=C1, voz=JORNAL_OMNI)]
+    orc, _ = fazer(com_omni, cenas, cliente="prospecta")
+    antes = com_omni.pacote("p1", orc, cliente="prospecta")[0]["mp3"]
+    est = com_omni.estimar("p1", cenas, cliente="prospecta")
+    assert est["cenas"][0]["situacao"] == "guardada" and est["pedidos"] == 0
+    com_omni.gerar("p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert len(omni.falas) == 1
+    orc2, _ = fazer(com_omni, cenas, cliente="prospecta", refazer=["c1"])
+    assert [f["semente"] for f in omni.falas] == [0, 1]
+    assert com_omni.pacote("p1", orc2, cliente="prospecta")[0]["mp3"] != antes
+
+
+def test_omnivoice_de_outra_marca_e_recusada(com_omni):
+    e = recusa("VOZ_INVALIDA", com_omni.estimar, "p1", TODAS, voz="omnivoice:ornamentare/voz-orna")
+    assert e.vozes == ["elvis", JORNAL_OMNI]
+
+
+def test_omnivoice_fora_do_ar_no_estimar(com_omni, omni):
+    omni.erro = ErroDeJob("OMNIVOICE_INDISPONIVEL", "fora")
+    recusa("OMNIVOICE_INDISPONIVEL", com_omni.estimar, "p1", TODAS, voz=JORNAL_OMNI)
+    assert com_omni.estimar("p1", TODAS)["creditos_max"] == len(ROTEIRO)
+    assert com_omni.vozes("cubo") == {"vozes": [{"voz": "elvis", "nome": "Elvis", "motor": "elevenlabs",
+                                                 "dono": "compartilhadas"}],
+                                      "aviso": "As vozes OmniVoice não responderam agora; a lista mostra só as da "
+                                               "ElevenLabs."}
+
+
+def test_voz_omnivoice_saiu_da_biblioteca_antes_do_gerar(com_omni, omni):
+    est = com_omni.estimar("p1", TODAS, voz=JORNAL_OMNI, cliente="prospecta")
+    omni.vozes = []
+    recusa("VOZ_INVALIDA", com_omni.gerar, "p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert omni.falas == []
+
+
+def test_sem_omnivoice_ligada_a_voz_e_invalida(nar):
+    assert recusa("VOZ_INVALIDA", nar.estimar, "p1", TODAS, voz=JORNAL_OMNI).vozes == ["elvis"]
+
+
+@pytest.mark.parametrize("campo, valor", [("omni_id", 3), ("versao", None)])
+def test_orcamento_omnivoice_com_referencia_corrompida_e_isolado(com_omni, pasta, campo, valor):
+    orc, _ = fazer(com_omni, [Cena(id="c1", texto=C1, voz=JORNAL_OMNI)], cliente="prospecta")
+    caminho = pasta / "orcamentos" / f"{orc}.json"
+    estragado = json.loads(caminho.read_text())
+    estragado["cenas"][0][campo] = valor
+    caminho.write_text(json.dumps(estragado))
+    recusa("ORCAMENTO_INVALIDO", com_omni.pacote, "p1", orc, cliente="prospecta")
+    assert not caminho.exists() and caminho.with_name(caminho.name + ".ruim").exists()

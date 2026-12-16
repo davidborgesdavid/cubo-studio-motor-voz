@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 
 from motor.base import ErroDeJob
-from motor.narracao_texto import Cena, conferir_cenas, cortar_mp3, dividir, juntar, palavras, por_pausas
+from motor.narracao_texto import (Cena, conferir_cenas, cortar_mp3, dividir, duracao_estimada, juntar, palavras,
+                                  por_pausas)
 
 DADOS = json.loads((Path(__file__).parent / "dados" / "alinhamento.json").read_text())
 CENAS = [Cena(id=f"c{i + 1}", texto=t) for i, t in enumerate(DADOS["cenas"])]
@@ -215,3 +216,8 @@ def test_palavra_de_ate_200_caracteres(texto, passa):
     with pytest.raises(ErroDeJob) as e:
         conferir_cenas(cenas)
     assert e.value.codigo == "ENTRADA_INVALIDA" and '"c2"' in e.value.mensagem and "200" in e.value.mensagem
+
+
+def test_duracao_estimada_conta_so_as_palavras_faladas():
+    assert duracao_estimada("Oi gente, tudo bem? [animado]") == 1.6
+    assert duracao_estimada("[pausa]") == 0.0
