@@ -211,13 +211,13 @@ class CadastroVozes:
             if r["slug"] == s:
                 if igual:
                     return r
-                raise ErroDeJob("VOZ_JA_EXISTE", f"Já existe a voz `{s}`; escolha outro nome.")
+                raise ErroDeJob("VOZ_JA_EXISTE", "Já existe uma voz com esse nome; escolha outro nome.")
             if (r["voice_id"], r["modelo"]) == (voice_id, modelo):
-                ja = f"Este voice_id já está cadastrado como `{r['slug']}` (nome: {r['nome']})"
-                if r["dono"] == dono:
-                    raise ErroDeJob("VOZ_JA_EXISTE", f"{ja}. Repetir o pedido com o nome {r['nome']} completa a "
-                                                     "amostra que faltar, sem cadastrar de novo.")
-                raise ErroDeJob("VOZ_JA_EXISTE", f"{ja}, com outro dono ({r['dono']}).")
+                if r["dono"] != dono:  # nada da voz de outra marca volta na mensagem
+                    raise ErroDeJob("VOZ_JA_EXISTE", "Este voice_id já está cadastrado por outra marca.")
+                raise ErroDeJob("VOZ_JA_EXISTE", f"Este voice_id já está cadastrado como `{r['slug']}` (nome: "
+                                                 f"{r['nome']}). Repetir o pedido com o nome {r['nome']} completa "
+                                                 "a amostra que faltar, sem cadastrar de novo.")
         return None
 
     def gravar(self, voice_id: str, nome: str, dono: str, modelo: str, agora: float) -> dict:

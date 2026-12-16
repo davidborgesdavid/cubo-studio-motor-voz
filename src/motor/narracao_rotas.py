@@ -17,16 +17,16 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-from anyio import from_thread, to_thread
+from anyio import to_thread
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from .base import ErroDeJob
 from .eleven import Eleven
-from .narracao import CLIENTE_ANTIGO, Narracao
+from .narracao import CLIENTE_ANTIGO, MSG_OMNI_SO_POR_MARCA, Narracao
 from .narracao_texto import Cena
-from .narracao_vozes import MODELO_PADRAO, VozInvalida, cliente_valido
+from .narracao_vozes import MODELO_PADRAO, PREFIXO_OMNI, VozInvalida, cliente_valido
 
 log = logging.getLogger(__name__)
 
@@ -52,6 +52,9 @@ CODIGOS: dict[str, tuple[int, str]] = {
     "NARRACAO_FALHOU": (500, "talvez"), "ENTRADA_INVALIDA": (400, "nao"), "VOZ_INVALIDA": (422, "nao"),
     "VOZ_JA_EXISTE": (409, "nao"), "OMNIVOICE_INDISPONIVEL": (503, "nao"),
 }
+# Rotas antigas: a central de produção só conhece os códigos de antes; os novos viram o antigo mais próximo.
+CODIGOS_PARA_ANTIGAS = {"VOZ_INVALIDA": "ENTRADA_INVALIDA", "VOZ_JA_EXISTE": "ENTRADA_INVALIDA",
+                        "OMNIVOICE_INDISPONIVEL": "NARRACAO_DESLIGADA"}
 
 
 # --- chaves e pasta ----------------------------------------------------------------------------------------------
@@ -158,8 +161,9 @@ async def _ler_corpo(request: Request) -> bytes | None:
 
 def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motivo_desligada: str | None = None) -> None:
     """Nada da narração bloqueia o laço: as rotas `async def` só fazem trabalho leve nele (chave, corpo até 64 KB) e
-    mandam o resto para uma thread (`executar`); o cadastro de voz (minutos, com a trava do cadastro) é `def` e roda
-    inteiro no threadpool. Todas dividem as mesmas VAGAS."""
+    mandam o resto para uma thread (`executar`, dentro das VAGAS); o cadastro de voz (minutos, com a trava do
+    cadastro) é `def`, roda inteiro no threadpool e não ocupa VAGAS: outro cadastro ao mesmo tempo é recusado na hora
+    pela própria trava. As rotas antigas (cliente None) só devolvem códigos que a central antiga conhece."""
     esperada = chave.get_secret_value().encode()
     sem_chave = (MSG_SEM_CHAVE if motivo_desligada is None else
                  f"A voz da ElevenLabs está desligada neste estúdio: {motivo_desligada}. "
@@ -183,30 +187,34 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
     def ocupada() -> JSONResponse:
         return _erro("VOZ_OCUPADA", "A narração já tem pedidos demais esperando; tente de novo em instantes.")
 
-    def responder(fn: Any, *args: Any) -> JSONResponse:
+    def responder(fn: Any, *args: Any, antiga: bool = False) -> JSONResponse:
         """Numa thread: roda `fn` e traduz o resultado ou o erro."""
         try:
             resultado = fn(*args)
         except ErroDeJob as e:
+            if antiga and e.codigo in CODIGOS_PARA_ANTIGAS:
+                return _erro(CODIGOS_PARA_ANTIGAS[e.codigo], e.mensagem)
             return _erro(e.codigo, e.mensagem, {"vozes": e.vozes} if isinstance(e, VozInvalida) else None)
         except Exception as e:  # noqa: BLE001 - sem detalhe: nada do pedido nem do erro vai para a resposta ou o log
             log.error("Erro inesperado na narração (%s).", type(e).__name__)
             return _erro("NARRACAO_FALHOU", "")
         return JSONResponse(content=resultado)
 
-    async def executar(fn: Any, *args: Any) -> JSONResponse:
+    async def executar(fn: Any, *args: Any, antiga: bool = False) -> JSONResponse:
         try:
             vagas.acquire_nowait()
         except anyio.WouldBlock:
             return ocupada()
         try:
-            return await to_thread.run_sync(responder, fn, *args)
+            return await to_thread.run_sync(functools.partial(responder, fn, *args, antiga=antiga))
         finally:
             vagas.release()
 
-    def com_marca(fn: Any, cliente: str | None) -> Any:
-        """Rota nova passa a marca; a antiga chama como sempre chamou (vale cubo)."""
-        return fn if cliente is None else functools.partial(fn, cliente=cliente)
+    def com_marca(fn: Any, cliente: str | None, **antiga: Any) -> Any:
+        """Rota nova passa a marca; a antiga chama como sempre chamou (vale cubo), mais `antiga` quando há."""
+        if cliente is None:
+            return functools.partial(fn, **antiga) if antiga else fn
+        return functools.partial(fn, cliente=cliente)
 
     async def _estimar(request: Request, cliente: str | None, projeto: str) -> JSONResponse:
         if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
@@ -218,8 +226,11 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
             corpo = CorpoEstimar.model_validate_json(bruto)
         except ValidationError:
             return _invalido()
+        vozes_pedidas = [corpo.voz, *(c.voz or "" for c in corpo.cenas)]
+        if cliente is None and any(v.startswith(PREFIXO_OMNI) for v in vozes_pedidas):
+            return _invalido(MSG_OMNI_SO_POR_MARCA)
         return await executar(com_marca(narracao.estimar, cliente), projeto, corpo.cenas, corpo.voz, corpo.refazer,
-                              corpo.inteira)
+                              corpo.inteira, antiga=cliente is None)
 
     async def _gerar(request: Request, cliente: str | None, projeto: str) -> JSONResponse:
         if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
@@ -231,21 +242,22 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
             corpo = CorpoGerar.model_validate_json(bruto)
         except ValidationError:
             return _invalido()
-        return await executar(com_marca(narracao.gerar, cliente), projeto, corpo.orcamento, corpo.espera_s)
+        return await executar(com_marca(narracao.gerar, cliente, so_elevenlabs=True), projeto, corpo.orcamento,
+                              corpo.espera_s, antiga=cliente is None)
 
     def montar_pacote(cliente: str | None, projeto: str, orcamento: str) -> dict[str, Any]:
-        cenas = com_marca(narracao.pacote, cliente)(projeto, orcamento)
+        cenas = com_marca(narracao.pacote, cliente, so_elevenlabs=True)(projeto, orcamento)
         return {"cenas": [{**c, "mp3": base64.b64encode(c["mp3"]).decode("ascii")} for c in cenas]}
 
     async def _pacote(request: Request, cliente: str | None, projeto: str, orcamento: str) -> JSONResponse:
         if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
             return r
-        return await executar(montar_pacote, cliente, projeto, orcamento)
+        return await executar(montar_pacote, cliente, projeto, orcamento, antiga=cliente is None)
 
     async def _conta(request: Request, cliente: str | None, projeto: str) -> JSONResponse:
         if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
             return r
-        return await executar(com_marca(narracao.conta, cliente), projeto)
+        return await executar(com_marca(narracao.conta, cliente), projeto, antiga=cliente is None)
 
     # --- vozes da narração (antes das de projeto: /narracao/vozes não é projeto) ---
     @app.get("/narracao/vozes")
@@ -271,17 +283,10 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
     @app.post("/narracao/vozes")
     def cadastrar_voz(pedido: Any = Depends(pedido_de_voz)) -> JSONResponse:
         # `def` de propósito: o cadastro (conferência + amostra) pode levar ~190 s com a trava do cadastro na mão.
+        # Fora das VAGAS: um cadastro de cada vez, e o segundo recebe VOZ_OCUPADA na hora (a trava não espera).
         if isinstance(pedido, JSONResponse):
             return pedido
-        vaga = object()
-        try:
-            from_thread.run_sync(vagas.acquire_on_behalf_of_nowait, vaga)
-        except anyio.WouldBlock:
-            return ocupada()
-        try:
-            return responder(narracao.cadastrar_voz, pedido.voice_id, pedido.nome, pedido.dono, pedido.modelo)
-        finally:
-            from_thread.run_sync(vagas.release_on_behalf_of, vaga)
+        return responder(narracao.cadastrar_voz, pedido.voice_id, pedido.nome, pedido.dono, pedido.modelo)
 
     # --- por marca (as da central nova) ---
     @app.post("/narracao/{cliente}/{projeto}/estimar")

@@ -57,6 +57,7 @@ FFMPEG_TIMEOUT_S = 60
 SOBRA_VELHA_S = 600
 _ID_ORCAMENTO = re.compile(r"o_[0-9a-f]{24}")
 _PROJETO = re.compile(r"[a-z0-9][a-z0-9_-]{0,99}")
+MSG_OMNI_SO_POR_MARCA = "Voz OmniVoice só pelas rotas por marca (/narracao/{cliente}/{projeto})."
 CLIENTE_ANTIGO = "cubo"  # antes da marca, tudo era do Cubo: rotas antigas e orçamentos sem `cliente`
 
 
@@ -416,23 +417,32 @@ class Narracao:
     def cadastrar_voz(self, voice_id: str, nome: str, dono: str, modelo: str = MODELO_PADRAO) -> dict:
         """Voz nova da ElevenLabs na lista curada: confere o ID na conta, grava e gera a amostra (gasta créditos).
         Repetir o mesmo pedido é seguro: não cadastra de novo e só gera a amostra se ela ainda falta. A trava do
-        cadastro cobre o ciclo inteiro, para dois pedidos iguais não pagarem duas amostras."""
+        cadastro cobre o ciclo inteiro, para dois pedidos iguais não pagarem duas amostras. Com outro cadastro em
+        andamento (pode levar minutos), recusa na hora com VOZ_OCUPADA em vez de esperar a trava."""
         self._exigir_ligada()
-        with self._cadastro.trava:
-            registro = self._cadastro.achar(voice_id, nome, dono, modelo)
-            if registro is None:
-                try:
-                    existe = self._eleven.conferir_voz(voice_id)
-                except ErroEleven as e:
-                    raise ErroDeJob(e.codigo, e.mensagem) from None
-                if not existe:
-                    raise ErroDeJob("ENTRADA_INVALIDA", "A ElevenLabs não achou este voice_id nesta conta. Adicione a "
-                                                        "voz em My Voices e tente de novo.")
-                registro = self._cadastro.gravar(voice_id, nome, dono, modelo, self._agora())
-            creditos = 0
-            if not self._cadastro.tem_amostra(registro["slug"]):
-                creditos = self._gerar_amostra(registro)
-            return {**self._cadastro.por_slug(registro["slug"]).publica(), "creditos_amostra": creditos}
+        if not self._cadastro.trava.acquire(blocking=False):
+            raise ErroDeJob("VOZ_OCUPADA", "Já há um cadastro de voz em andamento; tente de novo em instantes.")
+        try:
+            return self._cadastrar(voice_id, nome, dono, modelo)
+        finally:
+            self._cadastro.trava.release()
+
+    def _cadastrar(self, voice_id: str, nome: str, dono: str, modelo: str) -> dict:
+        """Com a trava do cadastro na mão."""
+        registro = self._cadastro.achar(voice_id, nome, dono, modelo)
+        if registro is None:
+            try:
+                existe = self._eleven.conferir_voz(voice_id)
+            except ErroEleven as e:
+                raise ErroDeJob(e.codigo, e.mensagem) from None
+            if not existe:
+                raise ErroDeJob("ENTRADA_INVALIDA", "A ElevenLabs não achou este voice_id nesta conta. Adicione a "
+                                                    "voz em My Voices e tente de novo.")
+            registro = self._cadastro.gravar(voice_id, nome, dono, modelo, self._agora())
+        creditos = 0
+        if not self._cadastro.tem_amostra(registro["slug"]):
+            creditos = self._gerar_amostra(registro)
+        return {**self._cadastro.por_slug(registro["slug"]).publica(), "creditos_amostra": creditos}
 
     def _gerar_amostra(self, registro: dict) -> int:
         """Um envio só, sem nova tentativa: repetir o cadastro tenta de novo (no máximo o preço de uma amostra).
@@ -460,10 +470,14 @@ class Narracao:
                                                                            fala.historico_id))
         return creditos
 
-    def gerar(self, projeto: str, orcamento: str, espera_s: float = 0, *, cliente: str = CLIENTE_ANTIGO) -> dict:
+    def gerar(self, projeto: str, orcamento: str, espera_s: float = 0, *, cliente: str = CLIENTE_ANTIGO,
+              so_elevenlabs: bool = False) -> dict:
+        """`so_elevenlabs`: pedido pelas rotas antigas (a central antiga não conhece a OmniVoice)."""
         self._exigir_ligada()
         with self._mutex:
             orc = self._abrir(cliente, projeto, orcamento)
+            if so_elevenlabs:
+                self._recusar_omni(orc)
             execucao = self._execucoes.get(orcamento)
             if execucao is None and orc["estado"] != "pronto":
                 # `falhou` sem nada pago nem incerto é como `aberto`: a estimativa envelheceu do mesmo jeito.
@@ -505,8 +519,11 @@ class Narracao:
             del self._execucoes[orcamento]
         raise ErroDeJob("NARRACAO_FALHOU", "Não deu para começar a geração agora. Nada foi enviado; tente de novo.")
 
-    def pacote(self, projeto: str, orcamento: str, *, cliente: str = CLIENTE_ANTIGO) -> list[dict]:
+    def pacote(self, projeto: str, orcamento: str, *, cliente: str = CLIENTE_ANTIGO,
+               so_elevenlabs: bool = False) -> list[dict]:
         orc = self._abrir(cliente, projeto, orcamento)
+        if so_elevenlabs:
+            self._recusar_omni(orc)
         if orc["estado"] != "pronto":
             raise ErroDeJob("ORCAMENTO_INVALIDO", "A voz deste orçamento ainda não está pronta.")
         saida = []
@@ -530,6 +547,11 @@ class Narracao:
         return {"gasto_no_projeto": gasto, "gasto_incerto": incerto + resolvido, "saldo": self._saldo_ou_nada()}
 
     # --- orçamento ---------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _recusar_omni(orc: dict) -> None:
+        if any(c.get("motor") == OMNIVOICE for c in orc["cenas"]):
+            raise ErroDeJob("ENTRADA_INVALIDA", MSG_OMNI_SO_POR_MARCA)
 
     def _exigir_ligada(self) -> None:
         if self._eleven is None:
@@ -1072,8 +1094,9 @@ class Narracao:
         atual = next((vz for vz in map(da_biblioteca, biblioteca[0])
                       if vz is not None and vz.omni_id == c["omni_id"] and permitida(vz, cliente)), None)
         if atual is None:
-            raise ErroDeJob("VOZ_INVALIDA", f'A voz OmniVoice da cena "{c["id"]}" não está mais disponível para esta '
-                                            "marca. Estime de novo.")
+            posicao = next(i for i, x in enumerate(orc["cenas"], 1) if x["id"] == c["id"])
+            raise ErroDeJob("VOZ_INVALIDA", f"A voz OmniVoice da cena {posicao} do roteiro não está mais disponível "
+                                            "para esta marca. Estime de novo.")
         # Refazer pede outra semente: a mesma daria o mesmo áudio.
         semente = len(self._indice(c["chave"])["versoes"]) if c["forcar"] else 0
         self._passar()
