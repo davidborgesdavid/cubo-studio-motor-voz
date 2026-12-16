@@ -1043,3 +1043,52 @@ def test_cadastro_nao_ocupa_as_vagas_da_narracao(motor, raiz, tmp_path):
             await asyncio.gather(cadastro, *tarefas)
 
     asyncio.run(cenario())
+
+
+# Tabela da central de produção (antes da marca): HTTP e cobrado de cada código, como ela conhece.
+TABELA_DA_CENTRAL_ANTIGA = [
+    ("ORCAMENTO_INVALIDO", 404, "nao"), ("SALDO_INSUFICIENTE", 402, "nao"), ("SALDO_INDISPONIVEL", 502, "nao"),
+    ("CHAVE_RECUSADA", 502, "nao"), ("VOZ_OCUPADA", 429, "nao"), ("VOZ_INCERTA", 502, "talvez"),
+    ("TEMPOS_INESPERADOS", 502, "sim"), ("FFMPEG_FALHOU", 502, "sim"), ("NARRACAO_FALHOU", 500, "talvez"),
+    ("ENTRADA_INVALIDA", 400, "nao"), ("NARRACAO_DESLIGADA", 503, "nao"),
+]
+
+
+def test_codigos_novos_todos_tem_traducao_para_as_antigas():
+    from motor.narracao_rotas import CODIGOS, CODIGOS_PARA_ANTIGAS
+    assert {c for c, _, _ in TABELA_DA_CENTRAL_ANTIGA} == CODIGOS_DA_CENTRAL_ANTIGA
+    assert set(CODIGOS) - set(CODIGOS_PARA_ANTIGAS) == CODIGOS_DA_CENTRAL_ANTIGA
+    assert set(CODIGOS_PARA_ANTIGAS.values()) <= CODIGOS_DA_CENTRAL_ANTIGA
+
+
+def _quebrada(codigo):
+    class Quebrada:
+        ligada = True
+        gerando = False
+
+        def parar(self):
+            pass
+
+        def conta(self, projeto, **kw):
+            raise ErroDeJob(codigo, "mensagem do erro")
+    return Quebrada()
+
+
+@pytest.mark.parametrize("codigo,http,cobrado", TABELA_DA_CENTRAL_ANTIGA)
+def test_tabela_de_codigos_nas_rotas_antigas(motor, raiz, tmp_path, codigo, http, cobrado):
+    with TestClient(montar(motor, tmp_path, _quebrada(codigo))) as c:
+        r = c.get("/narracao/p1", headers=H)
+    assert (r.status_code, r.json()["codigo"], r.json()["cobrado"]) == (http, codigo, cobrado)
+    assert set(r.json()) == {"codigo", "mensagem", "cobrado"}
+
+
+def test_codigo_sem_equivalente_antigo_falha_fechado_nas_rotas_antigas(motor, raiz, tmp_path, monkeypatch):
+    """Código novo que alguém esqueça de traduzir: a rota antiga responde NARRACAO_FALHOU, nunca o código novo."""
+    from motor import narracao_rotas
+    monkeypatch.setitem(narracao_rotas.CODIGOS, "CODIGO_FUTURO", (418, "nao"))
+    with TestClient(montar(motor, tmp_path, _quebrada("CODIGO_FUTURO"))) as c:
+        antiga = c.get("/narracao/p1", headers=H)
+        marca = c.get("/narracao/cubo/p1", headers=H)
+    assert (antiga.status_code, antiga.json()["codigo"], antiga.json()["cobrado"]) == (500, "NARRACAO_FALHOU", "talvez")
+    assert "mensagem do erro" not in antiga.text
+    assert (marca.status_code, marca.json()["codigo"]) == (418, "CODIGO_FUTURO")
