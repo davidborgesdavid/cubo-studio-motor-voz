@@ -208,7 +208,8 @@ def test_falar_rodando_nao_bloqueia_narracao(cliente, raiz, motor):
     ("ORCAMENTO_INVALIDO", 404, "nao"), ("SALDO_INSUFICIENTE", 402, "nao"), ("SALDO_INDISPONIVEL", 502, "nao"),
     ("CHAVE_RECUSADA", 502, "nao"), ("VOZ_OCUPADA", 429, "nao"), ("VOZ_INCERTA", 502, "talvez"),
     ("TEMPOS_INESPERADOS", 502, "sim"), ("FFMPEG_FALHOU", 502, "sim"), ("NARRACAO_FALHOU", 500, "talvez"),
-    ("ENTRADA_INVALIDA", 400, "nao"), ("NARRACAO_DESLIGADA", 503, "nao"),
+    ("ENTRADA_INVALIDA", 400, "nao"), ("NARRACAO_DESLIGADA", 503, "nao"), ("VOZ_INVALIDA", 422, "nao"),
+    ("VOZ_JA_EXISTE", 409, "nao"), ("OMNIVOICE_INDISPONIVEL", 503, "nao"),
 ])
 def test_tabela_de_codigos(motor, raiz, tmp_path, codigo, http, cobrado):
     class Quebrada:
@@ -788,3 +789,45 @@ def test_uvicorn_recebe_o_sinal_mesmo_se_a_thread_falhar(sinais, monkeypatch):
     with pytest.raises(RuntimeError):
         signal.raise_signal(signal.SIGTERM)
     assert vistos == [signal.SIGTERM] and parada.desde is not None
+
+
+# --- por marca --------------------------------------------------------------------------------------------------------
+
+ROTAS_MARCA = [("post", "/narracao/prospecta/p1/estimar", {"cenas": CENAS}),
+               ("post", "/narracao/prospecta/p1/gerar", {"orcamento": "o_x"}),
+               ("get", "/narracao/prospecta/p1/pacote/o_x", None), ("get", "/narracao/prospecta/p1", None)]
+
+
+@pytest.mark.parametrize("metodo,url,corpo", ROTAS_MARCA)
+def test_rotas_por_marca_pedem_a_chave(cliente, metodo, url, corpo):
+    r = getattr(cliente, metodo)(url, headers={}, **({"json": corpo} if corpo else {}))
+    assert r.status_code == 401
+
+
+def test_ciclo_por_marca_nao_mistura_com_o_cubo(cliente):
+    e = cliente.post("/narracao/prospecta/p1/estimar", headers=H, json={"cenas": CENAS})
+    assert e.status_code == 200
+    orc = e.json()["orcamento"]
+    g = cliente.post("/narracao/prospecta/p1/gerar", headers=H, json={"orcamento": orc, "espera_s": 30})
+    assert g.status_code == 200 and g.json()["situacao"] == "pronto"
+    assert cliente.get(f"/narracao/prospecta/p1/pacote/{orc}", headers=H).status_code == 200
+    assert cliente.get(f"/narracao/p1/pacote/{orc}", headers=H).status_code == 404
+    assert cliente.get("/narracao/prospecta/p1", headers=H).json()["gasto_no_projeto"] > 0
+    assert cliente.get("/narracao/p1", headers=H).json()["gasto_no_projeto"] == 0
+    assert cliente.get("/narracao/cubo/p1", headers=H).json() == cliente.get("/narracao/p1", headers=H).json()
+
+
+@pytest.mark.parametrize("marca", ["Maiuscula" + MARCA, "-x", "vozes", "a.b" + MARCA])
+def test_marca_invalida(cliente, marca):
+    r = cliente.get(f"/narracao/{marca}/p1", headers=H)
+    assert r.status_code == 400 and r.json()["codigo"] == "ENTRADA_INVALIDA" and MARCA not in r.text
+
+
+def test_voz_de_outra_marca_vem_com_a_lista(cliente):
+    r = cliente.post("/narracao/prospecta/p1/estimar", headers=H,
+                     json={"cenas": CENAS, "voz": "omnivoice:ornamentare/voz-orna"})
+    assert r.status_code == 422
+    assert r.json() == {"codigo": "VOZ_INVALIDA", "mensagem": "Voz inválida para esta marca. Válidas: elvis.",
+                        "cobrado": "nao", "vozes": ["elvis"]}
+    r = cliente.post("/narracao/prospecta/p1/estimar", headers=H, json={"cenas": [{**CENAS[0], "voz": "thalita"}]})
+    assert r.status_code == 422 and r.json()["vozes"] == ["elvis"]
