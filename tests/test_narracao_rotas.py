@@ -23,6 +23,7 @@ from motor.contrato import Capacidade
 from motor.eleven import Eleven
 from motor.narracao import Narracao
 from motor.narracao_rotas import abrir_narracao, ler_chaves
+from motor.narracao_vozes import FRASE_AMOSTRA
 from motor.testes import esperar_status, preparar_job
 
 CENTRAL = "c" * 40
@@ -76,6 +77,9 @@ class ElevenFalso:
 
     def procurar(self, *a, **kw):
         return None
+
+    def conferir_voz(self, voz_id):
+        return voz_id != "NaoExiste12345678901"
 
 
 @pytest.fixture(autouse=True)
@@ -831,3 +835,89 @@ def test_voz_de_outra_marca_vem_com_a_lista(cliente):
                         "cobrado": "nao", "vozes": ["elvis"]}
     r = cliente.post("/narracao/prospecta/p1/estimar", headers=H, json={"cenas": [{**CENAS[0], "voz": "thalita"}]})
     assert r.status_code == 422 and r.json()["vozes"] == ["elvis"]
+
+
+# --- vozes da narração --------------------------------------------------------------------------------------------------
+
+NOVA = {"voice_id": "LocutorNovo123456789", "nome": "Locutor Novo", "dono": "prospecta"}
+
+
+def test_vozes_por_marca(cliente):
+    r = cliente.get("/narracao/vozes?cliente=prospecta", headers=H)
+    assert r.status_code == 200
+    assert r.json() == {"vozes": [{"voz": "elvis", "nome": "Elvis", "motor": "elevenlabs", "dono": "compartilhadas"}]}
+    assert cliente.get("/narracao/vozes", headers=H).status_code == 200
+
+
+def test_cadastrar_voz_e_listar(cliente):
+    r = cliente.post("/narracao/vozes", headers=H, json=NOVA)
+    assert r.status_code == 200
+    assert r.json() == {"voz": "locutor-novo", "nome": "Locutor Novo", "motor": "elevenlabs", "dono": "prospecta",
+                        "amostra_url": "narracao/amostras/locutor-novo.mp3", "creditos_amostra": len(FRASE_AMOSTRA)}
+    assert cliente.post("/narracao/vozes", headers=H, json=NOVA).json()["creditos_amostra"] == 0
+    marca = [v["voz"] for v in cliente.get("/narracao/vozes?cliente=prospecta", headers=H).json()["vozes"]]
+    cubo = [v["voz"] for v in cliente.get("/narracao/vozes?cliente=cubo", headers=H).json()["vozes"]]
+    assert marca == ["elvis", "locutor-novo"] and cubo == ["elvis"]
+    e = cliente.post("/narracao/prospecta/p1/estimar", headers=H, json={"cenas": CENAS, "voz": "locutor-novo"})
+    assert e.status_code == 200
+
+
+def test_cadastrar_recusas(cliente):
+    r = cliente.post("/narracao/vozes", headers=H, json={**NOVA, "voice_id": "NaoExiste12345678901"})
+    assert r.status_code == 400 and r.json()["codigo"] == "ENTRADA_INVALIDA" and r.json()["cobrado"] == "nao"
+    assert cliente.post("/narracao/vozes", headers=H, json=NOVA).status_code == 200
+    r = cliente.post("/narracao/vozes", headers=H, json={**NOVA, "voice_id": "OutraVoz12345678901"})
+    assert r.status_code == 409 and r.json()["codigo"] == "VOZ_JA_EXISTE"
+    assert cliente.post("/narracao/vozes", headers=H, json={**NOVA, "extra": 1}).status_code == 400
+    assert cliente.post("/narracao/vozes", headers={}, json=NOVA).status_code == 401
+    assert cliente.get("/narracao/vozes", headers={}).status_code == 401
+    assert cliente.get("/narracao/vozes?cliente=Maiuscula", headers=H).status_code == 400
+
+
+def test_cadastrar_voz_e_def_sincrona(cliente):
+    """O cadastro segura a trava por até ~190 s: a rota roda no threadpool, nunca como corrotina no laço."""
+    import inspect
+    rotas = [r for r in cliente.app.routes if getattr(r, "path", None) == "/narracao/vozes"
+             and "POST" in getattr(r, "methods", set())]
+    assert len(rotas) == 1 and not inspect.iscoroutinefunction(rotas[0].endpoint)
+
+
+def test_cadastro_demorado_nao_trava_o_servico(motor, raiz, tmp_path, mp3_6s):
+    """Com a amostra presa na ElevenLabs (trava do cadastro na mão), a lista, a estimativa, a conta e o health
+    respondem; quando a amostra chega, o cadastro termina."""
+    import asyncio
+
+    class ElevenLenta(ElevenFalso):
+        def __init__(self, mp3):
+            super().__init__(mp3)
+            self.falando, self.solta = threading.Event(), threading.Event()
+
+        def falar(self, texto, voz_id, modelo):
+            self.falando.set()
+            self.solta.wait(120)
+            return super().falar(texto, voz_id, modelo)
+
+    eleven = ElevenLenta(mp3_6s)
+    app = montar(motor, tmp_path, Narracao(eleven, tmp_path / "narracao"))
+
+    async def cenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            cadastro = asyncio.create_task(c.post("/narracao/vozes", headers=H, json=NOVA))
+            for _ in range(600):
+                if eleven.falando.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            assert eleven.falando.is_set()
+            try:
+                pedidos = [c.get("/health"), c.get("/narracao/vozes?cliente=prospecta", headers=H),
+                           c.post("/narracao/prospecta/p1/estimar", headers=H, json={"cenas": CENAS}),
+                           c.get("/narracao/p1", headers=H)]
+                respostas = await asyncio.wait_for(asyncio.gather(*pedidos), 20)
+                assert [r.status_code for r in respostas] == [200] * 4
+                assert not cadastro.done()
+            finally:
+                eleven.solta.set()
+            r = await asyncio.wait_for(cadastro, 30)
+            assert r.status_code == 200 and r.json()["creditos_amostra"] == len(FRASE_AMOSTRA)
+
+    asyncio.run(cenario())
