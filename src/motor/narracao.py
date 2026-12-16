@@ -35,8 +35,11 @@ from typing import Any
 
 from motor.base import ErroDeJob
 from motor.eleven import FUSO, Eleven, ErroEleven, Fala, Saldo
-from motor.narracao_texto import Cena, conferir_cenas, cortar_mp3, dividir, juntar, palavras, por_pausas
-from motor.narracao_vozes import ELEVEN, CadastroVozes, VozNarracao, cliente_valido
+from motor.narracao_omni import VozesOmni
+from motor.narracao_texto import (Cena, conferir_cenas, cortar_mp3, dividir, duracao_estimada, juntar, palavras,
+                                  por_pausas)
+from motor.narracao_vozes import (AVISO_OMNIVOICE, COMPARTILHADAS, ELEVEN, OMNIVOICE, CadastroVozes, VozNarracao,
+                                  cliente_valido)
 
 log = logging.getLogger(__name__)
 
@@ -170,13 +173,24 @@ def _isolar(caminho: Path) -> None:
         log.error("narração: %s está ilegível e não deu para isolar (%s)", caminho.stem, type(e).__name__)
 
 
+def _voz_da_cena_boa(c: dict) -> bool:
+    """A voz guardada na cena (orçamento de antes da voz por cena não tem): o que existe é texto, e a cena OmniVoice
+    traz a referência que gera a fala."""
+    if not all(isinstance(c[k], str) for k in ("voz", "motor", "voz_id", "modelo", "omni_id", "versao") if k in c):
+        return False
+    return c.get("motor") != OMNIVOICE or ("omni_id" in c and "versao" in c)
+
+
 def _orcamento_bom(orc: dict | None, nome: str) -> bool:
     try:
-        ids = {c["id"] for c in orc["cenas"] if c["chave"] and c["texto"] and c["forcar"] in (True, False)}
+        ids = {c["id"] for c in orc["cenas"]
+               if c["chave"] and c["texto"] and c["forcar"] in (True, False) and _voz_da_cena_boa(c)}
         return (orc["id"] == nome and isinstance(orc["criado_em"], (int, float)) and isinstance(orc["escolhas"], dict)
+                and len(ids) == len(orc["cenas"])
                 and all(isinstance(orc[k], str) for k in ("projeto", "estado", "voz_id", "modelo"))
                 and cliente_valido(orc.get("cliente", CLIENTE_ANTIGO))
-                and all(p["estado"] and p["n"] and p["texto"] and p["teto"] and set(p["cenas"]) <= ids
+                and all(p["estado"] and p["n"] and p["texto"] and (p["teto"] or p.get("tipo") == "omni")
+                        and set(p["cenas"]) <= ids
                         and "enviado_em" in p and "gasto" in p for p in orc["pedidos"]))
     except (KeyError, TypeError):
         return False
@@ -248,7 +262,7 @@ class Narracao:
             pasta / n for n in ("orcamentos", "bruto", "vozes", "gastos"))
         self._cadastro = CadastroVozes(pasta, gravar_json=_gravar_json, gravar_bytes=_gravar_bytes,
                                        acrescentar=_acrescentar)
-        self._omni = None  # vozes OmniVoice (`ligar_omni`); sem elas, só as da ElevenLabs
+        self._omni: VozesOmni | None = None  # vozes OmniVoice (`ligar_omni`); sem elas, só as da ElevenLabs
         self._trava = threading.Lock()  # uma geração por vez, no processo inteiro
         self._mutex = threading.Lock()  # a lista de execuções e o sinal de parada
         self._parar = threading.Event()
@@ -283,6 +297,10 @@ class Narracao:
             self._parar.set()
             for e in self._execucoes.values():
                 e.acordar.set()
+
+    def ligar_omni(self, omni: VozesOmni) -> None:
+        """Liga as vozes OmniVoice (o servidor passa o `falar` do motor). Antes disso, só ElevenLabs."""
+        self._omni = omni
 
     def _passar(self) -> None:
         with self._mutex:
@@ -331,6 +349,7 @@ class Narracao:
         else:
             pedidos = self._pedidos_por_cena(faltam)
         principal = vozes[voz]
+        # voz_id/modelo do topo são só reserva para cenas de orçamentos antigos sem voz própria (`_voz_de`).
         orc = {"id": f"o_{secrets.token_hex(12)}", "cliente": cliente, "projeto": projeto, "criado_em": self._agora(),
                "estado": "aberto", "erro": None, "voz": voz, "voz_id": principal.voz_id, "modelo": principal.modelo,
                "inteira": inteira, "cenas": itens, "pedidos": pedidos, "escolhas": {}, "resultado": None,
@@ -359,11 +378,14 @@ class Narracao:
                 avisos.append("Não deu para ler o saldo da ElevenLabs agora.")
         if saldo and teto > saldo.restante:
             avisos.append(f"O saldo ({saldo.restante}) não cobre o teto deste orçamento ({teto}).")
+        if any(i["motor"] == OMNIVOICE for i in itens):
+            avisos.append(AVISO_OMNIVOICE)
         self._salvar(orc)
         avisos = list(dict.fromkeys(avisos))
         return {"orcamento": orc["id"], "creditos_max": teto,
                 "cenas": [{"id": i["id"], "caracteres": len(i["texto"]), "situacao": i["situacao"],
-                           "creditos_max": i["creditos_max"], "voz": i["voz"], "motor": i["motor"]} for i in itens],
+                           "creditos_max": i["creditos_max"], "voz": i["voz"], "motor": i["motor"],
+                           "duracao_estimada_s": duracao_estimada(i["texto"])} for i in itens],
                 "pedidos": len(pedidos), "saldo": self._saldo_dict(saldo),
                 "saldo_depois_min": saldo.restante - teto if saldo else None,
                 "gasto_no_projeto": gasto, "avisos": avisos}
@@ -537,17 +559,23 @@ class Narracao:
 
     @staticmethod
     def _pedido(n: int, tipo: str, cenas: list[dict], texto: str) -> dict:
-        return {"n": n, "tipo": tipo, "cenas": [c["id"] for c in cenas], "texto": texto, "teto": len(texto),
+        """`omni` não custa crédito: teto 0, e `gasto` fica None para sempre."""
+        return {"n": n, "tipo": tipo, "cenas": [c["id"] for c in cenas], "texto": texto,
+                "teto": 0 if tipo == "omni" else len(texto),
                 "estado": "a_enviar", "enviado_em": None, "gasto": None, "gasto_estimado": False}
 
     def _pedidos_por_cena(self, faltam: list[dict]) -> list[dict]:
-        """Um pedido por texto: duas cenas com a mesma fala dividem a mesma voz."""
+        """Um pedido por texto e voz: duas cenas com a mesma fala na mesma voz dividem a mesma voz guardada."""
         por_chave: dict[str, list[dict]] = {}
         for c in faltam:
             por_chave.setdefault(c["chave"], []).append(c)
-        for grupo in por_chave.values():
-            grupo[0]["creditos_max"] = len(grupo[0]["texto"])
-        return [self._pedido(n, "cena", g, g[0]["texto"]) for n, g in enumerate(por_chave.values(), 1)]
+        pedidos = []
+        for n, grupo in enumerate(por_chave.values(), 1):
+            omni = grupo[0].get("motor") == OMNIVOICE
+            if not omni:
+                grupo[0]["creditos_max"] = len(grupo[0]["texto"])
+            pedidos.append(self._pedido(n, "omni" if omni else "cena", grupo, grupo[0]["texto"]))
+        return pedidos
 
     @staticmethod
     def _cenas_do(orc: dict, ped: dict) -> list[dict]:
@@ -628,7 +656,7 @@ class Narracao:
         qual = f' da cena "{cena}"' if cena else ""
         return ErroDeJob("ORCAMENTO_INVALIDO", f"A voz guardada{qual} não está mais aqui. Estime de novo.")
 
-    def _guardar_voz(self, chave: str, mp3: bytes, dur: float, tempos: list[dict], texto: str) -> str:
+    def _guardar_voz(self, chave: str, mp3: bytes, dur: float, tempos: list[dict] | None, texto: str) -> str:
         pasta = self._vozes / chave
         if not pasta.exists():
             pasta.mkdir()
@@ -778,6 +806,10 @@ class Narracao:
             self._salvar(orc)
             self._replanejar(orc)
             for ped in orc["pedidos"]:
+                if ped["tipo"] == "omni":
+                    if ped["estado"] == "a_enviar":
+                        self._gerar_omni(orc, ped)
+                    continue
                 if ped["estado"] in ("enviado", "incerto"):
                     self._recuperar(orc, ped)
                 if ped["estado"] == "a_enviar":
@@ -804,7 +836,7 @@ class Narracao:
     def _replanejar(self, orc: dict) -> None:
         """Passo 1: o que apareceu em `vozes/` desde a estimativa não se gera."""
         for ped in orc["pedidos"]:
-            if ped["estado"] == "a_enviar":
+            if ped["estado"] == "a_enviar" and ped["tipo"] != "omni":  # OmniVoice não paga: não há pendente
                 self._aproveitar_pendentes(orc, ped)
         prontas = {c["id"]: v for c in orc["cenas"] if not c["forcar"]
                    and (v := self._guardada(c["chave"], self._dono_de(orc), c["id"]))}
@@ -978,6 +1010,38 @@ class Narracao:
             self._recuperar(orc, ped)
         finally:
             self._esquecer_saldo()
+
+    def _gerar_omni(self, orc: dict, ped: dict) -> None:
+        """Cena OmniVoice: não gasta crédito. A fala sai pelo `falar` do motor e fica guardada como as pagas, mas sem
+        tempos: quem alinha palavra a palavra é a central (motor de transcrição)."""
+        if self._omni is None:
+            raise ErroDeJob("OMNIVOICE_INDISPONIVEL", "As vozes OmniVoice não estão ligadas neste motor.")
+        cenas = self._cenas_do(orc, ped)
+        c, cliente = cenas[0], self._cliente_de(orc)
+        atual = next((v for v in self._omni.listar() if v.get("voz_id") == c["omni_id"]
+                      and v.get("cliente", COMPARTILHADAS) in (COMPARTILHADAS, cliente)), None)
+        if atual is None:
+            raise ErroDeJob("VOZ_INVALIDA", f'A voz OmniVoice da cena "{c["id"]}" não está mais disponível para esta '
+                                            "marca. Estime de novo.")
+        # Refazer pede outra semente: a mesma daria o mesmo áudio.
+        semente = len(self._indice(c["chave"])["versoes"]) if c["forcar"] else 0
+        self._passar()
+        mp3 = self._omni.falar({"nome": atual["nome"], "voz_id": c["omni_id"], "versao": c["versao"]}, cliente,
+                               ped["texto"], semente, self._esperar)
+        with tempfile.TemporaryDirectory(prefix="narracao-") as tmp:
+            alvo = Path(tmp) / "omni.mp3"
+            alvo.write_bytes(mp3)
+            dur = _duracao(alvo)
+        versao = self._guardar_voz(c["chave"], mp3, dur, None, ped["texto"])
+        for cena in cenas:
+            orc["escolhas"][cena["id"]] = versao
+        ped["estado"] = "pago"  # pronta e guardada; `gasto` fica None: não custou crédito
+        self._salvar(orc)
+
+    def _esperar(self, segundos: float) -> None:
+        """Espera de quem aguarda a vez (fala OmniVoice): `parar()` interrompe."""
+        if self._parar.wait(segundos):
+            raise _Parada
 
     def _arquivos_do_bruto(self, orc: dict, ped: dict) -> tuple[Path, Path]:
         nome = f"{orc['id']}-{ped['n']}"

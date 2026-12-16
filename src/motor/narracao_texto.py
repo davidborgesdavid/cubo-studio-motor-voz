@@ -17,6 +17,7 @@ MAX_CENAS = 30
 MAX_TEXTO = 1000
 MAX_PALAVRA = 200
 MAX_ROTEIRO = 3000  # o v3 aceita 5.000 por pedido; os anúncios prontos têm de 515 a 1.268
+PALAVRAS_POR_S = 2.5  # ritmo de locução de anúncio; só para a estimativa (a duração real vem do áudio)
 FFMPEG_TIMEOUT_S = 60
 _ID = re.compile(r"[a-z0-9-]{1,40}")
 _FALADA = re.compile(r"[^\W_]", re.UNICODE)  # letra ou número
@@ -81,6 +82,11 @@ def conferir_cenas(cenas: list[Cena]) -> None:
 
 def juntar(cenas: list[Cena]) -> str:
     return " ".join(c.texto for c in cenas)
+
+
+def duracao_estimada(texto: str) -> float:
+    """Segundos de fala estimados pelo número de palavras faladas (o que está entre colchetes não conta)."""
+    return round(_quantas_palavras(texto) / PALAVRAS_POR_S, 1)
 
 
 def _numero(x: object) -> bool:
