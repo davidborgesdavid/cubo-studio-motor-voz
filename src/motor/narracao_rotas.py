@@ -52,7 +52,12 @@ CODIGOS: dict[str, tuple[int, str]] = {
     "NARRACAO_FALHOU": (500, "talvez"), "ENTRADA_INVALIDA": (400, "nao"), "VOZ_INVALIDA": (422, "nao"),
     "VOZ_JA_EXISTE": (409, "nao"), "OMNIVOICE_INDISPONIVEL": (503, "nao"),
 }
-# Rotas antigas: a central de produção só conhece os códigos de antes; os novos viram o antigo mais próximo.
+# Rotas antigas: a central de produção só conhece os códigos de antes; os novos viram o antigo mais próximo, e um
+# código sem equivalente vira NARRACAO_FALHOU (falha fechada).
+CODIGOS_ANTIGOS = frozenset({
+    "NARRACAO_DESLIGADA", "ORCAMENTO_INVALIDO", "SALDO_INSUFICIENTE", "SALDO_INDISPONIVEL", "CHAVE_RECUSADA",
+    "VOZ_OCUPADA", "VOZ_INCERTA", "TEMPOS_INESPERADOS", "FFMPEG_FALHOU", "NARRACAO_FALHOU", "ENTRADA_INVALIDA",
+})
 CODIGOS_PARA_ANTIGAS = {"VOZ_INVALIDA": "ENTRADA_INVALIDA", "VOZ_JA_EXISTE": "ENTRADA_INVALIDA",
                         "OMNIVOICE_INDISPONIVEL": "NARRACAO_DESLIGADA"}
 
@@ -192,8 +197,11 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
         try:
             resultado = fn(*args)
         except ErroDeJob as e:
-            if antiga and e.codigo in CODIGOS_PARA_ANTIGAS:
-                return _erro(CODIGOS_PARA_ANTIGAS[e.codigo], e.mensagem)
+            if antiga and e.codigo not in CODIGOS_ANTIGOS:
+                if e.codigo in CODIGOS_PARA_ANTIGAS:
+                    return _erro(CODIGOS_PARA_ANTIGAS[e.codigo], e.mensagem)
+                log.error("Código %s sem equivalente na central antiga: vira NARRACAO_FALHOU.", e.codigo[:40])
+                return _erro("NARRACAO_FALHOU", "A narração falhou por um erro interno.")
             return _erro(e.codigo, e.mensagem, {"vozes": e.vozes} if isinstance(e, VozInvalida) else None)
         except Exception as e:  # noqa: BLE001 - sem detalhe: nada do pedido nem do erro vai para a resposta ou o log
             log.error("Erro inesperado na narração (%s).", type(e).__name__)
@@ -210,10 +218,10 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
         finally:
             vagas.release()
 
-    def com_marca(fn: Any, cliente: str | None, **antiga: Any) -> Any:
-        """Rota nova passa a marca; a antiga chama como sempre chamou (vale cubo), mais `antiga` quando há."""
+    def com_marca(fn: Any, cliente: str | None, **opcoes_antigas: Any) -> Any:
+        """Rota nova passa a marca; a antiga chama como sempre chamou (vale cubo), mais `opcoes_antigas` quando há."""
         if cliente is None:
-            return functools.partial(fn, **antiga) if antiga else fn
+            return functools.partial(fn, **opcoes_antigas) if opcoes_antigas else fn
         return functools.partial(fn, cliente=cliente)
 
     async def _estimar(request: Request, cliente: str | None, projeto: str) -> JSONResponse:
