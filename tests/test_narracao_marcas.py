@@ -1,5 +1,7 @@
 """Narração por marca, voz por cena, OmniVoice e cadastro de voz. Nada aqui fala com a ElevenLabs."""
 import json
+import os
+from pathlib import Path
 
 import pytest
 
@@ -101,3 +103,36 @@ def test_orcamento_de_antes_da_marca_vale_como_cubo(nar, eleven, pasta):
 def test_marca_invalida(nar, marca):
     recusa("ENTRADA_INVALIDA", nar.estimar, "p1", TODAS, cliente=marca)
     recusa("ENTRADA_INVALIDA", nar.conta, "p1", cliente=marca)
+
+
+def test_orcamento_com_marca_invalida_e_isolado(nar, pasta):
+    orc, _ = fazer(nar)
+    caminho = pasta / "orcamentos" / f"{orc}.json"
+    estragado = json.loads(caminho.read_text())
+    estragado["cliente"] = "../x"
+    caminho.write_text(json.dumps(estragado))
+    recusa("ORCAMENTO_INVALIDO", nar.pacote, "p1", orc)
+    assert not caminho.exists() and caminho.with_name(caminho.name + ".ruim").exists()
+
+
+def test_subpasta_de_marca_sem_leitura_falha_fechado(nar, pasta, monkeypatch):
+    """Não dá para ler gastos/prospecta: os ids dela não podem sumir em silêncio (pagaria de novo uma voz achada)."""
+    fazer(nar, [Cena(id="c9", texto="Só da Prospecta.")], cliente="prospecta")
+    alvo = pasta / "gastos" / "prospecta"
+    real_stat, real_listar = os.stat, os.listdir
+
+    def stat(p, *a, **k):
+        if Path(p) == alvo:
+            raise PermissionError("x")
+        return real_stat(p, *a, **k)
+
+    def listar(p="."):
+        if Path(p) == alvo:
+            raise PermissionError("x")
+        return real_listar(p)
+
+    with monkeypatch.context() as m:
+        m.setattr(modulo.os, "stat", stat)
+        m.setattr(modulo.os, "listdir", listar)
+        recusa("NARRACAO_FALHOU", nar._ids_usados)
+    assert "h1" in nar._ids_usados()
