@@ -134,7 +134,9 @@ class CadastroVozes:
                 and bool(r["modelo"]) and VOICE_ID_RE.fullmatch(r["voice_id"]) is not None
                 and (r["dono"] == COMPARTILHADAS or cliente_valido(r["dono"])))
 
-    def _registros(self) -> list[dict]:
+    def _registros(self, estrito: bool = False) -> list[dict]:
+        """Os registros do cadastro. Arquivo ilegível: a leitura segue só com a Elvis (a narração de antes nunca
+        falha por causa dele); `estrito` (cadastrar) recusa, para não sobrescrever o arquivo e perder os cadastros."""
         try:
             regs = json.loads(self.arquivo.read_bytes())["vozes"]
             if not isinstance(regs, list) or not all(self._registro_valido(r) for r in regs):
@@ -147,7 +149,9 @@ class CadastroVozes:
         except FileNotFoundError:
             return [dict(ELVIS)]
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
-            log.error("narração: o cadastro de vozes está ilegível")
+            log.error("narração: o cadastro de vozes está ilegível; seguindo só com a Elvis")
+        if not estrito:
+            return [dict(ELVIS)]
         raise ErroDeJob("NARRACAO_FALHOU", "O cadastro de vozes da narração está ilegível no servidor. Avise quem "
                                            "cuida do servidor.")
 
@@ -206,7 +210,7 @@ class CadastroVozes:
         s = slug(nome)
         if not 1 <= len(nome) <= MAX_NOME or not s:
             raise ErroDeJob("ENTRADA_INVALIDA", f"Nome inválido (de 1 a {MAX_NOME} caracteres, com letras ou números).")
-        for r in self._registros():
+        for r in self._registros(estrito=True):
             igual = (r["voice_id"], r["modelo"], r["dono"]) == (voice_id, modelo, dono)
             if r["slug"] == s:
                 if igual:
@@ -229,7 +233,7 @@ class CadastroVozes:
             nome = nome.strip()
             registro = {"slug": slug(nome), "nome": nome, "motor": ELEVEN, "voice_id": voice_id, "modelo": modelo,
                         "dono": dono, "criada_em": agora}
-            self._gravar_json(self.arquivo, {"vozes": [*self._registros(), registro]})
+            self._gravar_json(self.arquivo, {"vozes": [*self._registros(estrito=True), registro]})
             return registro
 
     @staticmethod

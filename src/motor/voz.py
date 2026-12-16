@@ -523,11 +523,15 @@ class MotorVoz(Motor):
         return achadas[0] if achadas else None
 
     def _achar_omni_por_id(self, voz_id: str, cliente: str | None) -> dict[str, Any] | None:
-        """A voz OmniVoice exata (grupo/slug), se `cliente` pode usá-la."""
+        """A voz OmniVoice exata (grupo/slug), se `cliente` pode usá-la. O dono é o grupo do id (a pasta da voz no
+        desenhista), como na narração (`narracao_vozes.permitida`): o estimar e a fala nunca divergem, mesmo que o
+        campo `cliente` da biblioteca diga outra coisa."""
         if self.desenhista is None:
             return None
-        return next((v for v in self._chamar(self.desenhista.listar_vozes)
-                     if v.get("voz_id") == voz_id and _permitida(v, cliente)), None)
+        grupo = voz_id.split("/")[0]
+        if grupo != COMPARTILHADAS and (cliente is None or grupo != cliente):
+            return None
+        return next((v for v in self._chamar(self.desenhista.listar_vozes) if v.get("voz_id") == voz_id), None)
 
     def _velocidade_da_versao(self, voz: dict[str, Any], versao: str, cliente: str | None) -> float | None:
         """A velocidade padrão de uma versão que não é a ativa (a lista só traz a da ativa)."""
