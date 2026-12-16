@@ -155,7 +155,8 @@ def test_narracao_com_fala_travada_falha_e_se_retoma(motor, desenhista_falso, ro
     solta = travar_fala(desenhista_falso)
     ex = Executor(motor, root)
     nar = Narracao(ElevenFalso(mp3s), tmp_path / "narracao", Relogio())
-    nar.ligar_omni(OmniDoMotor(motor, ex, limite_fala_s=0.05))
+    omni = OmniDoMotor(motor, ex, limite_fala_s=0.05)
+    nar.ligar_omni(omni)
     est = nar.estimar("p1", [Cena(id="c1", texto="Oi gente.")], voz="omnivoice:compartilhadas/cubo-doce-1")
     with pytest.raises(ErroDeJob) as e:
         nar.gerar("p1", est["orcamento"], 120)
@@ -164,4 +165,5 @@ def test_narracao_com_fala_travada_falha_e_se_retoma(motor, desenhista_falso, ro
     assert orc["estado"] == "falhou" and [p["estado"] for p in orc["pedidos"]] == ["a_enviar"]
     solta.set()
     ate(lambda: not ex.ocupado)
+    omni._limite_fala_s = 30  # a fala de verdade (ffmpeg) passa de 0,05 s
     assert nar.gerar("p1", est["orcamento"], 120)["situacao"] == "pronto"
