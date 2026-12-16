@@ -213,7 +213,11 @@ class CadastroVozes:
                     return r
                 raise ErroDeJob("VOZ_JA_EXISTE", f"Já existe a voz `{s}`; escolha outro nome.")
             if (r["voice_id"], r["modelo"]) == (voice_id, modelo):
-                raise ErroDeJob("VOZ_JA_EXISTE", f"Este voice_id já está cadastrado como `{r['slug']}`.")
+                ja = f"Este voice_id já está cadastrado como `{r['slug']}` (nome: {r['nome']})"
+                if r["dono"] == dono:
+                    raise ErroDeJob("VOZ_JA_EXISTE", f"{ja}. Repetir o pedido com o nome {r['nome']} completa a "
+                                                     "amostra que faltar, sem cadastrar de novo.")
+                raise ErroDeJob("VOZ_JA_EXISTE", f"{ja}, com outro dono ({r['dono']}).")
         return None
 
     def gravar(self, voice_id: str, nome: str, dono: str, modelo: str, agora: float) -> dict:
@@ -246,7 +250,13 @@ class CadastroVozes:
         próxima tentativa (que só olha o mp3) não geraria nem anotaria de novo: o gasto sumiria. Assim, uma queda
         deixa a linha sem o mp3, e a próxima tentativa gera (e paga) outra amostra, com a sua própria linha."""
         caminho = self.amostras / f"{self._slug_valido(s)}.mp3"
-        self.anotar_gasto_amostra(gasto)
+        try:
+            self.anotar_gasto_amostra(gasto)
+        except Exception as e:
+            # A amostra já foi paga: sem a linha, o gasto só fica aqui no log (o histórico da ElevenLabs confirma).
+            log.error("narração: amostra de %s paga sem a linha de gasto (historico_id %s, %s créditos): %s", s,
+                      gasto.get("historico_id"), gasto.get("creditos"), type(e).__name__)
+            raise
         self._gravar_bytes(caminho, mp3)
 
 def _mensagem(validas: list[str]) -> str:

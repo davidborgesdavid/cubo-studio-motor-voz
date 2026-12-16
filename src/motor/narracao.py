@@ -447,7 +447,11 @@ class Narracao:
             fala = self._eleven.falar(FRASE_AMOSTRA, registro["voice_id"], registro["modelo"])
         except ErroEleven as e:
             if e.cobrado != "nao":
-                self._cadastro.anotar_gasto_amostra(gasto("incerto", teto, True, None))
+                try:
+                    self._cadastro.anotar_gasto_amostra(gasto("incerto", teto, True, None))
+                except Exception as falha:  # noqa: BLE001 - o erro da voz é o que volta; o gasto fica no log
+                    log.error("narração: amostra de %s talvez cobrada (até %d créditos) sem a linha de gasto (%s)",
+                              registro["slug"], teto, type(falha).__name__)
             raise ErroDeJob(e.codigo, e.mensagem) from None
         finally:
             self._esquecer_saldo()
