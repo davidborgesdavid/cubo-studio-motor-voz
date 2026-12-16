@@ -38,8 +38,8 @@ from motor.eleven import FUSO, Eleven, ErroEleven, Fala, Saldo
 from motor.narracao_omni import VozesOmni
 from motor.narracao_texto import (Cena, conferir_cenas, cortar_mp3, dividir, duracao_estimada, juntar, palavras,
                                   por_pausas)
-from motor.narracao_vozes import (AVISO_OMNIVOICE, COMPARTILHADAS, ELEVEN, OMNIVOICE, CadastroVozes, VozNarracao,
-                                  cliente_valido)
+from motor.narracao_vozes import (AVISO_OMNIVOICE, ELEVEN, OMNIVOICE, CadastroVozes, VozNarracao, cliente_valido,
+                                  da_biblioteca, permitida)
 
 log = logging.getLogger(__name__)
 
@@ -805,10 +805,11 @@ class Narracao:
             orc["estado"], orc["erro"] = "gerando", None
             self._salvar(orc)
             self._replanejar(orc)
+            biblioteca: list[list[dict]] = []  # a biblioteca OmniVoice, lida no primeiro pedido omni
             for ped in orc["pedidos"]:
                 if ped["tipo"] == "omni":
                     if ped["estado"] == "a_enviar":
-                        self._gerar_omni(orc, ped)
+                        self._gerar_omni(orc, ped, biblioteca)
                     continue
                 if ped["estado"] in ("enviado", "incerto"):
                     self._recuperar(orc, ped)
@@ -1011,22 +1012,25 @@ class Narracao:
         finally:
             self._esquecer_saldo()
 
-    def _gerar_omni(self, orc: dict, ped: dict) -> None:
+    def _gerar_omni(self, orc: dict, ped: dict, biblioteca: list[list[dict]]) -> None:
         """Cena OmniVoice: não gasta crédito. A fala sai pelo `falar` do motor e fica guardada como as pagas, mas sem
         tempos: quem alinha palavra a palavra é a central (motor de transcrição)."""
         if self._omni is None:
             raise ErroDeJob("OMNIVOICE_INDISPONIVEL", "As vozes OmniVoice não estão ligadas neste motor.")
         cenas = self._cenas_do(orc, ped)
         c, cliente = cenas[0], self._cliente_de(orc)
-        atual = next((v for v in self._omni.listar() if v.get("voz_id") == c["omni_id"]
-                      and v.get("cliente", COMPARTILHADAS) in (COMPARTILHADAS, cliente)), None)
+        if not biblioteca:  # uma leitura por geração, não uma por pedido
+            biblioteca.append(self._omni.listar())
+        # A mesma regra do estimar: dono pelo grupo do voz_id (`permitida`), não pelo campo `cliente` da biblioteca.
+        atual = next((vz for vz in map(da_biblioteca, biblioteca[0])
+                      if vz is not None and vz.omni_id == c["omni_id"] and permitida(vz, cliente)), None)
         if atual is None:
             raise ErroDeJob("VOZ_INVALIDA", f'A voz OmniVoice da cena "{c["id"]}" não está mais disponível para esta '
                                             "marca. Estime de novo.")
         # Refazer pede outra semente: a mesma daria o mesmo áudio.
         semente = len(self._indice(c["chave"])["versoes"]) if c["forcar"] else 0
         self._passar()
-        mp3 = self._omni.falar({"nome": atual["nome"], "voz_id": c["omni_id"], "versao": c["versao"]}, cliente,
+        mp3 = self._omni.falar({"nome": atual.nome, "voz_id": c["omni_id"], "versao": c["versao"]}, cliente,
                                ped["texto"], semente, self._esperar)
         with tempfile.TemporaryDirectory(prefix="narracao-") as tmp:
             alvo = Path(tmp) / "omni.mp3"
