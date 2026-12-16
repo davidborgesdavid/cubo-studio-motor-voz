@@ -534,10 +534,10 @@ class E:
         return None
 class N(Narracao):
     """Deixa no disco o que o teste precisa esperar, em vez de adivinhar o tempo."""
-    def gerar(self, projeto, orcamento, espera_s=0):
+    def gerar(self, projeto, orcamento, espera_s=0, **kw):
         if espera_s > 1:
             (base / f"esperando-{orcamento}").write_text("1")
-        return super().gerar(projeto, orcamento, espera_s)
+        return super().gerar(projeto, orcamento, espera_s, **kw)
     def parar(self):
         super().parar()
         (base / "parou").write_text("1")
@@ -619,7 +619,7 @@ class NarracaoFalsa:
     def parar(self):
         self.chamadas.append("parar")
 
-    def gerar(self, projeto, orcamento, espera_s=0):
+    def gerar(self, projeto, orcamento, espera_s=0, **kw):
         self.noar += 1
         self.solta.wait(120)
         return {"situacao": "gerando"}
@@ -893,8 +893,9 @@ def test_cadastro_demorado_nao_trava_o_servico(motor, raiz, tmp_path, mp3_6s):
             self.falando, self.solta = threading.Event(), threading.Event()
 
         def falar(self, texto, voz_id, modelo):
-            self.falando.set()
-            self.solta.wait(120)
+            if texto == FRASE_AMOSTRA:  # só a amostra fica presa; a narração fala normal
+                self.falando.set()
+                self.solta.wait(120)
             return super().falar(texto, voz_id, modelo)
 
     eleven = ElevenLenta(mp3_6s)
@@ -914,10 +915,130 @@ def test_cadastro_demorado_nao_trava_o_servico(motor, raiz, tmp_path, mp3_6s):
                            c.get("/narracao/p1", headers=H)]
                 respostas = await asyncio.wait_for(asyncio.gather(*pedidos), 20)
                 assert [r.status_code for r in respostas] == [200] * 4
+                orc = respostas[2].json()["orcamento"]
+                g = await asyncio.wait_for(c.post("/narracao/prospecta/p1/gerar", headers=H,
+                                                  json={"orcamento": orc, "espera_s": 30}), 40)
+                assert g.status_code == 200 and g.json()["situacao"] == "pronto"
+                outro = await asyncio.wait_for(c.post("/narracao/vozes", headers=H, json={
+                    **NOVA, "voice_id": "OutraVoz12345678901", "nome": "Outra"}), 5)
+                assert (outro.status_code, outro.json()["codigo"], outro.json()["cobrado"]) == (
+                    429, "VOZ_OCUPADA", "nao")
                 assert not cadastro.done()
             finally:
                 eleven.solta.set()
             r = await asyncio.wait_for(cadastro, 30)
             assert r.status_code == 200 and r.json()["creditos_amostra"] == len(FRASE_AMOSTRA)
+
+    asyncio.run(cenario())
+
+
+# --- compatibilidade das rotas antigas com a central de produção ------------------------------------------------------
+
+CODIGOS_DA_CENTRAL_ANTIGA = {"NARRACAO_DESLIGADA", "ORCAMENTO_INVALIDO", "SALDO_INSUFICIENTE", "SALDO_INDISPONIVEL",
+                             "CHAVE_RECUSADA", "VOZ_OCUPADA", "VOZ_INCERTA", "TEMPOS_INESPERADOS", "FFMPEG_FALHOU",
+                             "NARRACAO_FALHOU", "ENTRADA_INVALIDA"}
+
+
+@pytest.mark.parametrize("codigo,http_antiga,codigo_antigo,http_marca", [
+    ("VOZ_INVALIDA", 400, "ENTRADA_INVALIDA", 422), ("VOZ_JA_EXISTE", 400, "ENTRADA_INVALIDA", 409),
+    ("OMNIVOICE_INDISPONIVEL", 503, "NARRACAO_DESLIGADA", 503),
+])
+def test_codigo_novo_vira_antigo_nas_rotas_antigas(motor, raiz, tmp_path, codigo, http_antiga, codigo_antigo,
+                                                   http_marca):
+    from motor.narracao_vozes import VozInvalida
+
+    class Quebrada:
+        ligada = True
+        gerando = False
+
+        def parar(self):
+            pass
+
+        def conta(self, projeto, **kw):
+            if codigo == "VOZ_INVALIDA":
+                raise VozInvalida("Voz inválida para esta marca. Válidas: elvis.", ["elvis"])
+            raise ErroDeJob(codigo, "mensagem do erro")
+
+    with TestClient(montar(motor, tmp_path, Quebrada())) as c:
+        antiga = c.get("/narracao/p1", headers=H)
+        marca = c.get("/narracao/cubo/p1", headers=H)
+    assert antiga.status_code == http_antiga
+    assert set(antiga.json()) == {"codigo", "mensagem", "cobrado"}
+    assert antiga.json()["codigo"] == codigo_antigo in CODIGOS_DA_CENTRAL_ANTIGA and antiga.json()["cobrado"] == "nao"
+    if codigo == "VOZ_INVALIDA":
+        assert "elvis" in antiga.json()["mensagem"]
+    assert (marca.status_code, marca.json()["codigo"]) == (http_marca, codigo)
+
+
+def test_voz_desconhecida_na_rota_antiga_e_entrada_invalida(cliente):
+    r = cliente.post("/narracao/p1/estimar", headers=H, json={"cenas": CENAS, "voz": "thalita"})
+    assert r.status_code == 400 and set(r.json()) == {"codigo", "mensagem", "cobrado"}
+    assert r.json()["codigo"] == "ENTRADA_INVALIDA" and "elvis" in r.json()["mensagem"]
+
+
+@pytest.mark.parametrize("corpo", [{"cenas": CENAS, "voz": "omnivoice:compartilhadas/prospecta-jornalista"},
+                                   {"cenas": [{**CENAS[0], "voz": "omnivoice:compartilhadas/prospecta-jornalista"}]}])
+def test_rota_antiga_recusa_voz_omnivoice(cliente, corpo):
+    r = cliente.post("/narracao/p1/estimar", headers=H, json=corpo)
+    assert (r.status_code, r.json()["codigo"], r.json()["cobrado"]) == (400, "ENTRADA_INVALIDA", "nao")
+    assert "rotas por marca" in r.json()["mensagem"]
+
+
+def test_rota_antiga_nao_gera_orcamento_com_omnivoice(motor, raiz, tmp_path, mp3_6s):
+    from tests.test_narracao_vozes import BIBLIOTECA, JORNAL_OMNI
+
+    class Omni:
+        def listar(self):
+            return [dict(v) for v in BIBLIOTECA]
+
+        def falar(self, voz, cliente, texto, semente, esperar):
+            return mp3_6s
+
+    nar = Narracao(ElevenFalso(mp3_6s), tmp_path / "narracao")
+    nar.ligar_omni(Omni())
+    with TestClient(montar(motor, tmp_path, nar)) as c:
+        orc = c.post("/narracao/cubo/p1/estimar", headers=H,
+                     json={"cenas": [CENAS[0], {**CENAS[1], "voz": JORNAL_OMNI}]}).json()["orcamento"]
+        r = c.post("/narracao/p1/gerar", headers=H, json={"orcamento": orc, "espera_s": 30})
+        assert (r.status_code, r.json()["codigo"]) == (400, "ENTRADA_INVALIDA")
+        g = c.post("/narracao/cubo/p1/gerar", headers=H, json={"orcamento": orc, "espera_s": 30})
+        assert g.status_code == 200 and g.json()["situacao"] == "pronto"
+        assert c.get(f"/narracao/p1/pacote/{orc}", headers=H).status_code == 400
+        assert c.get(f"/narracao/cubo/p1/pacote/{orc}", headers=H).status_code == 200
+
+
+def test_cadastro_nao_ocupa_as_vagas_da_narracao(motor, raiz, tmp_path):
+    """Cadastro preso não toma vaga: as 8 esperas de `gerar` continuam todas disponíveis."""
+    import asyncio
+
+    class ComCadastro(NarracaoFalsa):
+        def __init__(self):
+            super().__init__()
+            self.cadastrando = threading.Event()
+
+        def cadastrar_voz(self, *a):
+            self.cadastrando.set()
+            self.solta.wait(120)
+            return {}
+
+    n = ComCadastro()
+    app = montar(motor, tmp_path, n)
+
+    async def cenario():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
+            cadastro = asyncio.create_task(c.post("/narracao/vozes", headers=H, json=NOVA))
+            for _ in range(600):
+                if n.cadastrando.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            tarefas = [asyncio.create_task(c.post("/narracao/p1/gerar", headers=H,
+                                                  json={"orcamento": "o_x", "espera_s": 1})) for _ in range(8)]
+            for _ in range(600):
+                if n.noar == 8 or any(t.done() for t in tarefas):
+                    break
+                await asyncio.sleep(0.02)
+            assert n.noar == 8 and not any(t.done() for t in tarefas)
+            n.solta.set()
+            await asyncio.gather(cadastro, *tarefas)
 
     asyncio.run(cenario())

@@ -261,9 +261,15 @@ def test_mesmo_voice_id_com_outro_nome_diz_o_nome_que_ja_existe(tmp_path):
     e = recusa("VOZ_JA_EXISTE", cad.achar, "JornalistaVoz1234567", "Outro Nome", "prospecta", "eleven_v3")
     assert "`jornalista-eleven`" in e.mensagem and "Jornalista (ElevenLabs)" in e.mensagem
     assert "completa a amostra" in e.mensagem
-    # de outro dono, repetir com o nome não serve: a mensagem não promete isso
+    # de outro dono: nada da voz alheia (slug, nome, dono) volta na mensagem
     e = recusa("VOZ_JA_EXISTE", cad.achar, "JornalistaVoz1234567", "Outro Nome", "compartilhadas", "eleven_v3")
-    assert "`jornalista-eleven`" in e.mensagem and "completa a amostra" not in e.mensagem
+    assert e.mensagem == "Este voice_id já está cadastrado por outra marca."
+
+
+def test_nome_repetido_nao_ecoa_o_nome(tmp_path):
+    cad = novo(tmp_path / "n", JORNALISTA)
+    e = recusa("VOZ_JA_EXISTE", cad.achar, "OutraVoz12345678901", "Jornalista Eleven", "prospecta", "eleven_v3")
+    assert e.mensagem == "Já existe uma voz com esse nome; escolha outro nome."
 
 
 def test_gasto_pago_da_amostra_que_nao_grava_fica_no_log(tmp_path, caplog):

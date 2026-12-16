@@ -296,8 +296,8 @@ def test_omnivoice_fora_do_ar_no_estimar(com_omni, omni):
 def test_voz_omnivoice_saiu_da_biblioteca_antes_do_gerar(com_omni, omni):
     est = com_omni.estimar("p1", TODAS, voz=JORNAL_OMNI, cliente="prospecta")
     omni.vozes = []
-    recusa("VOZ_INVALIDA", com_omni.gerar, "p1", est["orcamento"], ESPERA, cliente="prospecta")
-    assert omni.falas == []
+    e = recusa("VOZ_INVALIDA", com_omni.gerar, "p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert omni.falas == [] and "c1" not in e.mensagem  # o id da cena veio do pedido: não volta
 
 
 def test_sem_omnivoice_ligada_a_voz_e_invalida(nar):
@@ -441,3 +441,35 @@ def test_gasto_incerto_que_nao_grava_nao_esconde_o_erro_da_voz(nar, eleven, monk
     with caplog.at_level("ERROR"):
         recusa("VOZ_INCERTA", nar.cadastrar_voz, "LocutorNovo123456789", "Locutor Novo", "prospecta")
     assert "locutor-novo" in caplog.text and str(len(FRASE_AMOSTRA)) in caplog.text
+
+
+def test_cadastro_em_andamento_recusa_outro_na_hora(nar, eleven):
+    """Outro cadastro com a trava na mão: VOZ_OCUPADA na hora, sem esperar a trava (nem gastar nada)."""
+    import threading
+    segura, solta = threading.Event(), threading.Event()
+
+    def dono_da_trava():
+        with nar._cadastro.trava:
+            segura.set()
+            solta.wait(30)
+    t = threading.Thread(target=dono_da_trava)
+    t.start()
+    try:
+        assert segura.wait(10)
+        recusa("VOZ_OCUPADA", nar.cadastrar_voz, "LocutorNovo123456789", "Locutor Novo", "prospecta")
+        assert eleven.faladas == []
+    finally:
+        solta.set()
+        t.join()
+    assert nar.cadastrar_voz("LocutorNovo123456789", "Locutor Novo", "prospecta")["creditos_amostra"] > 0
+
+
+def test_rota_antiga_nao_gera_nem_entrega_omnivoice(com_omni, omni):
+    """Orçamento cubo com cena OmniVoice (feito pela rota por marca): a rota antiga (só ElevenLabs) recusa."""
+    cenas = [TODAS[0], Cena(id="c2", texto=C2, voz=JORNAL_OMNI)]
+    orc = com_omni.estimar("p1", cenas)["orcamento"]
+    recusa("ENTRADA_INVALIDA", com_omni.gerar, "p1", orc, ESPERA, so_elevenlabs=True)
+    assert omni.falas == []
+    assert com_omni.gerar("p1", orc, ESPERA)["situacao"] == "pronto"
+    recusa("ENTRADA_INVALIDA", com_omni.pacote, "p1", orc, so_elevenlabs=True)
+    assert len(com_omni.pacote("p1", orc)) == 2
