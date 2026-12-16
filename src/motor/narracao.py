@@ -176,7 +176,7 @@ def _orcamento_bom(orc: dict | None, nome: str) -> bool:
         ids = {c["id"] for c in orc["cenas"] if c["chave"] and c["texto"] and c["forcar"] in (True, False)}
         return (orc["id"] == nome and isinstance(orc["criado_em"], (int, float)) and isinstance(orc["escolhas"], dict)
                 and all(isinstance(orc[k], str) for k in ("projeto", "estado", "voz_id", "modelo"))
-                and isinstance(orc.get("cliente", CLIENTE_ANTIGO), str)
+                and cliente_valido(orc.get("cliente", CLIENTE_ANTIGO))
                 and all(p["estado"] and p["n"] and p["texto"] and p["teto"] and set(p["cenas"]) <= ids
                         and "enviado_em" in p and "gasto" in p for p in orc["pedidos"]))
     except (KeyError, TypeError):
@@ -677,7 +677,9 @@ class Narracao:
     def _ids_usados(self) -> set[str]:
         arquivos = _listar(self._gastos, "*.jsonl")
         for sub in _listar(self._gastos, "*"):
-            if sub.is_dir():
+            # Sem `is_dir()`, que engoliria a falha de leitura: `_listar` devolve [] para um arquivo e falha fechado
+            # (sem leitura não é "não existe": os ids de uma marca não podem sumir em silêncio).
+            if not sub.name.endswith(".jsonl"):
                 arquivos += _listar(sub, "*.jsonl")
         return {d["historico_id"] for f in arquivos for d in self._linhas_do(f).values() if d.get("historico_id")}
 
