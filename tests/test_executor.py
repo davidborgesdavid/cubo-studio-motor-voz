@@ -445,3 +445,17 @@ def test_capacidade_que_nao_precisa_do_modelo_nao_carrega(raiz):
     status = esperar_fim(raiz, job_id)
     assert status["status"] == "concluido"
     assert executor.carregado is False
+
+
+def test_reservar_ocupa_a_vaga_e_devolve(tmp_path):
+    ex = Executor(MotorLento(), tmp_path, max_simultaneos=1)
+    with ex.reservar():
+        assert ex.ocupado
+        with pytest.raises(MotorOcupado):
+            with ex.reservar():
+                pass
+        with pytest.raises(MotorOcupado):
+            ex.iniciar("job-x")
+    assert not ex.ocupado and ex.jobs_ativos() == []
+    with ex.reservar():  # a vaga voltou
+        pass

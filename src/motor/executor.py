@@ -5,7 +5,8 @@ import logging
 import threading
 import time
 import traceback
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -50,6 +51,21 @@ class Executor:
     def jobs_ativos(self) -> list[str]:
         with self._lock:
             return sorted(self._ids_ativos)
+
+    @contextmanager
+    def reservar(self) -> Iterator[None]:
+        """Ocupa uma vaga de job sem job da central (a fala OmniVoice da narração). Enquanto dura, a central recebe
+        OCUPADO e o /health diz ocupado; não entra em `jobs_ativos`. MotorOcupado se não há vaga."""
+        with self._lock:
+            if self._ativos >= self.max_simultaneos:
+                raise MotorOcupado("narracao")
+            self._ativos += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._ativos -= 1
+                self._ultimo_uso = self._relogio()
 
     def iniciar(self, job_id: str) -> None:
         with self._lock:
