@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-from anyio import to_thread
-from fastapi import FastAPI, Request
+from anyio import from_thread, to_thread
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
@@ -157,8 +157,9 @@ async def _ler_corpo(request: Request) -> bytes | None:
 
 
 def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motivo_desligada: str | None = None) -> None:
-    """As rotas de projeto são `async def` que só fazem trabalho leve no laço (chave, corpo até 64 KB) e mandam o
-    resto para uma thread (`executar`): nada da narração bloqueia o servidor."""
+    """Nada da narração bloqueia o laço: as rotas `async def` só fazem trabalho leve nele (chave, corpo até 64 KB) e
+    mandam o resto para uma thread (`executar`); o cadastro de voz (minutos, com a trava do cadastro) é `def` e roda
+    inteiro no threadpool. Todas dividem as mesmas VAGAS."""
     esperada = chave.get_secret_value().encode()
     sem_chave = (MSG_SEM_CHAVE if motivo_desligada is None else
                  f"A voz da ElevenLabs está desligada neste estúdio: {motivo_desligada}. "
@@ -179,21 +180,29 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
 
     vagas = anyio.CapacityLimiter(VAGAS)
 
-    async def executar(fn: Any, *args: Any) -> JSONResponse:
+    def ocupada() -> JSONResponse:
+        return _erro("VOZ_OCUPADA", "A narração já tem pedidos demais esperando; tente de novo em instantes.")
+
+    def responder(fn: Any, *args: Any) -> JSONResponse:
+        """Numa thread: roda `fn` e traduz o resultado ou o erro."""
         try:
-            vagas.acquire_nowait()
-        except anyio.WouldBlock:
-            return _erro("VOZ_OCUPADA", "A narração já tem pedidos demais esperando; tente de novo em instantes.")
-        try:
-            resultado = await to_thread.run_sync(fn, *args)
+            resultado = fn(*args)
         except ErroDeJob as e:
             return _erro(e.codigo, e.mensagem, {"vozes": e.vozes} if isinstance(e, VozInvalida) else None)
         except Exception as e:  # noqa: BLE001 - sem detalhe: nada do pedido nem do erro vai para a resposta ou o log
             log.error("Erro inesperado na narração (%s).", type(e).__name__)
             return _erro("NARRACAO_FALHOU", "")
+        return JSONResponse(content=resultado)
+
+    async def executar(fn: Any, *args: Any) -> JSONResponse:
+        try:
+            vagas.acquire_nowait()
+        except anyio.WouldBlock:
+            return ocupada()
+        try:
+            return await to_thread.run_sync(responder, fn, *args)
         finally:
             vagas.release()
-        return JSONResponse(content=resultado)
 
     def com_marca(fn: Any, cliente: str | None) -> Any:
         """Rota nova passa a marca; a antiga chama como sempre chamou (vale cubo)."""
@@ -237,6 +246,42 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
         if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
             return r
         return await executar(com_marca(narracao.conta, cliente), projeto)
+
+    # --- vozes da narração (antes das de projeto: /narracao/vozes não é projeto) ---
+    @app.get("/narracao/vozes")
+    async def vozes(request: Request, cliente: str | None = None) -> JSONResponse:
+        if (r := barrar(request)) is not None:
+            return r
+        if cliente is not None and not cliente_valido(cliente):
+            return _invalido("Marca inválida.")
+        return await executar(narracao.vozes, cliente)
+
+    async def pedido_de_voz(request: Request) -> CorpoVoz | JSONResponse:
+        """No laço, antes do threadpool: a chave e o corpo (até 64 KB)."""
+        if (r := barrar(request)) is not None:
+            return r
+        bruto = await _ler_corpo(request)
+        if bruto is None:
+            return _invalido("Corpo grande demais (até 64 KB).")
+        try:
+            return CorpoVoz.model_validate_json(bruto)
+        except ValidationError:
+            return _invalido()
+
+    @app.post("/narracao/vozes")
+    def cadastrar_voz(pedido: Any = Depends(pedido_de_voz)) -> JSONResponse:
+        # `def` de propósito: o cadastro (conferência + amostra) pode levar ~190 s com a trava do cadastro na mão.
+        if isinstance(pedido, JSONResponse):
+            return pedido
+        vaga = object()
+        try:
+            from_thread.run_sync(vagas.acquire_on_behalf_of_nowait, vaga)
+        except anyio.WouldBlock:
+            return ocupada()
+        try:
+            return responder(narracao.cadastrar_voz, pedido.voice_id, pedido.nome, pedido.dono, pedido.modelo)
+        finally:
+            from_thread.run_sync(vagas.release_on_behalf_of, vaga)
 
     # --- por marca (as da central nova) ---
     @app.post("/narracao/{cliente}/{projeto}/estimar")
