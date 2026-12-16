@@ -9,7 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from motor.base import ErroDeJob
 
@@ -26,6 +26,7 @@ class Cena(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     id: str
     texto: str
+    voz: str | None = Field(default=None, max_length=120)  # a voz desta cena; sem ela, a do roteiro
 
 
 def _sem_marcacao(texto: str) -> str:

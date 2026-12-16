@@ -36,11 +36,10 @@ from typing import Any
 from motor.base import ErroDeJob
 from motor.eleven import FUSO, Eleven, ErroEleven, Fala, Saldo
 from motor.narracao_texto import Cena, conferir_cenas, cortar_mp3, dividir, juntar, palavras, por_pausas
-from motor.narracao_vozes import cliente_valido
+from motor.narracao_vozes import ELEVEN, CadastroVozes, VozNarracao, cliente_valido
 
 log = logging.getLogger(__name__)
 
-VOZES = {"elvis": ("zNEsdgTUa3ndwKry8Xcq", "eleven_v3")}
 VALIDADE_S = 24 * 3600
 SALDO_VALE_S = 60
 TENTATIVAS_HISTORICO = 3
@@ -247,6 +246,9 @@ class Narracao:
         self._raiz = pasta
         self._orcamentos, self._bruto, self._vozes, self._gastos = (
             pasta / n for n in ("orcamentos", "bruto", "vozes", "gastos"))
+        self._cadastro = CadastroVozes(pasta, gravar_json=_gravar_json, gravar_bytes=_gravar_bytes,
+                                       acrescentar=_acrescentar)
+        self._omni = None  # vozes OmniVoice (`ligar_omni`); sem elas, só as da ElevenLabs
         self._trava = threading.Lock()  # uma geração por vez, no processo inteiro
         self._mutex = threading.Lock()  # a lista de execuções e o sinal de parada
         self._parar = threading.Event()
@@ -258,6 +260,7 @@ class Narracao:
         if eleven is not None:
             for p in (self._orcamentos, self._bruto, self._vozes, self._gastos):
                 p.mkdir(parents=True, exist_ok=True)
+            self._cadastro.garantir()  # sem vozes.json: nasce com a Elvis, a voz da tabela fixa de antes
             _fsync_pasta(pasta)
             self._retomar()
 
@@ -296,38 +299,42 @@ class Narracao:
                 inteira: bool = False, *, cliente: str = CLIENTE_ANTIGO) -> dict:
         self._exigir_ligada()
         self._conferir_projeto(projeto, cliente)
-        if voz not in VOZES:
-            raise ErroDeJob("ENTRADA_INVALIDA", f"Voz desconhecida. Disponíveis: {', '.join(VOZES)}.")
         conferir_cenas(cenas)
         if set(refazer) - {c.id for c in cenas}:
             raise ErroDeJob("ENTRADA_INVALIDA", "`refazer` cita uma cena que não está no roteiro.")
-        voz_id, modelo = VOZES[voz]
+        vozes = self._resolver_vozes(cliente, [voz, *(c.voz for c in cenas if c.voz)])
+        da_cena = [(c, vozes[c.voz or voz]) for c in cenas]  # a voz da cena vence a do roteiro
+        chaves = {c.id: _chave(v.voz_id, v.modelo, c.texto) for c, v in da_cena}
+        dono = self._dono(cliente, projeto)
         # Vivo antes OU depois da leitura: só é "encerrado" o que com certeza não mudou enquanto se lia.
         vivos = self._vivos()
         outros = self._ler_orcamentos()
         vivos |= self._vivos()
-        indices_ruins = self._indices_ruins(voz_id, modelo, cenas)
+        indices_ruins = self._indices_ruins(list(chaves.items()))
         itens = []
-        for c in cenas:
-            chave = _chave(voz_id, modelo, c.texto)
-            existe = self._guardada(chave, self._dono(cliente, projeto), c.id) is not None
+        for c, v in da_cena:
+            chave = chaves[c.id]
+            existe = self._guardada(chave, dono, c.id) is not None
             # Só se força o que já existia: dois orçamentos iguais feitos antes da primeira voz são um pedido só.
             forcar = existe and (inteira or c.id in refazer)
             itens.append({"id": c.id, "texto": c.texto, "chave": chave, "forcar": forcar,
                           "situacao": "guardada" if existe and not forcar else "gerar", "creditos_max": 0,
-                          "_existe": existe})
+                          **v.na_cena(), "_existe": existe})
         nenhuma = not any(i.pop("_existe") for i in itens)
         faltam = [i for i in itens if i["situacao"] == "gerar"]
-        if faltam and (inteira or nenhuma):
+        # Tomada (um pedido só, cortado depois) só com uma única voz ElevenLabs no roteiro inteiro.
+        uma_voz = len({(i["voz_id"], i["modelo"]) for i in itens}) == 1 and itens[0]["motor"] == ELEVEN
+        if faltam and (inteira or nenhuma) and uma_voz:
             pedidos = [self._pedido(1, "tomada", itens, juntar(cenas))]
             for i in itens:
                 i["creditos_max"] = len(i["texto"])
         else:
             pedidos = self._pedidos_por_cena(faltam)
-        orc = {"id": f"o_{secrets.token_hex(12)}", "cliente": cliente, "projeto": projeto, "criado_em": self._agora(), "estado": "aberto",
-               "erro": None, "voz": voz, "voz_id": voz_id, "modelo": modelo, "inteira": inteira, "cenas": itens,
-               "pedidos": pedidos, "escolhas": {}, "resultado": None, "avisados": [],
-               "ruins_avisados": [f.name for f in self._ruins_de([i["chave"] for i in itens])]}
+        principal = vozes[voz]
+        orc = {"id": f"o_{secrets.token_hex(12)}", "cliente": cliente, "projeto": projeto, "criado_em": self._agora(),
+               "estado": "aberto", "erro": None, "voz": voz, "voz_id": principal.voz_id, "modelo": principal.modelo,
+               "inteira": inteira, "cenas": itens, "pedidos": pedidos, "escolhas": {}, "resultado": None,
+               "avisados": [], "ruins_avisados": [f.name for f in self._ruins_de([i["chave"] for i in itens])]}
         teto = sum(p["teto"] for p in pedidos)
 
         gasto, incerto, _ = self._somar(cliente, projeto, outros, vivos)
@@ -344,21 +351,45 @@ class Narracao:
             avisos.append("Há orçamento ilegível, isolado no servidor, que pode ser deste texto: ele pode ter uma cobrança "
                           "em aberto que esta estimativa não mostra.")
         avisos += indices_ruins
-        try:
-            saldo = self._saldo()
-        except ErroEleven:
-            saldo = None
-            avisos.append("Não deu para ler o saldo da ElevenLabs agora.")
+        saldo = None
+        if any(i["motor"] == ELEVEN for i in itens):
+            try:
+                saldo = self._saldo()
+            except ErroEleven:
+                avisos.append("Não deu para ler o saldo da ElevenLabs agora.")
         if saldo and teto > saldo.restante:
             avisos.append(f"O saldo ({saldo.restante}) não cobre o teto deste orçamento ({teto}).")
         self._salvar(orc)
         avisos = list(dict.fromkeys(avisos))
         return {"orcamento": orc["id"], "creditos_max": teto,
                 "cenas": [{"id": i["id"], "caracteres": len(i["texto"]), "situacao": i["situacao"],
-                           "creditos_max": i["creditos_max"]} for i in itens],
+                           "creditos_max": i["creditos_max"], "voz": i["voz"], "motor": i["motor"]} for i in itens],
                 "pedidos": len(pedidos), "saldo": self._saldo_dict(saldo),
                 "saldo_depois_min": saldo.restante - teto if saldo else None,
                 "gasto_no_projeto": gasto, "avisos": avisos}
+
+    def _resolver_vozes(self, cliente: str, nomes: list[str]) -> dict[str, VozNarracao]:
+        """Cada voz pedida, uma vez; a biblioteca OmniVoice é lida no máximo uma vez por estimativa."""
+        lida: list[list[dict]] = []
+
+        def omni() -> list[dict]:
+            if not lida:
+                lida.append(self._omni.listar() if self._omni is not None else [])
+            return lida[0]
+        return {n: self._cadastro.resolver(n, cliente, omni) for n in dict.fromkeys(nomes)}
+
+    def vozes(self, cliente: str | None) -> dict:
+        """As vozes que a marca pode usar na narração, das duas fontes. Sem marca: só as compartilhadas."""
+        self._exigir_ligada()
+        if cliente is not None and not cliente_valido(cliente):
+            raise ErroDeJob("ENTRADA_INVALIDA", "Marca inválida.")
+        extra: dict[str, str] = {}
+        try:
+            omni = self._omni.listar() if self._omni is not None else []
+        except ErroDeJob:
+            omni = []
+            extra["aviso"] = "As vozes OmniVoice não responderam agora; a lista mostra só as da ElevenLabs."
+        return {"vozes": [v.publica() for v in self._cadastro.disponiveis(cliente, omni)], **extra}
 
     def gerar(self, projeto: str, orcamento: str, espera_s: float = 0, *, cliente: str = CLIENTE_ANTIGO) -> dict:
         self._exigir_ligada()
@@ -535,6 +566,13 @@ class Narracao:
     def _dono_de(self, orc: dict) -> str:
         return self._dono(self._cliente_de(orc), orc["projeto"])
 
+    @staticmethod
+    def _voz_de(orc: dict, cena: dict) -> tuple[str, str]:
+        return cena.get("voz_id", orc["voz_id"]), cena.get("modelo", orc["modelo"])
+
+    def _voz_do_pedido(self, orc: dict, ped: dict) -> tuple[str, str]:
+        return self._voz_de(orc, self._cenas_do(orc, ped)[0])
+
     # --- vozes guardadas ---------------------------------------------------------------------------------------
 
     def _indice(self, chave: str) -> dict:
@@ -558,18 +596,17 @@ class Narracao:
         return {"atual": max(versoes, key=lambda v: versoes[v]["em"], default=None), "versoes": versoes,
                 "projetos": {}}
 
-    def _indices_ruins(self, voz_id: str, modelo: str, cenas: list[Cena]) -> list[str]:
+    def _indices_ruins(self, chaves: list[tuple[str, str]]) -> list[str]:
         avisos = []
-        for c in cenas:
-            chave = _chave(voz_id, modelo, c.texto)
+        for cena, chave in chaves:
             ruim = self._vozes / chave / "indice.json.ruim"
             antes = _existe(ruim)
             vazio = not self._indice(chave)["versoes"]
             agora = _existe(ruim)
             if agora and vazio:
-                avisos.append(f'A voz guardada da cena "{c.id}" ficou ilegível no servidor e terá de ser gerada de novo.')
+                avisos.append(f'A voz guardada da cena "{cena}" ficou ilegível no servidor e terá de ser gerada de novo.')
             elif agora and not antes:
-                avisos.append(f'O índice da voz da cena "{c.id}" estava ilegível e foi refeito, sem gastar.')
+                avisos.append(f'O índice da voz da cena "{cena}" estava ilegível e foi refeito, sem gastar.')
         return avisos
 
     def _guardada(self, chave: str, dono: str, cena: str) -> str | None:
@@ -797,12 +834,15 @@ class Narracao:
         self._salvar(orc)
 
     def _pendentes(self, orc: dict, ped: dict, outros: list[dict]) -> Iterator[tuple[dict, dict]]:
-        """Pedidos de mesmo texto, de qualquer projeto, que gastaram (ou talvez) e não viraram voz guardada."""
+        """Pedidos de mesmo texto e mesma voz, de qualquer projeto, que gastaram (ou talvez) e não viraram voz
+        guardada."""
+        voz = self._voz_do_pedido(orc, ped)
         for outro in outros:
-            if outro["id"] == orc["id"] or (outro["voz_id"], outro["modelo"]) != (orc["voz_id"], orc["modelo"]):
+            if outro["id"] == orc["id"]:
                 continue
             for p in outro["pedidos"]:
-                if p["estado"] in ("enviado", "incerto", "recebido", "perdido") and p["texto"] == ped["texto"]:
+                if (p["estado"] in ("enviado", "incerto", "recebido", "perdido") and p["texto"] == ped["texto"]
+                        and self._voz_do_pedido(outro, p) == voz):
                     yield outro, p
 
     def _serve(self, orc: dict, ped: dict, outro: dict, p: dict) -> bool:
@@ -926,7 +966,7 @@ class Narracao:
             raise
         try:
             # Um envio só, sem nova tentativa. A resposta vai para o disco antes de qualquer outra coisa.
-            self._receber(orc, ped, self._eleven.falar(ped["texto"], orc["voz_id"], orc["modelo"]))
+            self._receber(orc, ped, self._eleven.falar(ped["texto"], *self._voz_do_pedido(orc, ped)))
         except ErroEleven as e:
             if e.cobrado == "nao":
                 ped["estado"], ped["enviado_em"] = "a_enviar", None
@@ -1053,7 +1093,7 @@ class Narracao:
         """A gravação do histórico que ainda não temos. A resposta normal pode vir sem o id do histórico, então uma
         gravação anterior de mesmo texto só se reconhece pelo áudio."""
         while True:
-            fala = self._eleven.procurar(ped["texto"], orc["voz_id"], orc["modelo"], desde, usados, ate=ate)
+            fala = self._eleven.procurar(ped["texto"], *self._voz_do_pedido(orc, ped), desde, usados, ate=ate)
             if fala is None or hashlib.sha256(fala.audio).hexdigest() not in conhecidos:
                 return fala
             if fala.historico_id is None or fala.historico_id in usados:
