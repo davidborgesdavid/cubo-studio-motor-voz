@@ -180,3 +180,38 @@ def test_resolver_le_o_arquivo_uma_vez(tmp_path):
     cad._registros = lambda: lidas.append(1) or original()
     recusa("VOZ_INVALIDA", cad.resolver, "thalita", "prospecta", lambda: BIBLIOTECA)
     assert len(lidas) == 1
+
+
+def test_achar_confere_o_pedido(tmp_path):
+    cad = novo(tmp_path / "n", JORNALISTA)
+    assert cad.achar("NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3") is None
+    assert cad.achar("JornalistaVoz1234567", "Jornalista Eleven", "prospecta", "eleven_v3") == JORNALISTA
+    recusa("VOZ_JA_EXISTE", cad.achar, "OutraVoz12345678901", "Jornalista Eleven", "prospecta", "eleven_v3")
+    recusa("VOZ_JA_EXISTE", cad.achar, "JornalistaVoz1234567", "Outro Nome", "prospecta", "eleven_v3")
+    recusa("VOZ_JA_EXISTE", cad.achar, "zNEsdgTUa3ndwKry8Xcq", "Elvis", "prospecta", "eleven_v3")
+
+
+@pytest.mark.parametrize("voice_id,nome,dono,modelo", [
+    ("../voices", "Nome", "prospecta", "eleven_v3"), ("curto", "Nome", "prospecta", "eleven_v3"),
+    ("NovaVoz123456789012", "", "prospecta", "eleven_v3"), ("NovaVoz123456789012", "!!!", "prospecta", "eleven_v3"),
+    ("NovaVoz123456789012", "x" * 61, "prospecta", "eleven_v3"),
+    ("NovaVoz123456789012", "Nome", "Prospecta", "eleven_v3"), ("NovaVoz123456789012", "Nome", "vozes", "eleven_v3"),
+    ("NovaVoz123456789012", "Nome", "prospecta", "gpt-4"),
+])
+def test_achar_recusa_entrada_ruim(tmp_path, voice_id, nome, dono, modelo):
+    recusa("ENTRADA_INVALIDA", novo(tmp_path / "n").achar, voice_id, nome, dono, modelo)
+
+
+def test_gravar_e_amostra(tmp_path):
+    cad = novo(tmp_path / "n")
+    r = cad.gravar("NovaVoz123456789012", " Locutor Novo ", "compartilhadas", "eleven_v3", 1_800_000_000.0)
+    assert r == {"slug": "locutor-novo", "nome": "Locutor Novo", "motor": "elevenlabs",
+                 "voice_id": "NovaVoz123456789012", "modelo": "eleven_v3", "dono": "compartilhadas",
+                 "criada_em": 1_800_000_000.0}
+    assert [v.voz for v in cad.eleven()] == ["elvis", "locutor-novo"]
+    assert not cad.tem_amostra("locutor-novo")
+    cad.gravar_amostra("locutor-novo", b"ID3", {"voz": "locutor-novo", "creditos": 262})
+    assert cad.tem_amostra("locutor-novo")
+    assert cad.por_slug("locutor-novo").amostra_url == "narracao/amostras/locutor-novo.mp3"
+    linhas = (tmp_path / "n" / "amostras" / "gastos.jsonl").read_text().splitlines()
+    assert [json.loads(x)["creditos"] for x in linhas] == [262]

@@ -191,6 +191,43 @@ class CadastroVozes:
             validas = [v.voz for v in self._filtrar(eleven, cliente, [])]
         raise VozInvalida(_mensagem(validas), validas)
 
+    def achar(self, voice_id: str, nome: str, dono: str, modelo: str) -> dict | None:
+        """Confere o pedido de cadastro. Devolve o registro se já existe um igual (repetir é seguro); None se é novo."""
+        if not isinstance(voice_id, str) or VOICE_ID_RE.fullmatch(voice_id) is None:
+            raise ErroDeJob("ENTRADA_INVALIDA", "voice_id inválido (letras e números, como aparece na ElevenLabs).")
+        if modelo not in MODELOS_ELEVEN:
+            raise ErroDeJob("ENTRADA_INVALIDA", f"Modelo inválido. Aceitos: {', '.join(MODELOS_ELEVEN)}.")
+        if dono != COMPARTILHADAS and not cliente_valido(dono):
+            raise ErroDeJob("ENTRADA_INVALIDA", "Dono inválido: `compartilhadas` ou o identificador de uma marca.")
+        nome = nome.strip() if isinstance(nome, str) else ""
+        s = slug(nome)
+        if not 1 <= len(nome) <= MAX_NOME or not s:
+            raise ErroDeJob("ENTRADA_INVALIDA", f"Nome inválido (de 1 a {MAX_NOME} caracteres, com letras ou números).")
+        for r in self._registros():
+            igual = (r["voice_id"], r["modelo"], r["dono"]) == (voice_id, modelo, dono)
+            if r["slug"] == s:
+                if igual:
+                    return r
+                raise ErroDeJob("VOZ_JA_EXISTE", f"Já existe a voz `{s}`; escolha outro nome.")
+            if (r["voice_id"], r["modelo"]) == (voice_id, modelo):
+                raise ErroDeJob("VOZ_JA_EXISTE", f"Este voice_id já está cadastrado como `{r['slug']}`.")
+        return None
+
+    def gravar(self, voice_id: str, nome: str, dono: str, modelo: str, agora: float) -> dict:
+        nome = nome.strip()
+        registro = {"slug": slug(nome), "nome": nome, "motor": ELEVEN, "voice_id": voice_id, "modelo": modelo,
+                    "dono": dono, "criada_em": agora}
+        self._gravar_json(self.arquivo, {"vozes": [*self._registros(), registro]})
+        return registro
+
+    def tem_amostra(self, s: str) -> bool:
+        return (self.amostras / f"{s}.mp3").is_file()
+
+    def gravar_amostra(self, s: str, mp3: bytes, gasto: dict) -> None:
+        """O áudio primeiro; a linha do gasto em amostras/gastos.jsonl (fora da conta dos projetos)."""
+        self._gravar_bytes(self.amostras / f"{s}.mp3", mp3)
+        self._acrescentar(self.amostras / "gastos.jsonl", gasto)
+
 
 def _mensagem(validas: list[str]) -> str:
     return "Voz inválida para esta marca." + (f" Válidas: {', '.join(validas)}." if validas else "")
