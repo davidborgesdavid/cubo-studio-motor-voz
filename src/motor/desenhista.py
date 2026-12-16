@@ -33,7 +33,7 @@ class ClienteDesenhistaBase(Protocol):
     def gerar_amostra(self, voz_id: str, versao: str | None = None, refazer: bool = False) -> dict[str, Any]: ...
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
               destino: Path, voz_id: str | None = None, cliente: str | None = None,
-              versao: str | None = None) -> None: ...
+              versao: str | None = None, timeout_s: float | None = None) -> None: ...
     def descarregar(self) -> None: ...
     def saude(self, timeout_s: float | None = None) -> dict[str, Any]: ...
 
@@ -107,10 +107,10 @@ class ClienteDesenhista:
 
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
               destino: Path, voz_id: str | None = None, cliente: str | None = None,
-              versao: str | None = None) -> None:
+              versao: str | None = None, timeout_s: float | None = None) -> None:
         """`voz_id` ("grupo/slug", do GET /vozes) diz exatamente qual pasta; `cliente` limita às vozes dele e às
         compartilhadas. O desenhista confere os dois de novo (sem cliente, só compartilhadas). `versao`: sem ela,
-        a ativa."""
+        a ativa. `timeout_s`: no lugar do timeout do cliente só neste pedido (a narração, que tem prazo)."""
         corpo: dict[str, Any] = {"voz": voz, "texto": texto, "idioma": idioma, "semente": semente}
         if velocidade is not None:
             corpo["velocidade"] = velocidade
@@ -120,7 +120,8 @@ class ClienteDesenhista:
             corpo["cliente"] = cliente
         if versao is not None:
             corpo["versao"] = versao
-        destino.write_bytes(self._pedir("POST", "/falar", json=corpo).content)
+        extra = {"timeout": timeout_s} if timeout_s is not None else {}
+        destino.write_bytes(self._pedir("POST", "/falar", json=corpo, **extra).content)
 
     def descarregar(self) -> None:
         self._pedir("POST", "/descarregar")

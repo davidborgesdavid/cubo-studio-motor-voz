@@ -67,6 +67,7 @@ SEMENTE_PTBR = 7
 # desenhar-voz roda o OmniVoice BR-PT (0.6B, fp16) no serviço desenhista: ~2,7 GB medidos em 04/12/2026.
 VRAM_DESENHAR_MB = 4000
 OMNIVOICE = "omnivoice"  # motor das vozes salvas no desenhista
+TIMEOUT_MINIMO_DESENHISTA_S = 60.0  # fala com prazo: nenhum pedido ao desenhista com menos que isto
 MODELOS_CLONE = [*MODELOS, OMNIVOICE]
 # Sonda de VRAM do /health: curta (a central espera o /health por 2 s) e guardada uns segundos (a fila consulta a
 # cada 5 s e o /health do Voicebox varre o cache do Hugging Face).
@@ -317,10 +318,14 @@ class MotorVoz(Motor):
         self._liberar_desenhista()
         descarregar_modelos(self.cliente, manter=_whisper)
 
-    def processar(self, job: Job, progresso: Progresso) -> list[Path]:
+    def processar(self, job: Job, progresso: Progresso, *, voz_id: str | None = None,
+                  limite_s: float | None = None) -> list[Path]:
+        """`voz_id` e `limite_s` só valem em `falar` e só vêm de dentro do motor (a narração), nunca da central:
+        `voz_id` ("grupo/slug") fala exatamente essa voz OmniVoice (nunca o Voicebox, nunca outra de mesmo nome);
+        `limite_s` é o prazo da fala inteira, levado como timeout a cada pedido ao desenhista."""
         job.saida.mkdir(parents=True, exist_ok=True)
         if job.capacidade == "falar":
-            return self._falar(job, progresso)
+            return self._falar(job, progresso, voz_id=voz_id, limite_s=limite_s)
         if job.capacidade == "clonar-voz":
             return self._clonar(job, progresso)
         if job.capacidade == "listar-vozes":
@@ -517,6 +522,13 @@ class MotorVoz(Motor):
         achadas.sort(key=lambda v: v.get("cliente", COMPARTILHADAS) != cliente)
         return achadas[0] if achadas else None
 
+    def _achar_omni_por_id(self, voz_id: str, cliente: str | None) -> dict[str, Any] | None:
+        """A voz OmniVoice exata (grupo/slug), se `cliente` pode usá-la."""
+        if self.desenhista is None:
+            return None
+        return next((v for v in self._chamar(self.desenhista.listar_vozes)
+                     if v.get("voz_id") == voz_id and _permitida(v, cliente)), None)
+
     def _velocidade_da_versao(self, voz: dict[str, Any], versao: str, cliente: str | None) -> float | None:
         """A velocidade padrão de uma versão que não é a ativa (a lista só traz a da ativa)."""
         assert self.desenhista is not None
@@ -528,7 +540,10 @@ class MotorVoz(Motor):
 
     def _falar_omni(self, job: Job, progresso: Progresso, voz: dict[str, Any], pedacos: list[str | float],
                     idioma: str, formato: str, semente: int | None, velocidade: float | None,
-                    cliente: str | None, campos: dict[str, Any], versao: str | None = None) -> list[Path]:
+                    cliente: str | None, campos: dict[str, Any], versao: str | None = None,
+                    prazo: float | None = None) -> list[Path]:
+        """`prazo` (no relógio do motor): cada pedido ao desenhista leva o tempo que resta como timeout (no mínimo
+        TIMEOUT_MINIMO_DESENHISTA_S) e, vencido o prazo, nenhum trecho novo é pedido."""
         assert self.desenhista is not None
         semente = 0 if semente is None else semente
         self._liberar_voicebox()
@@ -547,8 +562,14 @@ class MotorVoz(Motor):
                 # identidade exata (grupo/slug) + cliente: o desenhista resolve essa pasta e confere o dono de novo. A
                 # versão vai explícita (a ativa da lista), para o fala.json registrar a que falou mesmo se trocarem a
                 # ativa. Todos os trechos com a mesma semente: a voz não muda no meio
+                extra: dict[str, Any] = {}
+                if prazo is not None:
+                    restante = prazo - self._relogio()
+                    if restante <= 0:
+                        raise ErroDeJob("FALHA_FERRAMENTA", "o prazo da fala acabou antes do fim dos trechos")
+                    extra["timeout_s"] = max(TIMEOUT_MINIMO_DESENHISTA_S, restante)
                 self._chamar(self.desenhista.falar, voz["nome"], pedaco, idioma, semente, velocidade, destino,
-                             voz.get("voz_id"), cliente, versao=versao)
+                             voz.get("voz_id"), cliente, versao=versao, **extra)
                 partes.append(destino)
             if len(pedacos) > 1:
                 progresso(0.92, "emendando os trechos")
@@ -578,7 +599,9 @@ class MotorVoz(Motor):
         progresso(1.0, "concluído")
         return [audio, meta]
 
-    def _falar(self, job: Job, progresso: Progresso) -> list[Path]:
+    def _falar(self, job: Job, progresso: Progresso, *, voz_id: str | None = None,
+               limite_s: float | None = None) -> list[Path]:
+        prazo = None if limite_s is None else self._relogio() + limite_s
         p = job.parametros
         voz = _texto_param(p, "voz", obrigatorio=True)
         texto = self._texto_para_falar(job)
@@ -606,21 +629,27 @@ class MotorVoz(Motor):
         # Vozes OmniVoice (sotaque brasileiro) têm prioridade pelo nome, a menos que peçam um motor do Voicebox. A voz
         # vem antes do texto: as tags de som só valem no OmniVoice.
         versao = _versao_param(p)
-        if modelo is None:
+        omni: dict[str, Any] | None = None
+        if voz_id is not None:
+            # a voz exata (a narração): sumiu ou é de outro dono = inexistente, sem cair no Voicebox
+            omni = self._achar_omni_por_id(voz_id, cliente)
+            if omni is None:
+                raise ErroDeJob("VOZ_NAO_ENCONTRADA", f"voz OmniVoice '{voz_id}' não existe")
+        elif modelo is None:
             # voz de outro dono = voz inexistente (mesma mensagem: não confirma que ela existe)
             omni = self._achar_omni(voz, cliente)
-            if omni is not None:
-                pedacos, campos = self._roteiro_falado(texto, idioma, dono_dicionario, normalizar, omnivoice=True)
-                ativa = omni.get("ativa")
-                padrao = _velocidade_padrao(omni)
-                if versao is not None and versao != (ativa or "v1"):
-                    padrao = self._velocidade_da_versao(omni, versao, cliente)
-                # sem velocidade no pedido: a padrão da versão (voz.json "velocidade", ex.: 0.9 = mais cadenciada)
-                if velocidade is None:
-                    velocidade = padrao
-                return self._falar_omni(job, progresso, omni, pedacos, idioma, formato, semente,
-                                        None if velocidade is None else float(velocidade), cliente, campos,
-                                        versao or ativa)
+        if omni is not None:
+            pedacos, campos = self._roteiro_falado(texto, idioma, dono_dicionario, normalizar, omnivoice=True)
+            ativa = omni.get("ativa")
+            padrao = _velocidade_padrao(omni)
+            if versao is not None and versao != (ativa or "v1"):
+                padrao = self._velocidade_da_versao(omni, versao, cliente)
+            # sem velocidade no pedido: a padrão da versão (voz.json "velocidade", ex.: 0.9 = mais cadenciada)
+            if velocidade is None:
+                velocidade = padrao
+            return self._falar_omni(job, progresso, omni, pedacos, idioma, formato, semente,
+                                    None if velocidade is None else float(velocidade), cliente, campos,
+                                    versao or ativa, prazo=prazo)
 
         if versao is not None:
             raise ErroDeJob("ENTRADA_INVALIDA", "versao só vale para vozes OmniVoice (as do Voicebox não têm versões)")

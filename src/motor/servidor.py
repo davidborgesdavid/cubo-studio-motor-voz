@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .app import criar_app
 from .desenhista import ClienteDesenhista
-from .narracao_omni import LIMITE_FALA_S, OmniDoMotor
+from .narracao_omni import OmniDoMotor, limite_do_ambiente
 from .narracao_rotas import abrir_narracao, ler_chaves
 from .pronuncia import pasta_pronuncia
 from .vigia_voicebox import VigiaVoicebox, descarregar_apos_s
@@ -43,9 +43,7 @@ app = criar_app(
 if _narracao is not None:
     # Cena OmniVoice da narração: o mesmo `falar` deste motor, ocupando a vaga de job enquanto fala. Fala que passa de
     # NARRACAO_OMNI_LIMITE_S vira OMNIVOICE_INDISPONIVEL (a narração não fica presa nela).
-    _narracao.ligar_omni(OmniDoMotor(
-        _motor, app.state.executor,
-        limite_fala_s=float(os.environ.get("NARRACAO_OMNI_LIMITE_S", str(LIMITE_FALA_S)))))
+    _narracao.ligar_omni(OmniDoMotor(_motor, app.state.executor, limite_fala_s=limite_do_ambiente(os.environ)))
 
 # Descarrega os modelos do Voicebox também quando ele é usado direto pela UI (VOZ_DESCARREGAR_APOS_S). 0 desliga.
 _ocioso_voicebox = descarregar_apos_s(os.environ)
