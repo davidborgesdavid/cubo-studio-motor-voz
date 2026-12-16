@@ -247,7 +247,7 @@ class DesenhistaFalso:
             raise self.erro
         self.falas.append({"voz": voz, "texto": texto, "idioma": idioma, "semente": semente,
                            "velocidade": velocidade, "voz_id": voz_id, "cliente": cliente, "versao": versao,
-                           "timeout_s": timeout_s})
+                           **({"timeout_s": timeout_s} if timeout_s is not None else {})})
         escrever_wav(destino)
 
     def gerar_amostra(self, voz_id: str, versao: str | None = None, refazer: bool = False) -> dict[str, Any]:
