@@ -38,7 +38,9 @@ FRASE_AMOSTRA = ("Olá. Essa é a minha voz, criada pelo Cubo Studio. Uma ferram
                  "produzir vozes. Isso aqui é um teste. E aí, o que achou? Clique no link, e confira as nossas "
                  "novidades e promoções. Comenta, eu quero, que eu te mando o link agora!")
 AVISO_OMNIVOICE = "Voz OmniVoice: pesos CC-BY-NC (uso interno). Usar em peça publicada é decisão do David."
-_CAMPOS = {"slug", "nome", "voice_id", "modelo", "dono"}
+VERSAO_RE = re.compile(r"v\d+")
+SLUG_RE = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
+_CAMPOS = {"slug", "nome", "motor", "voice_id", "modelo", "dono"}
 
 
 def cliente_valido(cliente: object) -> bool:
@@ -87,10 +89,12 @@ def da_biblioteca(v: dict[str, Any]) -> VozNarracao | None:
     omni_id = v.get("voz_id")
     if not isinstance(omni_id, str) or OMNI_ID_RE.fullmatch(omni_id) is None:
         return None
-    versao = v["ativa"] if isinstance(v.get("ativa"), str) else "v1"
+    versao = v.get("ativa")
+    if not isinstance(versao, str) or VERSAO_RE.fullmatch(versao) is None:
+        return None
     amostra = v.get("amostra")
     return VozNarracao(voz=PREFIXO_OMNI + omni_id, nome=str(v.get("nome") or omni_id), motor=OMNIVOICE,
-                       dono=str(v.get("cliente") or COMPARTILHADAS), voz_id=PREFIXO_OMNI + omni_id,
+                       dono=omni_id.split("/")[0], voz_id=PREFIXO_OMNI + omni_id,
                        modelo=f"{OMNIVOICE}-{versao}",
                        amostra_url=f"vozes-omni/{amostra}" if isinstance(amostra, str) else None,
                        omni_id=omni_id, versao=versao)
@@ -113,15 +117,29 @@ class CadastroVozes:
 
     def garantir(self) -> None:
         """Na subida: sem o arquivo, cria com a Elvis (a voz da tabela fixa de antes). Não mexe num que já existe."""
-        self.amostras.mkdir(exist_ok=True)
+        self.amostras.mkdir(parents=True, exist_ok=True)
         if not self.arquivo.exists():
             self._gravar_json(self.arquivo, {"vozes": [dict(ELVIS)]})
+
+    @staticmethod
+    def _registro_valido(r: object) -> bool:
+        if not isinstance(r, dict) or not _CAMPOS <= r.keys():
+            return False
+        if not all(isinstance(r[c], str) for c in _CAMPOS):
+            return False
+        return (SLUG_RE.fullmatch(r["slug"]) is not None and r["motor"] == ELEVEN and bool(r["nome"])
+                and bool(r["modelo"]) and VOICE_ID_RE.fullmatch(r["voice_id"]) is not None
+                and (r["dono"] == COMPARTILHADAS or cliente_valido(r["dono"])))
 
     def _registros(self) -> list[dict]:
         try:
             regs = json.loads(self.arquivo.read_bytes())["vozes"]
-            if not all(isinstance(r, dict) and _CAMPOS <= r.keys() for r in regs):
+            if not isinstance(regs, list) or not all(self._registro_valido(r) for r in regs):
                 raise ValueError
+            if len({r["slug"] for r in regs}) != len(regs):
+                raise ValueError
+            if not any(r["slug"] == ELVIS["slug"] for r in regs):
+                regs = [dict(ELVIS), *regs]  # a Elvis nunca some (as cenas guardadas dependem dela)
             return regs
         except FileNotFoundError:
             return [dict(ELVIS)]
@@ -139,23 +157,40 @@ class CadastroVozes:
         return [self._da_eleven(r) for r in self._registros()]
 
     def por_slug(self, s: str) -> VozNarracao:
-        return next(v for v in self.eleven() if v.voz == s)
+        vozes = self.eleven()
+        achada = next((v for v in vozes if v.voz == s), None)
+        if achada is None:
+            validas = [v.voz for v in vozes]
+            raise VozInvalida(_mensagem(validas), validas)
+        return achada
+
+    @staticmethod
+    def _filtrar(eleven: list[VozNarracao], cliente: str | None, omni: list[dict]) -> list[VozNarracao]:
+        todas = eleven + [v for v in map(da_biblioteca, omni) if v is not None]
+        return [v for v in todas if permitida(v, cliente)]
 
     def disponiveis(self, cliente: str | None, omni: list[dict]) -> list[VozNarracao]:
         """As vozes que a marca pode usar: ElevenLabs do cadastro e OmniVoice da biblioteca. Sem marca: só as
         compartilhadas."""
-        todas = self.eleven() + [v for v in map(da_biblioteca, omni) if v is not None]
-        return [v for v in todas if permitida(v, cliente)]
+        return self._filtrar(self.eleven(), cliente, omni)
 
-    def resolver(self, voz: str, cliente: str, listar_omni: Callable[[], list[dict]]) -> VozNarracao:
+    def resolver(self, voz: object, cliente: str, listar_omni: Callable[[], list[dict]]) -> VozNarracao:
         """A voz pedida, se a marca pode usá-la. A biblioteca OmniVoice só é consultada para `omnivoice:`."""
-        omni = listar_omni() if voz.startswith(PREFIXO_OMNI) else None
-        candidatas = self.eleven() + [v for v in map(da_biblioteca, omni or []) if v is not None]
-        achada = next((v for v in candidatas if v.voz == voz and permitida(v, cliente)), None)
+        eleven = self.eleven()  # o arquivo é lido uma vez por pedido
+        omni: list[dict] | None = None
+        if isinstance(voz, str) and voz.startswith(PREFIXO_OMNI):
+            omni = listar_omni()
+            achada = next((v for v in self._filtrar([], cliente, omni) if v.voz == voz), None)
+        else:
+            achada = next((v for v in self._filtrar(eleven, cliente, []) if v.voz == voz), None)
         if achada is not None:
             return achada
         try:
-            validas = [v.voz for v in self.disponiveis(cliente, omni if omni is not None else listar_omni())]
+            validas = [v.voz for v in self._filtrar(eleven, cliente, omni if omni is not None else listar_omni())]
         except ErroDeJob:  # a biblioteca fora do ar não impede de dizer quais ElevenLabs valem
-            validas = [v.voz for v in self.disponiveis(cliente, [])]
-        raise VozInvalida(f"Voz inválida para esta marca. Válidas: {', '.join(validas)}.", validas)
+            validas = [v.voz for v in self._filtrar(eleven, cliente, [])]
+        raise VozInvalida(_mensagem(validas), validas)
+
+
+def _mensagem(validas: list[str]) -> str:
+    return "Voz inválida para esta marca." + (f" Válidas: {', '.join(validas)}." if validas else "")

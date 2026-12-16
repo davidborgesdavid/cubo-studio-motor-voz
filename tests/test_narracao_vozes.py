@@ -121,3 +121,62 @@ def test_slug():
     assert slug("Jornalista (ElevenLabs)") == "jornalista-elevenlabs"
     assert slug("  Voz Ágil ") == "voz-agil"
     assert slug("!!!") == ""
+
+
+def test_dono_omnivoice_vem_do_grupo_e_nao_do_campo_cliente():
+    sem = da_biblioteca({"nome": "x", "voz_id": "ornamentare/voz-orna", "ativa": "v1"})
+    assert sem.dono == "ornamentare"
+    diverge = da_biblioteca({"nome": "x", "cliente": "compartilhadas", "voz_id": "ornamentare/voz-orna", "ativa": "v1"})
+    assert diverge.dono == "ornamentare"
+
+
+@pytest.mark.parametrize("ativa", [None, "", "abc", 3])
+def test_voz_sem_versao_ativa_valida_fica_de_fora(ativa):
+    assert da_biblioteca({"nome": "x", "voz_id": "ornamentare/voz-orna", "ativa": ativa}) is None
+
+
+def test_por_slug_inexistente_e_voz_invalida(tmp_path):
+    e = recusa("VOZ_INVALIDA", novo(tmp_path / "n", JORNALISTA).por_slug, "thalita")
+    assert e.vozes == ["elvis", "jornalista-eleven"]
+
+
+@pytest.mark.parametrize("conteudo", [
+    {"vozes": {}}, {"vozes": "elvis"}, [], {"outro": 1}, {"vozes": [1]},
+    {"vozes": [{"slug": "x"}]},
+    {"vozes": [{**JORNALISTA, "slug": "Maiuscula"}]},
+    {"vozes": [{**JORNALISTA, "dono": "Dono Ruim"}]},
+    {"vozes": [{**JORNALISTA, "voice_id": "curto"}]},
+    {"vozes": [{**JORNALISTA, "motor": "omnivoice"}]},
+    {"vozes": [JORNALISTA, JORNALISTA]},
+])
+def test_cadastro_com_esquema_errado_e_ilegivel(tmp_path, conteudo):
+    cad = novo(tmp_path / "n")
+    (tmp_path / "n" / "vozes.json").write_text(json.dumps(conteudo))
+    recusa("NARRACAO_FALHOU", cad.eleven)
+
+
+def test_lista_vazia_nao_some_com_a_elvis(tmp_path):
+    cad = novo(tmp_path / "n")
+    (tmp_path / "n" / "vozes.json").write_text(json.dumps({"vozes": []}))
+    assert [v.voz for v in cad.eleven()] == ["elvis"]
+
+
+def test_garantir_cria_pastas_intermediarias(tmp_path):
+    CadastroVozes(tmp_path / "a" / "b", gravar_json=lambda c, d: c.write_text(json.dumps(d)),
+                  gravar_bytes=lambda c, b: c.write_bytes(b), acrescentar=_acrescentar).garantir()
+    assert (tmp_path / "a" / "b" / "amostras").is_dir()
+
+
+@pytest.mark.parametrize("voz", [None, 3, ["elvis"]])
+def test_voz_que_nao_e_texto_e_invalida(tmp_path, voz):
+    assert recusa("VOZ_INVALIDA", novo(tmp_path / "n").resolver, voz, "cubo", lambda: BIBLIOTECA).vozes == [
+        "elvis", JORNAL_OMNI]
+
+
+def test_resolver_le_o_arquivo_uma_vez(tmp_path):
+    cad = novo(tmp_path / "n", JORNALISTA)
+    lidas = []
+    original = cad._registros
+    cad._registros = lambda: lidas.append(1) or original()
+    recusa("VOZ_INVALIDA", cad.resolver, "thalita", "prospecta", lambda: BIBLIOTECA)
+    assert len(lidas) == 1
