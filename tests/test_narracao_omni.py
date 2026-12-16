@@ -11,6 +11,7 @@ from motor.executor import Executor
 from motor.narracao import Narracao, _Parada
 from motor.narracao_omni import OmniDoMotor
 from motor.narracao_texto import Cena
+from motor.voz import MotorVoz
 from tests.test_narracao import ElevenFalso, Relogio, mp3s, sem_espera  # noqa: F401 (fixtures)
 
 VOZ = {"nome": "Cubo Doce 1", "voz_id": "compartilhadas/cubo-doce-1", "versao": "v1"}
@@ -155,8 +156,7 @@ def test_narracao_com_fala_travada_falha_e_se_retoma(motor, desenhista_falso, ro
     solta = travar_fala(desenhista_falso)
     ex = Executor(motor, root)
     nar = Narracao(ElevenFalso(mp3s), tmp_path / "narracao", Relogio())
-    omni = OmniDoMotor(motor, ex, limite_fala_s=0.05)
-    nar.ligar_omni(omni)
+    nar.ligar_omni(OmniDoMotor(motor, ex, limite_fala_s=0.05))
     est = nar.estimar("p1", [Cena(id="c1", texto="Oi gente.")], voz="omnivoice:compartilhadas/cubo-doce-1")
     with pytest.raises(ErroDeJob) as e:
         nar.gerar("p1", est["orcamento"], 120)
@@ -165,5 +165,95 @@ def test_narracao_com_fala_travada_falha_e_se_retoma(motor, desenhista_falso, ro
     assert orc["estado"] == "falhou" and [p["estado"] for p in orc["pedidos"]] == ["a_enviar"]
     solta.set()
     ate(lambda: not ex.ocupado)
-    omni._limite_fala_s = 30  # a fala de verdade (ffmpeg) passa de 0,05 s
+    nar.ligar_omni(OmniDoMotor(motor, ex))  # limite normal: a fala de verdade (ffmpeg) passa de 0,05 s
     assert nar.gerar("p1", est["orcamento"], 120)["situacao"] == "pronto"
+
+
+# --- correções da revisão --------------------------------------------------------------------------------------------
+
+def test_fala_leva_ao_desenhista_o_limite_restante(motor, desenhista_falso, root):
+    ex = Executor(motor, root)
+    OmniDoMotor(motor, ex, limite_fala_s=300).falar(VOZ, "cubo", "Oi.", 0, nada)
+    OmniDoMotor(motor, ex, limite_fala_s=10).falar(VOZ, "cubo", "Oi.", 0, nada)
+    [primeira, segunda] = [f["timeout_s"] for f in desenhista_falso.falas]
+    assert 290 < primeira <= 300 and segunda == modulo.TIMEOUT_MINIMO_S == 60
+
+
+def test_prazo_vencido_nao_fala_o_proximo_trecho(cliente_falso, desenhista_falso, root):
+    relogio = RelogioMonotonico()
+    original = desenhista_falso.falar
+
+    def demorada(*args, **kwargs):  # cada trecho leva 100 s no relógio do motor
+        relogio.t += 100
+        return original(*args, **kwargs)
+    desenhista_falso.falar = demorada
+    m = MotorVoz(cliente_falso, timeout_s=30, intervalo_s=0.01, desenhista=desenhista_falso, relogio=relogio)
+    with pytest.raises(ErroDeJob) as e:
+        OmniDoMotor(m, Executor(m, root), limite_fala_s=150).falar(VOZ, "cubo", "Um. [pausa] Dois. [pausa] Tres.",
+                                                                   0, nada)
+    assert e.value.codigo == "OMNIVOICE_INDISPONIVEL"
+    assert [f["timeout_s"] for f in desenhista_falso.falas] == [150, 60]
+
+
+def test_fala_a_voz_exata_do_orcamento_mesmo_com_nome_repetido(motor, desenhista_falso, root):
+    desenhista_falso.vozes.append({"nome": "Cubo Doce 1", "idioma": "pt", "descricao": "a da marca",
+                                   "cliente": "cubo", "voz_id": "cubo/cubo-doce-1", "origem": "clonada",
+                                   "ativa": "v1", "versoes": 1})
+    OmniDoMotor(motor, Executor(motor, root)).falar(VOZ, "cubo", "Oi.", 0, nada)
+    assert desenhista_falso.falas[0]["voz_id"] == "compartilhadas/cubo-doce-1"
+
+
+@pytest.mark.parametrize("versao", ["v1", None])
+def test_voz_que_sumiu_nunca_cai_no_voicebox(motor, cliente_falso, desenhista_falso, root, versao):
+    cliente_falso.perfis["p-doce"] = {"id": "p-doce", "name": "Cubo Doce 1", "language": "pt", "voice_type": "cloned",
+                                      "default_engine": "qwen", "sample_count": 1, "description": None}
+    desenhista_falso.vozes = [v for v in desenhista_falso.vozes if v["voz_id"] != VOZ["voz_id"]]
+    with pytest.raises(ErroDeJob) as e:
+        OmniDoMotor(motor, Executor(motor, root)).falar({**VOZ, "versao": versao}, "cubo", "Oi.", 0, nada)
+    assert e.value.codigo == "VOZ_INVALIDA"
+    assert cliente_falso.pedidos == [] and desenhista_falso.falas == []
+
+
+def test_voz_de_outra_marca_pelo_id_e_invalida(motor, desenhista_falso, root):
+    voz = {"nome": "Voz Orna", "voz_id": "ornamentare/voz-orna", "versao": "v1"}
+    with pytest.raises(ErroDeJob) as e:
+        OmniDoMotor(motor, Executor(motor, root)).falar(voz, "cubo", "Oi.", 0, nada)
+    assert e.value.codigo == "VOZ_INVALIDA" and desenhista_falso.falas == []
+
+
+def test_parada_durante_a_fala_chega_como_parada_e_a_vaga_segue_com_a_fala(motor, desenhista_falso, root, tmp_path,
+                                                                           mp3s, monkeypatch):
+    monkeypatch.setattr(modulo, "PASSO_FALA_S", 0.01)
+    solta = travar_fala(desenhista_falso)
+    nar = Narracao(ElevenFalso(mp3s), tmp_path / "narracao", Relogio())
+    esperas = []
+
+    def esperar(s):
+        esperas.append(s)
+        nar.parar()
+        nar._esperar(s)
+    ex = Executor(motor, root)
+    with pytest.raises(_Parada) as e:
+        OmniDoMotor(motor, ex).falar(VOZ, "cubo", "Oi.", 0, esperar)
+    assert type(e.value) is _Parada and esperas == [0]
+    assert ex.ocupado  # a fala presa ainda usa a GPU
+    solta.set()
+    ate(lambda: not ex.ocupado)
+
+
+def test_erro_qualquer_na_fala_vira_indisponivel(motor, root, monkeypatch):
+    def quebra(job, progresso, **_):
+        raise OSError("disco")
+    monkeypatch.setattr(motor, "processar", quebra)
+    ex = Executor(motor, root)
+    with pytest.raises(ErroDeJob) as e:
+        OmniDoMotor(motor, ex).falar(VOZ, "cubo", "Oi.", 0, nada)
+    assert e.value.codigo == "OMNIVOICE_INDISPONIVEL" and not ex.ocupado
+
+
+@pytest.mark.parametrize("valor, esperado", [(None, None), ("120", 120.0), ("abc", None), ("0", None), ("-5", None),
+                                             ("nan", None), ("inf", None)])
+def test_limite_do_ambiente(valor, esperado, caplog):
+    env = {} if valor is None else {"NARRACAO_OMNI_LIMITE_S": valor}
+    assert modulo.limite_do_ambiente(env) == (modulo.LIMITE_FALA_S if esperado is None else esperado)
+    assert ("NARRACAO_OMNI_LIMITE_S" in caplog.text) == (valor is not None and esperado is None)

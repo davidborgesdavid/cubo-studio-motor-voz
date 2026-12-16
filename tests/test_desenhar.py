@@ -144,6 +144,19 @@ def test_cliente_http(tmp_path):
     assert e.value.status == 422 and e.value.detalhe == "idioma ruim"
 
 
+def test_cliente_http_falar_com_timeout_proprio(tmp_path):
+    vistos = []
+
+    def tratar(pedido: httpx.Request) -> httpx.Response:
+        vistos.append(pedido.extensions["timeout"]["read"])
+        return httpx.Response(200, content=b"RIFFxxxx")
+
+    cliente = ClienteDesenhista("http://d:8100", transporte=httpx.MockTransport(tratar))
+    cliente.falar("Cubo Doce 1", "oi", "pt", 0, None, tmp_path / "a.wav")
+    cliente.falar("Cubo Doce 1", "oi", "pt", 0, None, tmp_path / "a.wav", timeout_s=75.0)
+    assert vistos == [1800.0, 75.0]
+
+
 def test_cliente_http_vozes(tmp_path):
     def tratar(pedido: httpx.Request) -> httpx.Response:
         if pedido.method == "GET":

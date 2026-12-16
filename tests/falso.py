@@ -242,11 +242,12 @@ class DesenhistaFalso:
 
     def falar(self, voz: str, texto: str, idioma: str, semente: int, velocidade: float | None,
               destino: Path, voz_id: str | None = None, cliente: str | None = None,
-              versao: str | None = None) -> None:
+              versao: str | None = None, timeout_s: float | None = None) -> None:
         if self.erro is not None:
             raise self.erro
         self.falas.append({"voz": voz, "texto": texto, "idioma": idioma, "semente": semente,
-                           "velocidade": velocidade, "voz_id": voz_id, "cliente": cliente, "versao": versao})
+                           "velocidade": velocidade, "voz_id": voz_id, "cliente": cliente, "versao": versao,
+                           "timeout_s": timeout_s})
         escrever_wav(destino)
 
     def gerar_amostra(self, voz_id: str, versao: str | None = None, refazer: bool = False) -> dict[str, Any]:
