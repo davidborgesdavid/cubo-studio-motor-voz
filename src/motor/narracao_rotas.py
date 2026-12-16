@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import fcntl
+import functools
 import hmac
 import logging
 import os
@@ -23,8 +24,9 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from .base import ErroDeJob
 from .eleven import Eleven
-from .narracao import Narracao
+from .narracao import CLIENTE_ANTIGO, Narracao
 from .narracao_texto import Cena
+from .narracao_vozes import MODELO_PADRAO, VozInvalida, cliente_valido
 
 log = logging.getLogger(__name__)
 
@@ -47,7 +49,8 @@ CODIGOS: dict[str, tuple[int, str]] = {
     "NARRACAO_DESLIGADA": (503, "nao"), "ORCAMENTO_INVALIDO": (404, "nao"), "SALDO_INSUFICIENTE": (402, "nao"),
     "SALDO_INDISPONIVEL": (502, "nao"), "CHAVE_RECUSADA": (502, "nao"), "VOZ_OCUPADA": (429, "nao"),
     "VOZ_INCERTA": (502, "talvez"), "TEMPOS_INESPERADOS": (502, "sim"), "FFMPEG_FALHOU": (502, "sim"),
-    "NARRACAO_FALHOU": (500, "talvez"), "ENTRADA_INVALIDA": (400, "nao"),
+    "NARRACAO_FALHOU": (500, "talvez"), "ENTRADA_INVALIDA": (400, "nao"), "VOZ_INVALIDA": (422, "nao"),
+    "VOZ_JA_EXISTE": (409, "nao"), "OMNIVOICE_INDISPONIVEL": (503, "nao"),
 }
 
 
@@ -106,7 +109,7 @@ class _Corpo(BaseModel):
 
 class CorpoEstimar(_Corpo):
     cenas: list[Cena]
-    voz: str = "elvis"
+    voz: str = Field(default="elvis", max_length=120)
     refazer: list[str] = []
     inteira: bool = False
 
@@ -116,15 +119,23 @@ class CorpoGerar(_Corpo):
     espera_s: float = Field(default=0, ge=0, le=45)
 
 
+class CorpoVoz(_Corpo):
+    voice_id: str = Field(max_length=64)
+    nome: str = Field(max_length=200)
+    dono: str = Field(max_length=64)
+    modelo: str = Field(default=MODELO_PADRAO, max_length=64)
+
+
 # --- rotas -------------------------------------------------------------------------------------------------------
 
-def _erro(codigo: str, mensagem: str) -> JSONResponse:
+def _erro(codigo: str, mensagem: str, extra: dict[str, Any] | None = None) -> JSONResponse:
     http, cobrado = CODIGOS.get(codigo, CODIGOS["NARRACAO_FALHOU"])
     if codigo not in CODIGOS:
-        codigo, mensagem = "NARRACAO_FALHOU", "A narração falhou por um erro interno."
+        codigo, mensagem, extra = "NARRACAO_FALHOU", "A narração falhou por um erro interno.", None
     if codigo == "FFMPEG_FALHOU":
         mensagem = MSG_FFMPEG
-    return JSONResponse(status_code=http, content={"codigo": codigo, "mensagem": mensagem, "cobrado": cobrado})
+    return JSONResponse(status_code=http, content={"codigo": codigo, "mensagem": mensagem, "cobrado": cobrado,
+                                                   **(extra or {})})
 
 
 def _invalido(mensagem: str = "Corpo inválido. Confira os campos e os tamanhos.") -> JSONResponse:
@@ -146,19 +157,23 @@ async def _ler_corpo(request: Request) -> bytes | None:
 
 
 def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motivo_desligada: str | None = None) -> None:
+    """As rotas de projeto são `async def` que só fazem trabalho leve no laço (chave, corpo até 64 KB) e mandam o
+    resto para uma thread (`executar`): nada da narração bloqueia o servidor."""
     esperada = chave.get_secret_value().encode()
     sem_chave = (MSG_SEM_CHAVE if motivo_desligada is None else
                  f"A voz da ElevenLabs está desligada neste estúdio: {motivo_desligada}. "
                  "Quem cuida disso é o Wellington.")
 
-    def barrar(request: Request, projeto: str) -> JSONResponse | None:
+    def barrar(request: Request, cliente: str = CLIENTE_ANTIGO, projeto: str | None = None) -> JSONResponse | None:
         enviada = request.headers.get(CABECALHO, "").encode("latin-1", "replace")
         if not hmac.compare_digest(enviada, esperada):
             return JSONResponse(status_code=401, content={"codigo": "NAO_AUTORIZADO",
                                                           "mensagem": "Chave da narração ausente ou errada."})
         if not narracao.ligada:
             return _erro("NARRACAO_DESLIGADA", sem_chave)
-        if not _PROJETO.fullmatch(projeto):
+        if not cliente_valido(cliente):
+            return _invalido("Marca inválida.")
+        if projeto is not None and not _PROJETO.fullmatch(projeto):
             return _invalido("Nome de projeto inválido.")
         return None
 
@@ -172,7 +187,7 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
         try:
             resultado = await to_thread.run_sync(fn, *args)
         except ErroDeJob as e:
-            return _erro(e.codigo, e.mensagem)
+            return _erro(e.codigo, e.mensagem, {"vozes": e.vozes} if isinstance(e, VozInvalida) else None)
         except Exception as e:  # noqa: BLE001 - sem detalhe: nada do pedido nem do erro vai para a resposta ou o log
             log.error("Erro inesperado na narração (%s).", type(e).__name__)
             return _erro("NARRACAO_FALHOU", "")
@@ -180,9 +195,12 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
             vagas.release()
         return JSONResponse(content=resultado)
 
-    @app.post("/narracao/{projeto}/estimar")
-    async def estimar(projeto: str, request: Request) -> JSONResponse:
-        if (r := barrar(request, projeto)) is not None:
+    def com_marca(fn: Any, cliente: str | None) -> Any:
+        """Rota nova passa a marca; a antiga chama como sempre chamou (vale cubo)."""
+        return fn if cliente is None else functools.partial(fn, cliente=cliente)
+
+    async def _estimar(request: Request, cliente: str | None, projeto: str) -> JSONResponse:
+        if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
             return r
         bruto = await _ler_corpo(request)
         if bruto is None:
@@ -191,11 +209,11 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
             corpo = CorpoEstimar.model_validate_json(bruto)
         except ValidationError:
             return _invalido()
-        return await executar(narracao.estimar, projeto, corpo.cenas, corpo.voz, corpo.refazer, corpo.inteira)
+        return await executar(com_marca(narracao.estimar, cliente), projeto, corpo.cenas, corpo.voz, corpo.refazer,
+                              corpo.inteira)
 
-    @app.post("/narracao/{projeto}/gerar")
-    async def gerar(projeto: str, request: Request) -> JSONResponse:
-        if (r := barrar(request, projeto)) is not None:
+    async def _gerar(request: Request, cliente: str | None, projeto: str) -> JSONResponse:
+        if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
             return r
         bruto = await _ler_corpo(request)
         if bruto is None:
@@ -204,20 +222,52 @@ def registrar_narracao(app: FastAPI, narracao: Narracao, chave: SecretStr, motiv
             corpo = CorpoGerar.model_validate_json(bruto)
         except ValidationError:
             return _invalido()
-        return await executar(narracao.gerar, projeto, corpo.orcamento, corpo.espera_s)
+        return await executar(com_marca(narracao.gerar, cliente), projeto, corpo.orcamento, corpo.espera_s)
 
-    def _pacote(projeto: str, orcamento: str) -> dict[str, Any]:
-        cenas = narracao.pacote(projeto, orcamento)
+    def montar_pacote(cliente: str | None, projeto: str, orcamento: str) -> dict[str, Any]:
+        cenas = com_marca(narracao.pacote, cliente)(projeto, orcamento)
         return {"cenas": [{**c, "mp3": base64.b64encode(c["mp3"]).decode("ascii")} for c in cenas]}
+
+    async def _pacote(request: Request, cliente: str | None, projeto: str, orcamento: str) -> JSONResponse:
+        if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
+            return r
+        return await executar(montar_pacote, cliente, projeto, orcamento)
+
+    async def _conta(request: Request, cliente: str | None, projeto: str) -> JSONResponse:
+        if (r := barrar(request, cliente or CLIENTE_ANTIGO, projeto)) is not None:
+            return r
+        return await executar(com_marca(narracao.conta, cliente), projeto)
+
+    # --- por marca (as da central nova) ---
+    @app.post("/narracao/{cliente}/{projeto}/estimar")
+    async def estimar_marca(cliente: str, projeto: str, request: Request) -> JSONResponse:
+        return await _estimar(request, cliente, projeto)
+
+    @app.post("/narracao/{cliente}/{projeto}/gerar")
+    async def gerar_marca(cliente: str, projeto: str, request: Request) -> JSONResponse:
+        return await _gerar(request, cliente, projeto)
+
+    @app.get("/narracao/{cliente}/{projeto}/pacote/{orcamento}")
+    async def pacote_marca(cliente: str, projeto: str, orcamento: str, request: Request) -> JSONResponse:
+        return await _pacote(request, cliente, projeto, orcamento)
+
+    @app.get("/narracao/{cliente}/{projeto}")
+    async def conta_marca(cliente: str, projeto: str, request: Request) -> JSONResponse:
+        return await _conta(request, cliente, projeto)
+
+    # --- antigas: valem como cubo até a central migrar ---
+    @app.post("/narracao/{projeto}/estimar")
+    async def estimar(projeto: str, request: Request) -> JSONResponse:
+        return await _estimar(request, None, projeto)
+
+    @app.post("/narracao/{projeto}/gerar")
+    async def gerar(projeto: str, request: Request) -> JSONResponse:
+        return await _gerar(request, None, projeto)
 
     @app.get("/narracao/{projeto}/pacote/{orcamento}")
     async def pacote(projeto: str, orcamento: str, request: Request) -> JSONResponse:
-        if (r := barrar(request, projeto)) is not None:
-            return r
-        return await executar(_pacote, projeto, orcamento)
+        return await _pacote(request, None, projeto, orcamento)
 
     @app.get("/narracao/{projeto}")
     async def conta(projeto: str, request: Request) -> JSONResponse:
-        if (r := barrar(request, projeto)) is not None:
-            return r
-        return await executar(narracao.conta, projeto)
+        return await _conta(request, None, projeto)
