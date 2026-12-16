@@ -20,6 +20,7 @@ FUSO = ZoneInfo("America/Sao_Paulo")
 TEMPO_FALAR_S = 180.0
 TEMPO_CURTO_S = 10.0
 _CHAVE_VALIDA = re.compile(r"[\x21-\x7e]+")
+_VOZ_ID = re.compile(r"[A-Za-z0-9]{10,40}")
 MARCAS_DE_SALDO = ("quota_exceeded", "insufficient_credits")
 
 for _nome in ("httpx", "httpcore"):
@@ -145,6 +146,25 @@ class Eleven:
         if resultado is None:
             raise indisponivel
         return resultado
+
+    def conferir_voz(self, voz_id: str) -> bool:
+        """Se a voz existe e está na conta (GET /v1/voices/{id}). Só leitura, não gasta. A chave precisa da
+        permissão de ler vozes; sem ela, CHAVE_RECUSADA."""
+        if not isinstance(voz_id, str) or not _VOZ_ID.fullmatch(voz_id):
+            return False
+        resp: httpx.Response | None = None
+        try:
+            resp = self._pedir("GET", f"/v1/voices/{voz_id}", TEMPO_CURTO_S)
+        except ErroEleven as e:
+            if e.codigo == "CHAVE_RECUSADA":
+                raise
+        if resp is not None and resp.status_code == 200:
+            return True
+        if resp is not None and resp.status_code in (400, 404, 422):
+            return False
+        if resp is not None and resp.status_code in (401, 403):
+            raise ErroEleven("CHAVE_RECUSADA", "A ElevenLabs recusou a chave ou a permissão.", "nao")
+        raise ErroEleven("VOZ_OCUPADA", "Não deu para consultar a voz na ElevenLabs agora.", "nao")
 
     def procurar(self, texto: str, voz_id: str, modelo: str, desde: int, usados: set[str],
                  ate: int | None = None) -> Fala | None:

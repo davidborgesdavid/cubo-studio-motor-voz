@@ -284,3 +284,40 @@ def test_chave_nao_fica_em_variavel_local_dos_quadros():
     with pytest.raises(ErroEleven) as e:
         cliente(lambda req: httpx.Response(500, json={})).falar("oi", "v", "m")
     sem_chave(e.value)
+
+
+def test_conferir_voz_le_a_voz_na_conta():
+    vistos = []
+
+    def handler(req):
+        vistos.append(req)
+        return httpx.Response(200, json={"voice_id": "abc1234567890", "name": "x"})
+    assert cliente(handler).conferir_voz("abc1234567890") is True
+    assert str(vistos[0].url) == "https://api.elevenlabs.io/v1/voices/abc1234567890"
+    assert vistos[0].method == "GET" and vistos[0].headers["xi-api-key"] == CHAVE
+
+
+@pytest.mark.parametrize("status", [400, 404, 422])
+def test_conferir_voz_que_nao_existe(status):
+    assert cliente(lambda req: httpx.Response(status, json={"detail": "voice_not_found"})).conferir_voz(
+        "abc1234567890") is False
+
+
+@pytest.mark.parametrize("status,codigo", [(401, "CHAVE_RECUSADA"), (403, "CHAVE_RECUSADA"), (500, "VOZ_OCUPADA"),
+                                           (429, "VOZ_OCUPADA")])
+def test_conferir_voz_erro_nunca_diz_que_cobrou(status, codigo):
+    with pytest.raises(ErroEleven) as e:
+        cliente(lambda req: httpx.Response(status, json={})).conferir_voz("abc1234567890")
+    assert (e.value.codigo, e.value.cobrado) == (codigo, "nao")
+
+
+def test_conferir_voz_sem_rede_e_ocupada():
+    def handler(req):
+        raise httpx.ReadTimeout("x")
+    with pytest.raises(ErroEleven) as e:
+        cliente(handler).conferir_voz("abc1234567890")
+    assert (e.value.codigo, e.value.cobrado) == ("VOZ_OCUPADA", "nao")
+
+
+def test_conferir_voz_com_id_estranho_nem_pergunta():
+    assert cliente(lambda req: pytest.fail("não devia pedir")).conferir_voz("../user") is False
