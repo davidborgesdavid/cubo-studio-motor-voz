@@ -223,11 +223,12 @@ def test_tabela_de_codigos(motor, raiz, tmp_path, codigo, http, cobrado):
         def parar(self):
             pass
 
-        def conta(self, projeto):
+        def conta(self, projeto, **kw):
             raise ErroDeJob(codigo, "mensagem do erro")
 
+    # pela rota por marca: nas antigas, os códigos novos viram os da central antiga (teste mais abaixo)
     with TestClient(montar(motor, tmp_path, Quebrada())) as c:
-        r = c.get("/narracao/p1", headers=H)
+        r = c.get("/narracao/cubo/p1", headers=H)
     assert r.status_code == http
     corpo = r.json()
     assert corpo["codigo"] == codigo and corpo["cobrado"] == cobrado
