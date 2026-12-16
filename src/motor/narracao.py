@@ -38,8 +38,8 @@ from motor.eleven import FUSO, Eleven, ErroEleven, Fala, Saldo
 from motor.narracao_omni import VozesOmni
 from motor.narracao_texto import (Cena, conferir_cenas, cortar_mp3, dividir, duracao_estimada, juntar, palavras,
                                   por_pausas)
-from motor.narracao_vozes import (AVISO_OMNIVOICE, ELEVEN, OMNIVOICE, CadastroVozes, VozNarracao, cliente_valido,
-                                  da_biblioteca, permitida)
+from motor.narracao_vozes import (AVISO_OMNIVOICE, ELEVEN, FRASE_AMOSTRA, MODELO_PADRAO, OMNIVOICE, CadastroVozes,
+                                  VozNarracao, cliente_valido, da_biblioteca, permitida)
 
 log = logging.getLogger(__name__)
 
@@ -412,6 +412,49 @@ class Narracao:
             omni = []
             extra["aviso"] = "As vozes OmniVoice não responderam agora; a lista mostra só as da ElevenLabs."
         return {"vozes": [v.publica() for v in self._cadastro.disponiveis(cliente, omni)], **extra}
+
+    def cadastrar_voz(self, voice_id: str, nome: str, dono: str, modelo: str = MODELO_PADRAO) -> dict:
+        """Voz nova da ElevenLabs na lista curada: confere o ID na conta, grava e gera a amostra (gasta créditos).
+        Repetir o mesmo pedido é seguro: não cadastra de novo e só gera a amostra se ela ainda falta. A trava do
+        cadastro cobre o ciclo inteiro, para dois pedidos iguais não pagarem duas amostras."""
+        self._exigir_ligada()
+        with self._cadastro.trava:
+            registro = self._cadastro.achar(voice_id, nome, dono, modelo)
+            if registro is None:
+                try:
+                    existe = self._eleven.conferir_voz(voice_id)
+                except ErroEleven as e:
+                    raise ErroDeJob(e.codigo, e.mensagem) from None
+                if not existe:
+                    raise ErroDeJob("ENTRADA_INVALIDA", "A ElevenLabs não achou este voice_id nesta conta. Adicione a "
+                                                        "voz em My Voices e tente de novo.")
+                registro = self._cadastro.gravar(voice_id, nome, dono, modelo, self._agora())
+            creditos = 0
+            if not self._cadastro.tem_amostra(registro["slug"]):
+                creditos = self._gerar_amostra(registro)
+            return {**self._cadastro.por_slug(registro["slug"]).publica(), "creditos_amostra": creditos}
+
+    def _gerar_amostra(self, registro: dict) -> int:
+        """Um envio só, sem nova tentativa: repetir o cadastro tenta de novo (no máximo o preço de uma amostra).
+        Os créditos são os que a ElevenLabs informou na resposta; sem eles, o teto (a frase inteira), estimado.
+        Resposta perdida que pode ter sido cobrada fica anotada como `incerto`, com o teto."""
+        teto = len(FRASE_AMOSTRA)
+
+        def gasto(situacao: str, creditos: int, estimado: bool, historico_id: str | None) -> dict:
+            return {"em": datetime.fromtimestamp(self._agora(), FUSO).isoformat(), "voz": registro["slug"],
+                    "situacao": situacao, "creditos": creditos, "estimado": estimado, "historico_id": historico_id}
+        try:
+            fala = self._eleven.falar(FRASE_AMOSTRA, registro["voice_id"], registro["modelo"])
+        except ErroEleven as e:
+            if e.cobrado != "nao":
+                self._cadastro.anotar_gasto_amostra(gasto("incerto", teto, True, None))
+            raise ErroDeJob(e.codigo, e.mensagem) from None
+        finally:
+            self._esquecer_saldo()
+        creditos, estimado = self._custo({"custo": fala.custo}, {"teto": teto})
+        self._cadastro.gravar_amostra(registro["slug"], fala.audio, gasto("pago", creditos, estimado,
+                                                                           fala.historico_id))
+        return creditos
 
     def gerar(self, projeto: str, orcamento: str, espera_s: float = 0, *, cliente: str = CLIENTE_ANTIGO) -> dict:
         self._exigir_ligada()

@@ -237,10 +237,17 @@ class CadastroVozes:
     def tem_amostra(self, s: str) -> bool:
         return (self.amostras / f"{self._slug_valido(s)}.mp3").is_file()
 
-    def gravar_amostra(self, s: str, mp3: bytes, gasto: dict) -> None:
-        """O áudio primeiro; a linha do gasto em amostras/gastos.jsonl (fora da conta dos projetos)."""
-        self._gravar_bytes(self.amostras / f"{self._slug_valido(s)}.mp3", mp3)
+    def anotar_gasto_amostra(self, gasto: dict) -> None:
+        """Uma linha em amostras/gastos.jsonl (fora da conta dos projetos)."""
         self._acrescentar(self.amostras / "gastos.jsonl", gasto)
+
+    def gravar_amostra(self, s: str, mp3: bytes, gasto: dict) -> None:
+        """O gasto primeiro, o áudio depois. Ao contrário, uma queda entre os dois deixaria o mp3 sem a linha, e a
+        próxima tentativa (que só olha o mp3) não geraria nem anotaria de novo: o gasto sumiria. Assim, uma queda
+        deixa a linha sem o mp3, e a próxima tentativa gera (e paga) outra amostra, com a sua própria linha."""
+        caminho = self.amostras / f"{self._slug_valido(s)}.mp3"
+        self.anotar_gasto_amostra(gasto)
+        self._gravar_bytes(caminho, mp3)
 
 def _mensagem(validas: list[str]) -> str:
     return "Voz inválida para esta marca." + (f" Válidas: {', '.join(validas)}." if validas else "")
