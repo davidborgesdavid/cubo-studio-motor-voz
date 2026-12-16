@@ -215,3 +215,41 @@ def test_gravar_e_amostra(tmp_path):
     assert cad.por_slug("locutor-novo").amostra_url == "narracao/amostras/locutor-novo.mp3"
     linhas = (tmp_path / "n" / "amostras" / "gastos.jsonl").read_text().splitlines()
     assert [json.loads(x)["creditos"] for x in linhas] == [262]
+
+
+def test_gravar_duas_vezes_igual_grava_um_registro_so(tmp_path):
+    cad = novo(tmp_path / "n")
+    a = cad.gravar("NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3", 1.0)
+    b = cad.gravar("NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3", 2.0)
+    assert a == b
+    assert [v.voz for v in cad.eleven()] == ["elvis", "locutor-novo"]
+
+
+def test_gravar_recusa_conflito_mesmo_sem_achar(tmp_path):
+    cad = novo(tmp_path / "n")
+    cad.gravar("NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3", 1.0)
+    recusa("VOZ_JA_EXISTE", cad.gravar, "OutraVoz12345678901", "Locutor Novo", "prospecta", "eleven_v3", 2.0)
+    recusa("VOZ_JA_EXISTE", cad.gravar, "NovaVoz123456789012", "Outro", "prospecta", "eleven_v3", 2.0)
+    recusa("ENTRADA_INVALIDA", cad.gravar, "curto", "Outro", "prospecta", "eleven_v3", 2.0)
+    assert [v.voz for v in cad.eleven()] == ["elvis", "locutor-novo"]
+
+
+def test_trava_e_reentrante_para_o_ciclo_da_tarefa_9(tmp_path):
+    cad = novo(tmp_path / "n")
+    with cad.trava:
+        assert cad.achar("NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3") is None
+        cad.gravar("NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3", 1.0)
+    assert len(cad.eleven()) == 2
+
+
+def test_achar_com_arquivo_ilegivel_propaga(tmp_path):
+    cad = novo(tmp_path / "n")
+    (tmp_path / "n" / "vozes.json").write_text("{nao e json")
+    recusa("NARRACAO_FALHOU", cad.achar, "NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3")
+
+
+@pytest.mark.parametrize("s", ["../x", "A", "", "a/b", "-a"])
+def test_amostra_recusa_slug_invalido(tmp_path, s):
+    cad = novo(tmp_path / "n")
+    recusa("ENTRADA_INVALIDA", cad.tem_amostra, s)
+    recusa("ENTRADA_INVALIDA", cad.gravar_amostra, s, b"ID3", {})

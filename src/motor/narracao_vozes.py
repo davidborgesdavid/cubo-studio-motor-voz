@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -114,6 +115,8 @@ class CadastroVozes:
         self._gravar_json = gravar_json
         self._gravar_bytes = gravar_bytes
         self._acrescentar = acrescentar
+        # Reentrante: a Tarefa 9 segura a trava no ciclo achar -> amostra -> gravar, e `gravar` a pede de novo.
+        self.trava = threading.RLock()
 
     def garantir(self) -> None:
         """Na subida: sem o arquivo, cria com a Elvis (a voz da tabela fixa de antes). Não mexe num que já existe."""
@@ -214,20 +217,30 @@ class CadastroVozes:
         return None
 
     def gravar(self, voice_id: str, nome: str, dono: str, modelo: str, agora: float) -> dict:
-        nome = nome.strip()
-        registro = {"slug": slug(nome), "nome": nome, "motor": ELEVEN, "voice_id": voice_id, "modelo": modelo,
-                    "dono": dono, "criada_em": agora}
-        self._gravar_json(self.arquivo, {"vozes": [*self._registros(), registro]})
-        return registro
+        """Grava a voz nova. Relê o cadastro sob a trava: repetir o mesmo pedido devolve o registro que já existe."""
+        with self.trava:
+            existente = self.achar(voice_id, nome, dono, modelo)
+            if existente is not None:
+                return existente
+            nome = nome.strip()
+            registro = {"slug": slug(nome), "nome": nome, "motor": ELEVEN, "voice_id": voice_id, "modelo": modelo,
+                        "dono": dono, "criada_em": agora}
+            self._gravar_json(self.arquivo, {"vozes": [*self._registros(), registro]})
+            return registro
+
+    @staticmethod
+    def _slug_valido(s: object) -> str:
+        if not isinstance(s, str) or SLUG_RE.fullmatch(s) is None:
+            raise ErroDeJob("ENTRADA_INVALIDA", "Identificador de voz inválido.")
+        return s
 
     def tem_amostra(self, s: str) -> bool:
-        return (self.amostras / f"{s}.mp3").is_file()
+        return (self.amostras / f"{self._slug_valido(s)}.mp3").is_file()
 
     def gravar_amostra(self, s: str, mp3: bytes, gasto: dict) -> None:
         """O áudio primeiro; a linha do gasto em amostras/gastos.jsonl (fora da conta dos projetos)."""
-        self._gravar_bytes(self.amostras / f"{s}.mp3", mp3)
+        self._gravar_bytes(self.amostras / f"{self._slug_valido(s)}.mp3", mp3)
         self._acrescentar(self.amostras / "gastos.jsonl", gasto)
-
 
 def _mensagem(validas: list[str]) -> str:
     return "Voz inválida para esta marca." + (f" Válidas: {', '.join(validas)}." if validas else "")
