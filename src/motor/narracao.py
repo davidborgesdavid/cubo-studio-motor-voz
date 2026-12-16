@@ -36,6 +36,7 @@ from typing import Any
 from motor.base import ErroDeJob
 from motor.eleven import FUSO, Eleven, ErroEleven, Fala, Saldo
 from motor.narracao_texto import Cena, conferir_cenas, cortar_mp3, dividir, juntar, palavras, por_pausas
+from motor.narracao_vozes import cliente_valido
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ FFMPEG_TIMEOUT_S = 60
 SOBRA_VELHA_S = 600
 _ID_ORCAMENTO = re.compile(r"o_[0-9a-f]{24}")
 _PROJETO = re.compile(r"[a-z0-9][a-z0-9_-]{0,99}")
+CLIENTE_ANTIGO = "cubo"  # antes da marca, tudo era do Cubo: rotas antigas e orçamentos sem `cliente`
 
 
 class _Parada(Exception):
@@ -174,6 +176,7 @@ def _orcamento_bom(orc: dict | None, nome: str) -> bool:
         ids = {c["id"] for c in orc["cenas"] if c["chave"] and c["texto"] and c["forcar"] in (True, False)}
         return (orc["id"] == nome and isinstance(orc["criado_em"], (int, float)) and isinstance(orc["escolhas"], dict)
                 and all(isinstance(orc[k], str) for k in ("projeto", "estado", "voz_id", "modelo"))
+                and isinstance(orc.get("cliente", CLIENTE_ANTIGO), str)
                 and all(p["estado"] and p["n"] and p["texto"] and p["teto"] and set(p["cenas"]) <= ids
                         and "enviado_em" in p and "gasto" in p for p in orc["pedidos"]))
     except (KeyError, TypeError):
@@ -290,9 +293,9 @@ class Narracao:
     # --- entradas públicas -------------------------------------------------------------------------------------
 
     def estimar(self, projeto: str, cenas: list[Cena], voz: str = "elvis", refazer: list[str] = [],
-                inteira: bool = False) -> dict:
+                inteira: bool = False, *, cliente: str = CLIENTE_ANTIGO) -> dict:
         self._exigir_ligada()
-        self._conferir_projeto(projeto)
+        self._conferir_projeto(projeto, cliente)
         if voz not in VOZES:
             raise ErroDeJob("ENTRADA_INVALIDA", f"Voz desconhecida. Disponíveis: {', '.join(VOZES)}.")
         conferir_cenas(cenas)
@@ -307,7 +310,7 @@ class Narracao:
         itens = []
         for c in cenas:
             chave = _chave(voz_id, modelo, c.texto)
-            existe = self._guardada(chave, projeto, c.id) is not None
+            existe = self._guardada(chave, self._dono(cliente, projeto), c.id) is not None
             # Só se força o que já existia: dois orçamentos iguais feitos antes da primeira voz são um pedido só.
             forcar = existe and (inteira or c.id in refazer)
             itens.append({"id": c.id, "texto": c.texto, "chave": chave, "forcar": forcar,
@@ -321,13 +324,13 @@ class Narracao:
                 i["creditos_max"] = len(i["texto"])
         else:
             pedidos = self._pedidos_por_cena(faltam)
-        orc = {"id": f"o_{secrets.token_hex(12)}", "projeto": projeto, "criado_em": self._agora(), "estado": "aberto",
+        orc = {"id": f"o_{secrets.token_hex(12)}", "cliente": cliente, "projeto": projeto, "criado_em": self._agora(), "estado": "aberto",
                "erro": None, "voz": voz, "voz_id": voz_id, "modelo": modelo, "inteira": inteira, "cenas": itens,
                "pedidos": pedidos, "escolhas": {}, "resultado": None, "avisados": [],
                "ruins_avisados": [f.name for f in self._ruins_de([i["chave"] for i in itens])]}
         teto = sum(p["teto"] for p in pedidos)
 
-        gasto, incerto, _ = self._somar(projeto, outros, vivos)
+        gasto, incerto, _ = self._somar(cliente, projeto, outros, vivos)
         avisos = []
         if incerto:
             avisos.append(f"{incerto} créditos podem ter sido cobrados num pedido que ficou sem resposta.")
@@ -357,10 +360,10 @@ class Narracao:
                 "saldo_depois_min": saldo.restante - teto if saldo else None,
                 "gasto_no_projeto": gasto, "avisos": avisos}
 
-    def gerar(self, projeto: str, orcamento: str, espera_s: float = 0) -> dict:
+    def gerar(self, projeto: str, orcamento: str, espera_s: float = 0, *, cliente: str = CLIENTE_ANTIGO) -> dict:
         self._exigir_ligada()
         with self._mutex:
-            orc = self._abrir(projeto, orcamento)
+            orc = self._abrir(cliente, projeto, orcamento)
             execucao = self._execucoes.get(orcamento)
             if execucao is None and orc["estado"] != "pronto":
                 # `falhou` sem nada pago nem incerto é como `aberto`: a estimativa envelheceu do mesmo jeito.
@@ -384,8 +387,8 @@ class Narracao:
                 return {"orcamento": orcamento, "situacao": "gerando"}
             if execucao.erro is not None:
                 raise ErroDeJob(execucao.erro.codigo, execucao.erro.mensagem)
-            orc = self._abrir(projeto, orcamento)
-        gasto, incerto, resolvido = self._somar_agora(projeto, pular_sem_leitura=True)
+            orc = self._abrir(cliente, projeto, orcamento)
+        gasto, incerto, resolvido = self._somar_agora(cliente, projeto, pular_sem_leitura=True)
         return {"orcamento": orcamento, "situacao": "pronto", **orc["resultado"],
                 "gasto_no_projeto": gasto, "gasto_incerto": incerto + resolvido, "saldo": self._saldo_ou_nada(),
                 "cenas": [{"id": c["id"], "dur": self._versao(c["chave"], orc["escolhas"][c["id"]])["dur"]}
@@ -402,8 +405,8 @@ class Narracao:
             del self._execucoes[orcamento]
         raise ErroDeJob("NARRACAO_FALHOU", "Não deu para começar a geração agora. Nada foi enviado; tente de novo.")
 
-    def pacote(self, projeto: str, orcamento: str) -> list[dict]:
-        orc = self._abrir(projeto, orcamento)
+    def pacote(self, projeto: str, orcamento: str, *, cliente: str = CLIENTE_ANTIGO) -> list[dict]:
+        orc = self._abrir(cliente, projeto, orcamento)
         if orc["estado"] != "pronto":
             raise ErroDeJob("ORCAMENTO_INVALIDO", "A voz deste orçamento ainda não está pronta.")
         saida = []
@@ -421,9 +424,9 @@ class Narracao:
                           "mp3": mp3})
         return saida
 
-    def conta(self, projeto: str) -> dict:
-        self._conferir_projeto(projeto)
-        gasto, incerto, resolvido = self._somar_agora(projeto)
+    def conta(self, projeto: str, *, cliente: str = CLIENTE_ANTIGO) -> dict:
+        self._conferir_projeto(projeto, cliente)
+        gasto, incerto, resolvido = self._somar_agora(cliente, projeto)
         return {"gasto_no_projeto": gasto, "gasto_incerto": incerto + resolvido, "saldo": self._saldo_ou_nada()}
 
     # --- orçamento ---------------------------------------------------------------------------------------------
@@ -433,11 +436,13 @@ class Narracao:
             raise ErroDeJob("NARRACAO_DESLIGADA", "A voz da ElevenLabs não está ligada: falta a chave no servidor.")
 
     @staticmethod
-    def _conferir_projeto(projeto: str) -> None:
+    def _conferir_projeto(projeto: str, cliente: str = CLIENTE_ANTIGO) -> None:
         if not isinstance(projeto, str) or not _PROJETO.fullmatch(projeto):
             raise ErroDeJob("ENTRADA_INVALIDA", "Nome de projeto inválido.")
+        if not cliente_valido(cliente):
+            raise ErroDeJob("ENTRADA_INVALIDA", "Marca inválida.")
 
-    def _abrir(self, projeto: str, orcamento: str) -> dict:
+    def _abrir(self, cliente: str, projeto: str, orcamento: str) -> dict:
         invalido = ErroDeJob("ORCAMENTO_INVALIDO", "Orçamento não encontrado neste projeto. Estime de novo.")
         if not isinstance(orcamento, str) or not _ID_ORCAMENTO.fullmatch(orcamento):
             raise invalido
@@ -449,7 +454,7 @@ class Narracao:
         if not _orcamento_bom(orc, orcamento):
             _isolar(caminho)
             raise invalido
-        if orc["projeto"] != projeto:
+        if (self._cliente_de(orc), orc["projeto"]) != (cliente, projeto):
             raise invalido
         return orc
 
@@ -518,6 +523,18 @@ class Narracao:
         por_id = {c["id"]: c for c in orc["cenas"]}
         return [por_id[i] for i in ped["cenas"]]
 
+    @staticmethod
+    def _cliente_de(orc: dict) -> str:
+        return orc.get("cliente", CLIENTE_ANTIGO)
+
+    @staticmethod
+    def _dono(cliente: str, projeto: str) -> str:
+        """Quem usa uma voz guardada, no índice: o Cubo como sempre foi; outra marca com o prefixo dela."""
+        return projeto if cliente == CLIENTE_ANTIGO else f"{cliente}/{projeto}"
+
+    def _dono_de(self, orc: dict) -> str:
+        return self._dono(self._cliente_de(orc), orc["projeto"])
+
     # --- vozes guardadas ---------------------------------------------------------------------------------------
 
     def _indice(self, chave: str) -> dict:
@@ -555,10 +572,10 @@ class Narracao:
                 avisos.append(f'O índice da voz da cena "{c.id}" estava ilegível e foi refeito, sem gastar.')
         return avisos
 
-    def _guardada(self, chave: str, projeto: str, cena: str) -> str | None:
-        """Versão que esta cena usa: a que o projeto já tem, senão a atual do texto."""
+    def _guardada(self, chave: str, dono: str, cena: str) -> str | None:
+        """Versão que esta cena usa: a que o projeto (da marca) já tem, senão a atual do texto."""
         ind = self._indice(chave)
-        for v in (ind["projetos"].get(f"{projeto}/{cena}"), ind.get("atual")):
+        for v in (ind["projetos"].get(f"{dono}/{cena}"), ind.get("atual")):
             if v in ind["versoes"] and _existe(self._vozes / chave / f"{v}.mp3"):
                 return v
         return None
@@ -591,11 +608,20 @@ class Narracao:
 
     # --- gasto e saldo -----------------------------------------------------------------------------------------
 
-    def _linhas(self, projeto: str) -> dict[tuple[str, int], dict]:
+    def _arquivo_gastos(self, cliente: str, projeto: str) -> Path:
+        """Os do Cubo ficam onde sempre ficaram (gastos/<projeto>.jsonl); os de outra marca, em gastos/<marca>/."""
+        if cliente == CLIENTE_ANTIGO:
+            return self._gastos / f"{projeto}.jsonl"
+        return self._gastos / cliente / f"{projeto}.jsonl"
+
+    def _linhas(self, cliente: str, projeto: str) -> dict[tuple[str, int], dict]:
+        return self._linhas_do(self._arquivo_gastos(cliente, projeto))
+
+    def _linhas_do(self, caminho: Path) -> dict[tuple[str, int], dict]:
         """Última linha de cada pedido: um incerto que depois foi achado passa a valer como pago."""
         linhas: dict[tuple[str, int], dict] = {}
         try:
-            texto = _ler_bytes(self._gastos / f"{projeto}.jsonl").decode("utf-8", "replace")
+            texto = _ler_bytes(caminho).decode("utf-8", "replace")
         except FileNotFoundError:
             return linhas
         for crua in texto.splitlines():
@@ -607,15 +633,15 @@ class Narracao:
                 continue  # linha cortada por uma queda; `_retomar` a refaz a partir do bruto
         return linhas
 
-    def _somar(self, projeto: str, orcs: list[dict], vivos: set[str]) -> tuple[int, int, int]:
+    def _somar(self, cliente: str, projeto: str, orcs: list[dict], vivos: set[str]) -> tuple[int, int, int]:
         """(gasto, incerto, resolvido). Resolvido é o pedido sem resposta cuja voz veio por outro: não pede mais nada
         de ninguém, então não vira aviso, mas pode ter sido cobrado e continua na conta como incerto. Além das linhas, conta o pedido que parou em `enviado` e não chegou a ser registrado
         (disco cheio depois da resposta): ninguém está cuidando dele, então já é incerto."""
-        linhas = self._linhas(projeto)
+        linhas = self._linhas(cliente, projeto)
         gasto, incerto, resolvido = (sum(d["creditos"] for d in linhas.values() if d["situacao"] == s)
                                      for s in ("pago", "incerto", "resolvido"))
         for orc in orcs:
-            if orc["projeto"] != projeto or orc["id"] in vivos:
+            if (self._cliente_de(orc), orc["projeto"]) != (cliente, projeto) or orc["id"] in vivos:
                 continue
             for ped in orc["pedidos"]:
                 if ped["estado"] == "enviado" and (orc["id"], ped["n"]) not in linhas:
@@ -626,27 +652,34 @@ class Narracao:
                         gasto += self._custo(bruto, ped)[0]
         return gasto, incerto, resolvido
 
-    def _somar_agora(self, projeto: str, pular_sem_leitura: bool = False) -> tuple[int, int, int]:
+    def _somar_agora(self, cliente: str, projeto: str, pular_sem_leitura: bool = False) -> tuple[int, int, int]:
         """`pular_sem_leitura` é só para entregar uma voz já pronta: um arquivo alheio não pode prendê-la. A soma vira o
         que está registrado em `gastos/`, e o log diz o que faltou conferir. `conta` não pula: erra em vez de mostrar
         menos do que foi cobrado."""
         vivos = self._vivos()
         orcs = self._ler_orcamentos(pular_sem_leitura)
-        return self._somar(projeto, orcs, vivos | self._vivos())
+        return self._somar(cliente, projeto, orcs, vivos | self._vivos())
 
     def _registrar(self, orc: dict, ped: dict, situacao: str, creditos: int, estimado: bool,
                    historico_id: str | None) -> None:
-        antes = self._linhas(orc["projeto"]).get((orc["id"], ped["n"]))
+        caminho = self._arquivo_gastos(self._cliente_de(orc), orc["projeto"])
+        antes = self._linhas_do(caminho).get((orc["id"], ped["n"]))
         if antes and (antes["situacao"] == "pago" or antes["situacao"] == situacao):
             return
-        _acrescentar(self._gastos / f"{orc['projeto']}.jsonl", {
+        if caminho.parent != self._gastos and not _existe(caminho.parent):
+            caminho.parent.mkdir(exist_ok=True)
+            _fsync_pasta(self._gastos)
+        _acrescentar(caminho, {
             "em": datetime.fromtimestamp(self._agora(), FUSO).isoformat(), "orcamento": orc["id"], "n": ped["n"],
             "situacao": situacao, "creditos": creditos, "estimado": estimado, "historico_id": historico_id,
             "cenas": ped["cenas"]})
 
     def _ids_usados(self) -> set[str]:
-        return {d["historico_id"] for f in _listar(self._gastos, "*.jsonl") for d in self._linhas(f.stem).values()
-                if d.get("historico_id")}
+        arquivos = _listar(self._gastos, "*.jsonl")
+        for sub in _listar(self._gastos, "*"):
+            if sub.is_dir():
+                arquivos += _listar(sub, "*.jsonl")
+        return {d["historico_id"] for f in arquivos for d in self._linhas_do(f).values() if d.get("historico_id")}
 
     def _saldo(self) -> Saldo:
         with self._trava_saldo:
@@ -735,7 +768,7 @@ class Narracao:
             if ped["estado"] == "a_enviar":
                 self._aproveitar_pendentes(orc, ped)
         prontas = {c["id"]: v for c in orc["cenas"] if not c["forcar"]
-                   and (v := self._guardada(c["chave"], orc["projeto"], c["id"]))}
+                   and (v := self._guardada(c["chave"], self._dono_de(orc), c["id"]))}
         pedidos = []
         for ped in orc["pedidos"]:
             tem = [i for i in ped["cenas"] if i in prontas]
@@ -777,7 +810,7 @@ class Narracao:
         if [c["chave"] for c in cenas] != [c["chave"] for c in dele]:
             return False
         return not any(c["forcar"] for c in cenas) or (
-            outro["projeto"] == orc["projeto"] and p["cenas"] == ped["cenas"] and any(c["forcar"] for c in dele))
+            self._dono_de(outro) == self._dono_de(orc) and p["cenas"] == ped["cenas"] and any(c["forcar"] for c in dele))
 
     @staticmethod
     def _aviso_de(p: dict, vivo: bool, serve: bool) -> str:
@@ -809,7 +842,7 @@ class Narracao:
             return
         avisados = {tuple(a) for a in orc.get("avisados", [])}
         for outro, p in self._pendentes(orc, ped, self._outros):
-            if not forcado and all(self._guardada(c["chave"], orc["projeto"], c["id"]) for c in cenas):
+            if not forcado and all(self._guardada(c["chave"], self._dono_de(orc), c["id"]) for c in cenas):
                 return
             self._passar()
             codigo = "VOZ_INCERTA" if p["estado"] in ("enviado", "incerto") else "TEMPOS_INESPERADOS"
@@ -837,7 +870,7 @@ class Narracao:
             if (outro["id"], p["n"]) not in avisados:
                 raise ErroDeJob(codigo, "Um pedido com este mesmo texto já foi ou pode ter sido cobrado e não deu voz, e "
                                         "a estimativa deste orçamento não avisou disso. Estime de novo para decidir.")
-        if not forcado and all(self._guardada(c["chave"], orc["projeto"], c["id"]) for c in cenas):
+        if not forcado and all(self._guardada(c["chave"], self._dono_de(orc), c["id"]) for c in cenas):
             return
         if self._ruins_de([c["chave"] for c in cenas], orc.get("ruins_avisados", [])):
             raise ErroDeJob("VOZ_INCERTA", "Um orçamento que pode ser deste mesmo texto ficou ilegível e pode ter sido "
@@ -956,7 +989,7 @@ class Narracao:
             return
         self._marcar_incerto(orc, ped)
         cenas = self._cenas_do(orc, ped)
-        vozes = {c["id"]: self._guardada(c["chave"], orc["projeto"], c["id"]) for c in cenas}
+        vozes = {c["id"]: self._guardada(c["chave"], self._dono_de(orc), c["id"]) for c in cenas}
         if all(vozes.values()) and not any(c["forcar"] for c in cenas):
             # A mesma fala já foi gerada por outro orçamento:
             orc["escolhas"].update(vozes)
@@ -1109,7 +1142,7 @@ class Narracao:
 
     def _concluir(self, orc: dict) -> None:
         for c in orc["cenas"]:
-            ind, dono, versao = self._indice(c["chave"]), f"{orc['projeto']}/{c['id']}", orc["escolhas"][c["id"]]
+            ind, dono, versao = self._indice(c["chave"]), f"{self._dono_de(orc)}/{c['id']}", orc["escolhas"][c["id"]]
             if ind["projetos"].get(dono) != versao:
                 ind["projetos"][dono] = versao
                 _gravar_json(self._vozes / c["chave"] / "indice.json", ind)
