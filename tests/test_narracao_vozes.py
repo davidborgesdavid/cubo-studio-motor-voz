@@ -105,10 +105,19 @@ def test_biblioteca_sem_voz_id_fica_de_fora():
     assert da_biblioteca({"nome": "x", "cliente": "compartilhadas"}) is None
 
 
-def test_cadastro_ilegivel_nao_finge_que_esta_vazio(tmp_path):
+def test_cadastro_ilegivel_segue_so_com_a_elvis_e_nao_aceita_cadastro(tmp_path, caplog):
+    """Arquivo ilegível não derruba a narração: a leitura segue só com a Elvis (log de erro). Cadastrar continua
+    recusando, sem sobrescrever o arquivo (os cadastros que ele tinha não se perdem)."""
     cad = novo(tmp_path / "n")
     (tmp_path / "n" / "vozes.json").write_text("{quebrado")
-    recusa("NARRACAO_FALHOU", cad.eleven)
+    with caplog.at_level("ERROR"):
+        assert [v.voz for v in cad.eleven()] == ["elvis"]
+    assert "ilegível" in caplog.text
+    assert cad.resolver("elvis", "cubo", lambda: []).voz_id == ELVIS["voice_id"]
+    assert [v.voz for v in cad.disponiveis("prospecta", [])] == ["elvis"]
+    recusa("NARRACAO_FALHOU", cad.achar, "NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3")
+    recusa("NARRACAO_FALHOU", cad.gravar, "NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3", 1.0)
+    assert (tmp_path / "n" / "vozes.json").read_text() == "{quebrado"
 
 
 @pytest.mark.parametrize("cliente,ok", [("prospecta", True), ("cubo", True), ("vozes", False),
@@ -152,7 +161,8 @@ def test_por_slug_inexistente_e_voz_invalida(tmp_path):
 def test_cadastro_com_esquema_errado_e_ilegivel(tmp_path, conteudo):
     cad = novo(tmp_path / "n")
     (tmp_path / "n" / "vozes.json").write_text(json.dumps(conteudo))
-    recusa("NARRACAO_FALHOU", cad.eleven)
+    assert [v.voz for v in cad.eleven()] == ["elvis"]
+    recusa("NARRACAO_FALHOU", cad.achar, "NovaVoz123456789012", "Locutor Novo", "prospecta", "eleven_v3")
 
 
 def test_lista_vazia_nao_some_com_a_elvis(tmp_path):

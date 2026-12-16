@@ -1092,3 +1092,15 @@ def test_codigo_sem_equivalente_antigo_falha_fechado_nas_rotas_antigas(motor, ra
     assert (antiga.status_code, antiga.json()["codigo"], antiga.json()["cobrado"]) == (500, "NARRACAO_FALHOU", "talvez")
     assert "mensagem do erro" not in antiga.text
     assert (marca.status_code, marca.json()["codigo"]) == (418, "CODIGO_FUTURO")
+
+
+def test_vozes_json_ilegivel_nao_derruba_a_elvis(cliente, tmp_path):
+    """Produção (rota antiga, Elvis) continua de pé com o cadastro corrompido; cadastrar recusa sem tocar nele."""
+    arquivo = tmp_path / "narracao" / "vozes.json"
+    arquivo.write_text("{corrompido")
+    r = cliente.post("/narracao/p1/estimar", headers=H, json={"cenas": CENAS})
+    assert r.status_code == 200 and {c["voz"] for c in r.json()["cenas"]} == {"elvis"}
+    assert [v["voz"] for v in cliente.get("/narracao/vozes", headers=H).json()["vozes"]] == ["elvis"]
+    c = cliente.post("/narracao/vozes", headers=H, json=NOVA)
+    assert (c.status_code, c.json()["codigo"]) == (500, "NARRACAO_FALHOU")
+    assert arquivo.read_text() == "{corrompido"

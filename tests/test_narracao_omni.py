@@ -257,3 +257,23 @@ def test_limite_do_ambiente(valor, esperado, caplog):
     env = {} if valor is None else {"NARRACAO_OMNI_LIMITE_S": valor}
     assert modulo.limite_do_ambiente(env) == (modulo.LIMITE_FALA_S if esperado is None else esperado)
     assert ("NARRACAO_OMNI_LIMITE_S" in caplog.text) == (valor is not None and esperado is None)
+
+
+@pytest.mark.parametrize("campo,grupo,pode", [("ornamentare", "compartilhadas", True),
+                                              ("compartilhadas", "ornamentare", False)])
+def test_dono_pelo_grupo_igual_na_narracao_e_no_motor(motor, desenhista_falso, root, campo, grupo, pode):
+    """Biblioteca com o campo `cliente` divergente do grupo do voz_id: o estimar (narração) e a fala (motor) decidem
+    pela mesma regra, o grupo, e nunca divergem."""
+    from motor.narracao_vozes import da_biblioteca, permitida
+    v = {"nome": "Diverge", "idioma": "pt", "descricao": "", "cliente": campo, "voz_id": f"{grupo}/diverge",
+         "origem": "clonada", "ativa": "v1", "versoes": 1}
+    desenhista_falso.vozes.append(v)
+    assert permitida(da_biblioteca(v), "cubo") is pode
+    voz = {"nome": "Diverge", "voz_id": v["voz_id"], "versao": "v1"}
+    if pode:
+        assert mp3_valido(OmniDoMotor(motor, Executor(motor, root)).falar(voz, "cubo", "Oi.", 0, nada))
+        assert desenhista_falso.falas[-1]["voz_id"] == v["voz_id"]
+    else:
+        with pytest.raises(ErroDeJob) as e:
+            OmniDoMotor(motor, Executor(motor, root)).falar(voz, "cubo", "Oi.", 0, nada)
+        assert e.value.codigo == "VOZ_INVALIDA" and desenhista_falso.falas == []
