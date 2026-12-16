@@ -211,10 +211,11 @@ def test_orcamento_com_voz_da_cena_corrompida_e_isolado(nar, pasta, campo, valor
 
 class OmniFalso:
     def __init__(self, mp3s):
-        self.mp3s, self.falas, self.erro = mp3s, [], None
+        self.mp3s, self.falas, self.erro, self.leituras = mp3s, [], None, 0
         self.vozes = [dict(v) for v in BIBLIOTECA]
 
     def listar(self):
+        self.leituras += 1
         if self.erro is not None:
             raise self.erro
         return [dict(v) for v in self.vozes]
@@ -311,3 +312,33 @@ def test_orcamento_omnivoice_com_referencia_corrompida_e_isolado(com_omni, pasta
     caminho.write_text(json.dumps(estragado))
     recusa("ORCAMENTO_INVALIDO", com_omni.pacote, "p1", orc, cliente="prospecta")
     assert not caminho.exists() and caminho.with_name(caminho.name + ".ruim").exists()
+
+
+def test_gerar_omnivoice_le_a_biblioteca_uma_vez(com_omni, omni):
+    est = com_omni.estimar("p1", TODAS, voz=JORNAL_OMNI, cliente="prospecta")
+    antes = omni.leituras
+    r = com_omni.gerar("p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert r["situacao"] == "pronto" and len(omni.falas) == 3 and omni.leituras - antes == 1
+
+
+def test_gerar_omnivoice_dono_pelo_grupo_e_sem_nome(com_omni, omni):
+    """No gerar vale a mesma regra do estimar: o dono vem do grupo do voz_id, não do campo `cliente`; sem nome, o id."""
+    est = com_omni.estimar("p1", [Cena(id="c1", texto=C1, voz=JORNAL_OMNI)], cliente="prospecta")
+    omni.vozes = [{"cliente": "ornamentare", "voz_id": "compartilhadas/prospecta-jornalista", "ativa": "v1"}]
+    r = com_omni.gerar("p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert r["situacao"] == "pronto"
+    assert omni.falas[0]["voz"] == {"nome": "compartilhadas/prospecta-jornalista",
+                                    "voz_id": "compartilhadas/prospecta-jornalista", "versao": "v1"}
+
+
+def test_gerar_omnivoice_de_outra_marca_nao_serve(com_omni, omni, pasta):
+    """Orçamento que aponta para a voz de outra marca (mesmo que a biblioteca diga `compartilhadas`) é recusado."""
+    est = com_omni.estimar("p1", [Cena(id="c1", texto=C1, voz=JORNAL_OMNI)], cliente="prospecta")
+    caminho = pasta / "orcamentos" / f"{est['orcamento']}.json"
+    orc = json.loads(caminho.read_text())
+    orc["cenas"][0]["omni_id"] = "ornamentare/prospecta-jornalista"
+    caminho.write_text(json.dumps(orc))
+    omni.vozes = [{"nome": "Falsa", "cliente": "compartilhadas", "voz_id": "ornamentare/prospecta-jornalista",
+                   "ativa": "v1"}]
+    recusa("VOZ_INVALIDA", com_omni.gerar, "p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert omni.falas == []
