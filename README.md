@@ -317,25 +317,61 @@ mundo, inclusive `POST /shutdown` e `POST /models/migrate`.
 | `PRONUNCIA_DIR` | `$STUDIO_ROOT/trabalho/pronuncia` | dicionários de pronúncia por cliente (`<cliente>.json`) |
 | `ELEVENLABS_API_KEY` | vazio | chave da ElevenLabs para a narração dos comerciais. **Só neste serviço.** Vazia: rotas respondem `NARRACAO_DESLIGADA` (503) |
 | `NARRACAO_CHAVE` | vazio | chave (32+ caracteres) que a central manda em `x-narracao-chave`. Vazia: as rotas `/narracao/*` nem existem. Curta demais: desliga só a narração |
+| `NARRACAO_OMNI_LIMITE_S` | `600` | limite (s) de uma fala OmniVoice da narração; estourado, a cena volta `OMNIVOICE_INDISPONIVEL` e a narração não fica presa. Valor inválido: vale o padrão, com aviso no log |
 
 As duas chaves saem do ambiente na subida (nenhum subprocesso do motor as herda). Isso não as esconde de quem lê `/proc/1/environ` ou faz `docker inspect` no contêiner do motor. `NARRACAO_CHAVE` curta demais (menos de 32) desliga só a narração, com erro no log. No Coolify, as variáveis do app chegam a todos os serviços: por isso `voicebox` e `desenhista` trazem as duas com o valor `fora-deste-servico`, tratado como ausente (um teste exige isso em todo serviço que não seja o `motor`; serviço novo no compose precisa do mesmo bloqueio).
 
-## Narração dos comerciais (ElevenLabs)
+## Narração dos comerciais (ElevenLabs e OmniVoice)
 
 Rotas diretas, fora da fila de jobs e separadas do `falar`; todas pedem o cabeçalho `x-narracao-chave` (401 sem ele).
-Só a marca `cubo`, voz `elvis`. A estimativa não gasta; só `gerar` gasta, e só o que foi estimado.
+Qualquer marca (`cliente`, o id da pasta do cliente, `[a-z0-9][a-z0-9_-]{0,49}`; `vozes` é reservado). A estimativa
+não gasta; só `gerar` gasta, e só o que foi estimado.
 
 | Rota | Corpo | Resposta |
 |---|---|---|
-| `POST /narracao/{projeto}/estimar` | `{cenas: [{id, texto}], voz?, refazer?, inteira?}` | orçamento, teto de créditos, saldo |
-| `POST /narracao/{projeto}/gerar` | `{orcamento, espera_s?}` (0 a 45) | `pronto`, ou `gerando` (repetir até pronto) |
-| `GET /narracao/{projeto}/pacote/{orcamento}` | | `{cenas: [...]}` com `mp3` em base64 |
-| `GET /narracao/{projeto}` | | gasto do projeto e saldo |
+| `GET /narracao/vozes?cliente=` | | `{vozes: [{voz, nome, motor, dono, amostra_url?}], aviso?}` (as da marca e as compartilhadas; sem `cliente`, só as compartilhadas) |
+| `POST /narracao/vozes` | `{voice_id, nome, dono, modelo?}` | a voz com `amostra_url` e `creditos_amostra` (repetir não duplica nem paga de novo) |
+| `POST /narracao/{cliente}/{projeto}/estimar` | `{cenas: [{id, texto, voz?}], voz?, refazer?, inteira?}` | orçamento, teto de créditos, saldo; cada cena com `voz`, `motor`, `creditos_max`, `duracao_estimada_s` |
+| `POST /narracao/{cliente}/{projeto}/gerar` | `{orcamento, espera_s?}` (0 a 45) | `pronto`, ou `gerando` (repetir até pronto) |
+| `GET /narracao/{cliente}/{projeto}/pacote/{orcamento}` | | `{cenas: [...]}` com `mp3` em base64; cena OmniVoice com `palavras: null` |
+| `GET /narracao/{cliente}/{projeto}` | | gasto do projeto da marca e saldo |
+| `/narracao/{projeto}/...` (as de antes) | | as mesmas quatro, como `cubo`, só ElevenLabs e só os códigos antigos (abaixo) |
+
+**Rotas antigas.** Ficam para a central de produção até ela migrar: valem como `cliente=cubo` (`/narracao/p1` e
+`/narracao/cubo/p1` são a mesma conta), só com vozes ElevenLabs (voz `omnivoice:` no estimar, ou orçamento com cena
+OmniVoice no gerar e no pacote, é `ENTRADA_INVALIDA` 400) e só com os códigos que essa central conhece:
+`VOZ_INVALIDA` e `VOZ_JA_EXISTE` viram `ENTRADA_INVALIDA` 400 (a lista de vozes fica só na mensagem),
+`OMNIVOICE_INDISPONIVEL` vira `NARRACAO_DESLIGADA` 503, e qualquer outro código novo vira `NARRACAO_FALHOU` 500.
+
+**Vozes.** `voz` é o slug do cadastro (ElevenLabs, ex. `elvis`) ou `omnivoice:<grupo>/<slug>` (biblioteca do
+desenhista, sem cadastro). Sem `voz`: `elvis`. A da cena vence a do roteiro. Cada voz tem dono (`compartilhadas` ou uma
+marca); voz de outra marca é `VOZ_INVALIDA` (422) com `vozes` (as válidas). O cadastro das ElevenLabs fica em
+`narracao/vozes.json` (nasce com a Elvis; a chave do cache das vozes guardadas não mudou). `POST /narracao/vozes`
+confere o voice_id na conta (a chave precisa da permissão de ler vozes) e gera a amostra (a frase padrão da
+biblioteca, ~262 créditos) em `narracao/amostras/<slug>.mp3`; o gasto das amostras fica em
+`narracao/amostras/gastos.jsonl`, fora da conta dos projetos. `amostra_url` é o caminho a partir da raiz do estúdio
+(`narracao/amostras/...` ou `vozes-omni/amostras/...`). **Um cadastro por vez:** com outro em andamento, a resposta é
+`VOZ_OCUPADA` (429, cobrado `nao`) na hora; repita depois. O cadastro (conferência e amostra) pode levar ~190 s: quem
+chama precisa de timeout de pelo menos 200 s. Ele não ocupa as vagas das esperas de `gerar`. Nome repetido, ou o mesmo
+voice_id com outro nome, é `VOZ_JA_EXISTE` (409); se a voz é da mesma marca, a mensagem diz o nome cadastrado, e
+repetir o pedido com esse nome completa a amostra que faltar.
+
+**OmniVoice.** Cena OmniVoice não gasta crédito (`creditos_max: 0`): a fala sai pelo mesmo `falar` do motor (pronúncia
+da marca, tags), ocupando a vaga de job do motor enquanto fala (até 15 min esperando a vaga; depois `VOZ_OCUPADA`), e
+volta sem tempos (`palavras: null`): a central alinha com o motor de transcrição. Uma fala que passa de
+`NARRACAO_OMNI_LIMITE_S` (padrão 600 s) vira `OMNIVOICE_INDISPONIVEL` (503, nada gasto; o pedido continua por fazer);
+biblioteca fora do ar também. **Licença:** os pesos do OmniVoice são CC-BY-NC, só para uso interno; o estimar traz esse
+aviso, e usar a voz em peça publicada é decisão do David. Tomada (um pedido para o roteiro inteiro) só quando todas as
+cenas usam a mesma voz ElevenLabs.
+
+**Marca nos dados.** Os do Cubo continuam onde estavam (`gastos/<projeto>.jsonl`, índice `<projeto>/<cena>`); os de
+outra marca ficam em `gastos/<marca>/<projeto>.jsonl` e `<marca>/<projeto>/<cena>`. Orçamento sem `cliente` é do Cubo.
 
 Erros: `{codigo, mensagem, cobrado}` (`nao`, `talvez` ou `sim`). HTTP: `NARRACAO_DESLIGADA` 503, `ORCAMENTO_INVALIDO` 404,
 `SALDO_INSUFICIENTE` 402, `SALDO_INDISPONIVEL` 502, `CHAVE_RECUSADA` 502, `VOZ_OCUPADA` 429, `VOZ_INCERTA` 502,
 `TEMPOS_INESPERADOS` 502, `FFMPEG_FALHOU` 502 (voz guardada, repetir não gasta), `NARRACAO_FALHOU` 500,
-`ENTRADA_INVALIDA` 400. `/health` ganha `narracao: {ligada, gerando}`.
+`ENTRADA_INVALIDA` 400, `VOZ_INVALIDA` 422 (com `vozes`), `VOZ_JA_EXISTE` 409, `OMNIVOICE_INDISPONIVEL` 503 (os três
+últimos só nas rotas por marca). `/health` ganha `narracao: {ligada, gerando}`.
 
 Estado em `/studio/narracao` (volume `/data/david/cubo-studio/narracao`, dono UID 1001, criar antes; não apagar: é o
 que evita cobrar a mesma voz duas vezes). **Um processo por pasta:** uma trava de arquivo deixa a narração desligada
