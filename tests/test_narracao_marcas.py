@@ -7,11 +7,12 @@ import pytest
 
 from motor import narracao as modulo
 from motor.base import ErroDeJob
+from motor.eleven import ErroEleven
 from motor.narracao import Narracao
 from motor.narracao_texto import Cena
-from motor.narracao_vozes import AVISO_OMNIVOICE, ELVIS
-from tests.test_narracao import (C1, C2, C3, ESPERA, INCERTA, ROTEIRO, TODAS, ElevenFalso, Relogio,  # noqa: F401
-                                 mp3s, recusa, sem_espera)
+from motor.narracao_vozes import AVISO_OMNIVOICE, ELVIS, FRASE_AMOSTRA
+from tests.test_narracao import (C1, C2, C3, ESPERA, INCERTA, ROTEIRO, TODAS, ElevenFalso, Queda,  # noqa: F401
+                                 Relogio, mp3s, recusa, sem_espera)
 from tests.test_narracao_vozes import BIBLIOTECA, JORNAL_OMNI, JORNALISTA
 
 ELVIS_ID = ("zNEsdgTUa3ndwKry8Xcq", "eleven_v3")
@@ -342,3 +343,90 @@ def test_gerar_omnivoice_de_outra_marca_nao_serve(com_omni, omni, pasta):
                    "ativa": "v1"}]
     recusa("VOZ_INVALIDA", com_omni.gerar, "p1", est["orcamento"], ESPERA, cliente="prospecta")
     assert omni.falas == []
+
+
+# --- cadastro de voz ElevenLabs --------------------------------------------------------------------------------------
+
+def test_cadastrar_confere_grava_e_gera_a_amostra(nar, eleven, pasta):
+    r = nar.cadastrar_voz("LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert r == {"voz": "locutor-novo", "nome": "Locutor Novo", "motor": "elevenlabs", "dono": "prospecta",
+                 "amostra_url": "narracao/amostras/locutor-novo.mp3", "creditos_amostra": len(FRASE_AMOSTRA)}
+    assert eleven.faladas == [FRASE_AMOSTRA] and eleven.vozes_usadas == [("LocutorNovo123456789", "eleven_v3")]
+    assert (pasta / "amostras" / "locutor-novo.mp3").stat().st_size > 0
+    gasto = json.loads((pasta / "amostras" / "gastos.jsonl").read_text())
+    assert (gasto["voz"], gasto["creditos"], gasto["historico_id"]) == ("locutor-novo", len(FRASE_AMOSTRA), "h1")
+    assert "locutor-novo" in [v["voz"] for v in nar.vozes("prospecta")["vozes"]]
+    assert "locutor-novo" not in [v["voz"] for v in nar.vozes("cubo")["vozes"]]
+    de_novo = nar.cadastrar_voz("LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert de_novo["creditos_amostra"] == 0 and len(eleven.faladas) == 1
+    assert nar.conta("p1", cliente="prospecta")["gasto_no_projeto"] == 0  # amostra fora da conta dos projetos
+
+
+def test_creditos_da_amostra_sao_os_da_elevenlabs(nar, eleven, pasta, monkeypatch):
+    """O custo que a ElevenLabs informou na resposta, não o tamanho da frase; sem ele, o teto (estimado)."""
+    real = eleven.fala
+    monkeypatch.setattr(eleven, "fala", lambda texto, custo=None, hid=None: real(texto, 131, hid))
+    assert nar.cadastrar_voz("LocutorNovo123456789", "Locutor Novo", "prospecta")["creditos_amostra"] == 131
+    monkeypatch.setattr(eleven, "fala", lambda texto, custo=None, hid=None: real(texto, None, hid))
+    assert nar.cadastrar_voz("OutroLocutor12345678", "Outro", "prospecta")["creditos_amostra"] == len(FRASE_AMOSTRA)
+    linhas = [json.loads(x) for x in (pasta / "amostras" / "gastos.jsonl").read_text().splitlines()]
+    assert [(g["creditos"], g["estimado"]) for g in linhas] == [(131, False), (len(FRASE_AMOSTRA), True)]
+
+
+def test_amostra_que_falhou_fica_para_a_proxima(nar, eleven):
+    eleven.roteiro = [INCERTA]
+    recusa("VOZ_INCERTA", nar.cadastrar_voz, "LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert "locutor-novo" in [v["voz"] for v in nar.vozes("prospecta")["vozes"]]
+    r = nar.cadastrar_voz("LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert r["creditos_amostra"] == len(FRASE_AMOSTRA) and len(eleven.faladas) == 2
+
+
+def test_amostra_que_pode_ter_sido_cobrada_fica_anotada(nar, eleven, pasta):
+    """Resposta perdida (pode ter cobrado): o teto fica anotado como incerto, para o gasto não sumir."""
+    eleven.roteiro = [INCERTA]
+    recusa("VOZ_INCERTA", nar.cadastrar_voz, "LocutorNovo123456789", "Locutor Novo", "prospecta")
+    gasto = json.loads((pasta / "amostras" / "gastos.jsonl").read_text())
+    assert (gasto["voz"], gasto["situacao"], gasto["creditos"], gasto["estimado"]) == (
+        "locutor-novo", "incerto", len(FRASE_AMOSTRA), True)
+    eleven.roteiro = [ErroEleven("VOZ_OCUPADA", "ocupada", "nao")]
+    recusa("VOZ_OCUPADA", nar.cadastrar_voz, "LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert len((pasta / "amostras" / "gastos.jsonl").read_text().splitlines()) == 1  # certeza de que não cobrou
+
+
+def test_queda_entre_o_gasto_e_o_mp3_nao_perde_o_gasto(nar, eleven, pasta, monkeypatch):
+    """Cada amostra paga deixa a sua linha de gasto, mesmo que o processo caia antes do mp3 chegar ao disco: o
+    gasto vai primeiro, e a próxima tentativa (sem mp3) gera e anota de novo."""
+    real = nar._cadastro._gravar_bytes
+
+    def cai(caminho, dados):
+        raise Queda()
+    monkeypatch.setattr(nar._cadastro, "_gravar_bytes", cai)
+    with pytest.raises(Queda):
+        nar.cadastrar_voz("LocutorNovo123456789", "Locutor Novo", "prospecta")
+    gastos = pasta / "amostras" / "gastos.jsonl"
+    assert [json.loads(x)["historico_id"] for x in gastos.read_text().splitlines()] == ["h1"]
+    assert not (pasta / "amostras" / "locutor-novo.mp3").exists()
+    monkeypatch.setattr(nar._cadastro, "_gravar_bytes", real)
+    r = nar.cadastrar_voz("LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert r["creditos_amostra"] == len(FRASE_AMOSTRA) and len(eleven.faladas) == 2
+    assert [json.loads(x)["historico_id"] for x in gastos.read_text().splitlines()] == ["h1", "h2"]
+
+
+def test_voice_id_que_a_elevenlabs_nao_conhece(nar, eleven, pasta):
+    antes = (pasta / "vozes.json").read_text()
+    recusa("ENTRADA_INVALIDA", nar.cadastrar_voz, DESCONHECIDA, "Locutor Novo", "prospecta")
+    assert (pasta / "vozes.json").read_text() == antes and eleven.faladas == []
+
+
+def test_conferir_voz_que_falha_nao_cadastra(nar, eleven, pasta, monkeypatch):
+    def recusada(voz_id):
+        raise ErroEleven("CHAVE_RECUSADA", "sem permissão", "nao")
+    monkeypatch.setattr(eleven, "conferir_voz", recusada)
+    antes = (pasta / "vozes.json").read_text()
+    recusa("CHAVE_RECUSADA", nar.cadastrar_voz, "LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert (pasta / "vozes.json").read_text() == antes and eleven.faladas == []
+
+
+def test_nome_repetido_com_outra_voz(nar, eleven):
+    recusa("VOZ_JA_EXISTE", nar.cadastrar_voz, "OutraVoz12345678901", "Jornalista Eleven", "prospecta")
+    assert eleven.faladas == []
