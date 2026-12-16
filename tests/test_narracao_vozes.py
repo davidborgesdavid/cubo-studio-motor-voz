@@ -1,0 +1,123 @@
+"""Cadastro das vozes da narração: lista curada da ElevenLabs no volume e vozes OmniVoice da biblioteca."""
+import json
+
+import pytest
+
+from motor.base import ErroDeJob
+from motor.narracao_vozes import ELVIS, CadastroVozes, VozInvalida, cliente_valido, da_biblioteca, slug
+
+BIBLIOTECA = [
+    {"nome": "Prospecta - Jornalista", "cliente": "compartilhadas", "voz_id": "compartilhadas/prospecta-jornalista",
+     "ativa": "v1", "amostra": "amostras/compartilhadas/prospecta-jornalista/v1.wav"},
+    {"nome": "Voz Orna", "cliente": "ornamentare", "voz_id": "ornamentare/voz-orna", "ativa": "v2"},
+    {"nome": "Antiga sem id", "cliente": "compartilhadas"},
+]
+JORNALISTA = {"slug": "jornalista-eleven", "nome": "Jornalista (ElevenLabs)", "motor": "elevenlabs",
+              "voice_id": "JornalistaVoz1234567", "modelo": "eleven_v3", "dono": "prospecta", "criada_em": None}
+JORNAL_OMNI = "omnivoice:compartilhadas/prospecta-jornalista"
+
+
+def _acrescentar(caminho, dados):
+    with caminho.open("a") as f:
+        f.write(json.dumps(dados) + "\n")
+
+
+def novo(pasta, *registros):
+    pasta.mkdir(parents=True, exist_ok=True)
+    cad = CadastroVozes(pasta, gravar_json=lambda c, d: c.write_text(json.dumps(d)),
+                        gravar_bytes=lambda c, b: c.write_bytes(b), acrescentar=_acrescentar)
+    cad.garantir()
+    if registros:
+        (pasta / "vozes.json").write_text(json.dumps({"vozes": [dict(ELVIS), *registros]}))
+    return cad
+
+
+def recusa(codigo, f, *a, **kw):
+    with pytest.raises(ErroDeJob) as e:
+        f(*a, **kw)
+    assert e.value.codigo == codigo
+    return e.value
+
+
+def test_sem_arquivo_nasce_com_a_elvis_e_nao_sobrescreve(tmp_path):
+    cad = novo(tmp_path / "narracao")
+    d = json.loads((tmp_path / "narracao" / "vozes.json").read_text())
+    assert d == {"vozes": [{"slug": "elvis", "nome": "Elvis", "motor": "elevenlabs", "voice_id": "zNEsdgTUa3ndwKry8Xcq",
+                            "modelo": "eleven_v3", "dono": "compartilhadas", "criada_em": None}]}
+    (tmp_path / "narracao" / "vozes.json").write_text(json.dumps({"vozes": [dict(ELVIS), JORNALISTA]}))
+    cad.garantir()
+    assert [v.voz for v in cad.eleven()] == ["elvis", "jornalista-eleven"]
+    assert (tmp_path / "narracao" / "amostras").is_dir()
+
+
+def test_elvis_resolve_com_a_mesma_chave_de_antes(tmp_path):
+    v = novo(tmp_path / "n").resolver("elvis", "cubo", lambda: pytest.fail("slug não lista a OmniVoice"))
+    assert (v.voz, v.motor, v.voz_id, v.modelo, v.dono) == (
+        "elvis", "elevenlabs", "zNEsdgTUa3ndwKry8Xcq", "eleven_v3", "compartilhadas")
+
+
+def test_disponiveis_filtra_pelo_dono(tmp_path):
+    cad = novo(tmp_path / "n", JORNALISTA)
+    assert [v.voz for v in cad.disponiveis("prospecta", BIBLIOTECA)] == ["elvis", "jornalista-eleven", JORNAL_OMNI]
+    assert [v.voz for v in cad.disponiveis("ornamentare", BIBLIOTECA)] == [
+        "elvis", JORNAL_OMNI, "omnivoice:ornamentare/voz-orna"]
+    assert [v.voz for v in cad.disponiveis(None, BIBLIOTECA)] == ["elvis", JORNAL_OMNI]
+
+
+def test_voz_publica_traz_a_amostra(tmp_path):
+    cad = novo(tmp_path / "n", JORNALISTA)
+    (tmp_path / "n" / "amostras" / "jornalista-eleven.mp3").write_bytes(b"ID3")
+    pub = {v.voz: v.publica() for v in cad.disponiveis("prospecta", BIBLIOTECA)}
+    assert pub["elvis"] == {"voz": "elvis", "nome": "Elvis", "motor": "elevenlabs", "dono": "compartilhadas"}
+    assert pub["jornalista-eleven"]["amostra_url"] == "narracao/amostras/jornalista-eleven.mp3"
+    assert pub[JORNAL_OMNI] == {"voz": JORNAL_OMNI, "nome": "Prospecta - Jornalista", "motor": "omnivoice",
+                                "dono": "compartilhadas",
+                                "amostra_url": "vozes-omni/amostras/compartilhadas/prospecta-jornalista/v1.wav"}
+
+
+def test_omnivoice_resolve_com_a_versao_ativa(tmp_path):
+    v = novo(tmp_path / "n").resolver("omnivoice:ornamentare/voz-orna", "ornamentare", lambda: BIBLIOTECA)
+    assert (v.motor, v.voz_id, v.modelo, v.omni_id, v.versao) == (
+        "omnivoice", "omnivoice:ornamentare/voz-orna", "omnivoice-v2", "ornamentare/voz-orna", "v2")
+    assert v.na_cena() == {"voz": "omnivoice:ornamentare/voz-orna", "motor": "omnivoice",
+                           "voz_id": "omnivoice:ornamentare/voz-orna", "modelo": "omnivoice-v2",
+                           "omni_id": "ornamentare/voz-orna", "versao": "v2"}
+
+
+@pytest.mark.parametrize("voz", ["omnivoice:ornamentare/voz-orna", "jornalista-eleven", "thalita", "omnivoice:x"])
+def test_voz_de_outra_marca_ou_desconhecida_e_invalida_com_a_lista(tmp_path, voz):
+    cad = novo(tmp_path / "n", JORNALISTA)
+    e = recusa("VOZ_INVALIDA", cad.resolver, voz, "cubo", lambda: BIBLIOTECA)
+    assert isinstance(e, VozInvalida)
+    assert e.vozes == ["elvis", JORNAL_OMNI]
+    assert voz not in e.mensagem
+
+
+def test_omnivoice_fora_do_ar_ainda_recusa_com_as_elevenlabs(tmp_path):
+    def fora():
+        raise ErroDeJob("OMNIVOICE_INDISPONIVEL", "fora")
+    cad = novo(tmp_path / "n")
+    recusa("OMNIVOICE_INDISPONIVEL", cad.resolver, JORNAL_OMNI, "cubo", fora)
+    assert recusa("VOZ_INVALIDA", cad.resolver, "thalita", "cubo", fora).vozes == ["elvis"]
+
+
+def test_biblioteca_sem_voz_id_fica_de_fora():
+    assert da_biblioteca({"nome": "x", "cliente": "compartilhadas"}) is None
+
+
+def test_cadastro_ilegivel_nao_finge_que_esta_vazio(tmp_path):
+    cad = novo(tmp_path / "n")
+    (tmp_path / "n" / "vozes.json").write_text("{quebrado")
+    recusa("NARRACAO_FALHOU", cad.eleven)
+
+
+@pytest.mark.parametrize("cliente,ok", [("prospecta", True), ("cubo", True), ("vozes", False),
+                                        ("Maiuscula", False), ("", False), (None, False)])
+def test_cliente_valido(cliente, ok):
+    assert cliente_valido(cliente) is ok
+
+
+def test_slug():
+    assert slug("Jornalista (ElevenLabs)") == "jornalista-elevenlabs"
+    assert slug("  Voz Ágil ") == "voz-agil"
+    assert slug("!!!") == ""
