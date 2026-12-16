@@ -136,3 +136,60 @@ def test_subpasta_de_marca_sem_leitura_falha_fechado(nar, pasta, monkeypatch):
         m.setattr(modulo.os, "listdir", listar)
         recusa("NARRACAO_FALHOU", nar._ids_usados)
     assert "h1" in nar._ids_usados()
+
+
+# --- voz do cadastro -----------------------------------------------------------------------------------------------
+
+def test_vozes_json_nasce_com_a_elvis(eleven, tmp_path):
+    p = tmp_path / "nova"
+    Narracao(eleven, p, Relogio())
+    assert json.loads((p / "vozes.json").read_text())["vozes"] == [ELVIS]
+
+
+def test_voz_de_outra_marca_e_recusada_com_a_lista(nar, eleven):
+    assert recusa("VOZ_INVALIDA", nar.estimar, "p1", TODAS, voz="jornalista-eleven").vozes == ["elvis"]
+    cenas = [Cena(id="c1", texto=C1, voz="jornalista-eleven")]
+    assert recusa("VOZ_INVALIDA", nar.estimar, "p1", cenas).vozes == ["elvis"]
+    assert nar.estimar("p1", cenas, cliente="prospecta")["creditos_max"] == len(C1)
+    assert eleven.faladas == []
+
+
+def test_voz_por_cena_vence_a_do_projeto_e_nao_junta_vozes_numa_tomada(nar, eleven):
+    cenas = [TODAS[0], Cena(id="c2", texto=C2, voz="jornalista-eleven"), TODAS[2]]
+    est = nar.estimar("p1", cenas, cliente="prospecta")
+    assert est["pedidos"] == 3 and est["creditos_max"] == len(C1) + len(C2) + len(C3)
+    assert [(c["id"], c["voz"], c["motor"]) for c in est["cenas"]] == [
+        ("c1", "elvis", "elevenlabs"), ("c2", "jornalista-eleven", "elevenlabs"), ("c3", "elvis", "elevenlabs")]
+    r = nar.gerar("p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert r["situacao"] == "pronto"
+    assert eleven.vozes_usadas == [ELVIS_ID, ("JornalistaVoz1234567", "eleven_v3"), ELVIS_ID]
+    assert eleven.faladas == [C1, C2, C3]
+
+
+def test_uma_voz_no_roteiro_inteiro_continua_numa_tomada(nar, eleven):
+    est = nar.estimar("p1", TODAS, voz="jornalista-eleven", cliente="prospecta")
+    assert est["pedidos"] == 1
+    nar.gerar("p1", est["orcamento"], ESPERA, cliente="prospecta")
+    assert eleven.vozes_usadas == [("JornalistaVoz1234567", "eleven_v3")] and eleven.faladas == [ROTEIRO]
+
+
+def test_orcamento_sem_voz_nas_cenas_continua_valendo(nar, eleven, pasta):
+    orc, _ = fazer(nar)
+    caminho = pasta / "orcamentos" / f"{orc}.json"
+    antigo = json.loads(caminho.read_text())
+    antigo.pop("cliente")
+    for c in antigo["cenas"]:
+        for k in ("voz", "motor", "voz_id", "modelo"):
+            c.pop(k)
+    caminho.write_text(json.dumps(antigo))
+    assert [c["id"] for c in nar.pacote("p1", orc)] == ["c1", "c2", "c3"]
+    assert nar.estimar("p1", TODAS)["creditos_max"] == 0 and len(eleven.faladas) == 1
+
+
+def test_lista_de_vozes_por_marca(nar):
+    assert nar.vozes("prospecta") == {"vozes": [
+        {"voz": "elvis", "nome": "Elvis", "motor": "elevenlabs", "dono": "compartilhadas"},
+        {"voz": "jornalista-eleven", "nome": "Jornalista (ElevenLabs)", "motor": "elevenlabs", "dono": "prospecta"}]}
+    assert [v["voz"] for v in nar.vozes("cubo")["vozes"]] == ["elvis"]
+    assert [v["voz"] for v in nar.vozes(None)["vozes"]] == ["elvis"]
+    recusa("ENTRADA_INVALIDA", nar.vozes, "Maiuscula")

@@ -688,7 +688,7 @@ def test_voz_guardada_que_sumiu_nao_gasta_fora_do_estimado(nar, eleven, pasta):
 def test_entrada_invalida(nar):
     recusa("ENTRADA_INVALIDA", nar.estimar, "../p1", TODAS)
     recusa("ENTRADA_INVALIDA", nar.conta, "../p1")
-    recusa("ENTRADA_INVALIDA", nar.estimar, "p1", TODAS, voz="thalita")
+    recusa("VOZ_INVALIDA", nar.estimar, "p1", TODAS, voz="thalita")
     recusa("ENTRADA_INVALIDA", nar.estimar, "p1", TODAS, refazer=["c9"])
     recusa("ENTRADA_INVALIDA", nar.estimar, "p1", [])
 
