@@ -253,3 +253,30 @@ def test_amostra_recusa_slug_invalido(tmp_path, s):
     cad = novo(tmp_path / "n")
     recusa("ENTRADA_INVALIDA", cad.tem_amostra, s)
     recusa("ENTRADA_INVALIDA", cad.gravar_amostra, s, b"ID3", {})
+
+
+def test_mesmo_voice_id_com_outro_nome_diz_o_nome_que_ja_existe(tmp_path):
+    """A mensagem diz como a voz já está cadastrada e que repetir com esse nome completa a amostra que faltar."""
+    cad = novo(tmp_path / "n", JORNALISTA)
+    e = recusa("VOZ_JA_EXISTE", cad.achar, "JornalistaVoz1234567", "Outro Nome", "prospecta", "eleven_v3")
+    assert "`jornalista-eleven`" in e.mensagem and "Jornalista (ElevenLabs)" in e.mensagem
+    assert "completa a amostra" in e.mensagem
+    # de outro dono, repetir com o nome não serve: a mensagem não promete isso
+    e = recusa("VOZ_JA_EXISTE", cad.achar, "JornalistaVoz1234567", "Outro Nome", "compartilhadas", "eleven_v3")
+    assert "`jornalista-eleven`" in e.mensagem and "completa a amostra" not in e.mensagem
+
+
+def test_gasto_pago_da_amostra_que_nao_grava_fica_no_log(tmp_path, caplog):
+    """Erro de disco na linha de gasto de uma amostra já paga: o historico_id e os créditos ficam no log."""
+    def sem_disco(caminho, dados):
+        raise OSError(28, "No space left on device")
+    pasta = tmp_path / "n"
+    pasta.mkdir()
+    cad = CadastroVozes(pasta, gravar_json=lambda c, d: c.write_text(json.dumps(d)),
+                        gravar_bytes=lambda c, b: c.write_bytes(b), acrescentar=sem_disco)
+    cad.garantir()
+    with caplog.at_level("ERROR"), pytest.raises(OSError):
+        cad.gravar_amostra("elvis", b"ID3", {"voz": "elvis", "situacao": "pago", "creditos": 262,
+                                             "historico_id": "hist123"})
+    assert "hist123" in caplog.text and "262" in caplog.text
+    assert not cad.tem_amostra("elvis")

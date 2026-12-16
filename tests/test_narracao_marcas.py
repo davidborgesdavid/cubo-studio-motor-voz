@@ -430,3 +430,14 @@ def test_conferir_voz_que_falha_nao_cadastra(nar, eleven, pasta, monkeypatch):
 def test_nome_repetido_com_outra_voz(nar, eleven):
     recusa("VOZ_JA_EXISTE", nar.cadastrar_voz, "OutraVoz12345678901", "Jornalista Eleven", "prospecta")
     assert eleven.faladas == []
+
+
+def test_gasto_incerto_que_nao_grava_nao_esconde_o_erro_da_voz(nar, eleven, monkeypatch, caplog):
+    """Erro de disco ao anotar o gasto incerto: o erro da ElevenLabs continua sendo o que volta, e o log diz."""
+    def sem_disco(gasto):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(nar._cadastro, "anotar_gasto_amostra", sem_disco)
+    eleven.roteiro = [INCERTA]
+    with caplog.at_level("ERROR"):
+        recusa("VOZ_INCERTA", nar.cadastrar_voz, "LocutorNovo123456789", "Locutor Novo", "prospecta")
+    assert "locutor-novo" in caplog.text and str(len(FRASE_AMOSTRA)) in caplog.text
